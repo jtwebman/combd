@@ -8,7 +8,11 @@ This plan was written before we built anything. Most of it held up. Where
 building taught us something, the section below says what changed and why,
 and the rest of the plan is updated to match.
 
-## Where we are, and what's next (2026-10-26)
+**What's open is in [`backlog.md`](backlog.md), in order.** This file keeps the
+design, the decisions, and what happened. Where a section here says "left" or
+"next", the backlog has the current word.
+
+## Where we were at 0.1.0 (2026-10-26, history)
 
 **Done in the hardening round** (the order we agreed: 1, 2, 4, then 3):
 1. **Updates that never take an app down.** A node moves to a new combd
