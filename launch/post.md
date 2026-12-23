@@ -12,7 +12,10 @@ The point of this release is how little it needs. On one CPU and 1 GB, the
 size of a $6-a-month droplet, combd holds about 152,000 idle WebSocket
 pages, or 20,000 pages clicking with nothing lost. We raced it against the
 two other ways to run Durable Objects yourself, Cloudflare's workerd and
-Deno's celld, on the same box. The numbers are below.
+Deno's celld, on the same box. (celld has been archived since, on December
+10, 2026, and its work is merging into workerd, which can now run an
+experimental cluster over a bucket. We raced the October versions, one node
+each.) The numbers are below.
 
 ## Why it fits
 

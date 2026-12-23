@@ -38,6 +38,7 @@ else
     echo "check: no docker, so no Postgres or bucket: those tests skip"
 fi
 (cd ../guest && cargo build --release --target wasm32-unknown-unknown -q)
+(cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1; done
 out=$(mktemp) && trap 'rm -f "$out"' EXIT
 cargo test --release -q >"$out" 2>&1 || true

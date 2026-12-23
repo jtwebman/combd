@@ -1,0 +1,5 @@
+# combd.dev: the marketing site and blog, static files on the same fleet as
+# the docs and the arena (static/ is made by ../build.mjs).
+[app]
+name = "site"
+domains = ["combd.dev"]

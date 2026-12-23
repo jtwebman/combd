@@ -81,7 +81,8 @@ variable "acme_email" {
   description = "Let's Encrypt account email (it may send notices there)"
 }
 variable "apps" {
-  description = "More apps on the same nodes, each at <app>.<domain>: in the certificate, and a name for each (all the nodes, round robin)"
+  description = "More apps on the same nodes, each at <app>.<domain> (\"@\" is <domain> itself): in the certificate, and a name for each (all the nodes, round robin)"
+  type        = list(string)
   default     = ["million"]
 }
 variable "load_balancer" {
@@ -91,7 +92,8 @@ variable "load_balancer" {
 
 locals {
   host    = "${var.name}.${var.domain}"
-  apps    = [for a in var.apps : "${a}.${var.domain}"]
+  # "@" is the domain itself (combd.dev).
+  apps    = [for a in var.apps : a == "@" ? var.domain : "${a}.${var.domain}"]
   secrets = "${path.module}/.secrets"
   nodes   = { for i, r in var.regions : tostring(i) => r }
   peers   = join(",", [for i, r in var.regions : "${i}=n${i}.${local.host}:7100"])

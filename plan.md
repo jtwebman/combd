@@ -2186,6 +2186,17 @@ and alerts as scheduled DuckDB queries.
 
 ## For the marketing site: how celld's author pitches it
 
+**Built (2026-12-23):** `site/`, at combd.dev: a home page and a blog,
+static files on the fleet as the app `combd/site` (`site/build.mjs`, posts
+in `site/posts/*.md`, `.github/workflows/site.yml`, a token for that app
+alone). `apps` in the arena's Terraform takes `"@"` for the domain itself.
+
+What changed around us: celld was archived on 2026-12-10 (no more releases;
+it's merging into workerd), and workerd runs an experimental cluster over a
+bucket. So "nobody else does this" is out, and the race should run again
+against today's workerd before the launch post. Articles next: the 11 days
+down and the $90 of writes; moving off celld.
+
 JT (2026-10-28): Ryan Dahl's post (@rough__sea, 2026-10-01) is a good
 model for how to pitch combd. His words:
 

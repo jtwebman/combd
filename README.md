@@ -3,7 +3,8 @@
 **Self-hosted Durable Objects, built from scratch in Rust.**
 Tiny sealed cells, packed tight. Light, but very strong.
 
-**Docs: [docs.combd.dev](https://docs.combd.dev)**, served by combd itself.
+**Site: [combd.dev](https://combd.dev)**, and
+**Docs: [docs.combd.dev](https://docs.combd.dev)**, both served by combd itself.
 **Try it:** [combd in ten minutes](https://docs.combd.dev/quickstart.html):
 `combd new hello`, `combd dev`, a page and a counter with its own SQLite,
 then on a server.
@@ -23,7 +24,8 @@ you already own, like S3 or R2, holding everything together.
 
 We loved that idea. But celld carried a lot with it: a full V8 engine, tens of
 thousands of lines of Node.js shims, and a security model that trusts every line
-of code it runs. Now it is headed into Cloudflare's own runtime.
+of code it runs. In December 2026 its repository was archived, and its work is
+merging into Cloudflare's own runtime, workerd.
 
 So we asked a simple question. **What if we started over, and kept only the
 good idea?**

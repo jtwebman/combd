@@ -1,0 +1,38 @@
+# combd.dev: the marketing site and blog (site/), built into the site app's
+# static/ folder and deployed to the fleet as the app combd/site, with a
+# token for that app alone (SITE_DEPLOY_TOKEN). As docs.yml does the docs.
+name: site
+on:
+  push:
+    branches: [main]
+    paths: [site/**, .github/workflows/site.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency: site-deploy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: combd (the nodes' own)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download arena --repo "$GITHUB_REPOSITORY" -p combd-arena-linux-amd64.tar.gz -O combd.tgz
+          tar xzf combd.tgz ./combd/target/release/combd && sudo mv combd/target/release/combd /usr/local/bin/combd
+      - name: Build
+        working-directory: site
+        run: npm ci && node build.mjs
+      - name: Deploy (any node that answers; again while the fleet is moving to a new combd)
+        env:
+          COMBD_TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+        run: |
+          for try in $(seq 1 30); do
+            combd deploy site/app combd https://arena.combd.dev:9443 && exit 0
+            sleep 60
+          done
+          exit 1
