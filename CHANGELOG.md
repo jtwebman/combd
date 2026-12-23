@@ -104,6 +104,13 @@ The first release: Durable Objects on your own machines, as one binary.
   to fail against a deliberately broken wall. The host fuzzer rewrites the
   cell's memory between calls, with pointer-shaped values.
 
+**Fixed before the release**
+- An app that answered with a visitor's own text and no headers of its own
+  could be made to send headers it never set, or a split response: a body
+  beginning with a NUL was read as headers. A body is always a body now, a
+  header's name is letters, digits, and dashes only, and the SDK leaves
+  line breaks out of a header's value.
+
 **Known limits** (more in `plan.md`)
 - Apps in Rust for now (other languages that compile to Wasm work at the
   ABI level, without the SDK).

@@ -97,8 +97,11 @@ impl Response {
         Response { status: 200, headers: vec![], body: body.into() }.header("content-type", "text/html; charset=utf-8")
     }
 
+    /// A line break (or another control character) in either is left out: it
+    /// would end the header, and what follows would be read as another one.
     pub fn header(mut self, name: &str, value: &str) -> Response {
-        self.headers.push((name.into(), value.into()));
+        let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect();
+        self.headers.push((clean(name), clean(value)));
         self
     }
 
@@ -343,6 +346,7 @@ mod tests {
         assert_eq!(r.json()["a"], 1);
         assert_eq!(Request::parse("api GET /").body, "");
         assert_eq!(Response::json(200, &json!({ "n": 1 })).into_answer(), "200 {\"n\":1}");
+        assert_eq!(Response::json(302, &json!(0)).header("location", "/a\r\nset-cookie: b").into_answer(), "302\nlocation: /aset-cookie: b\n\n0", "one header stays one");
         assert_eq!(Response::html("<p>hi</p>").into_answer(), "200\ncontent-type: text/html; charset=utf-8\n\n<p>hi</p>");
     }
 
