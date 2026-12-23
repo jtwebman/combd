@@ -49,7 +49,7 @@ grep -q "test result: ok" "$out" && ! grep -q FAILED "$out" || { grep -E "FAILED
 # The cells' lockdown, which is Linux's: its escape tests, and a node whose
 # cells run locked in a child, in Docker (under its own seccomp profile too).
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-    docker run --rm -v "$(git rev-parse --show-toplevel)":/repo -v combd-cargo:/usr/local/cargo/registry -w /repo/combd \
+    docker run --rm -v "$(cd .. && pwd)":/repo -v combd-cargo:/usr/local/cargo/registry -w /repo/combd \
         -e CARGO_TARGET_DIR=/repo/combd/target-linux rust:1.99.1-slim-bookworm \
         sh -c 'cargo test --release -q -p combd-wall && cargo test --release -q --test child' >"$out" 2>&1 \
         || { grep -E "FAILED|panicked|^error" -A8 "$out" || tail -20 "$out"; echo "check: the lockdown failed on Linux"; exit 1; }
@@ -67,8 +67,10 @@ fi
 # dependency with a known hole (cargo audit; .cargo/audit.toml says what's
 # accepted, and why).
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
-    range=$(git rev-parse -q --verify origin/main >/dev/null && echo "origin/main..HEAD" || echo "--all")
-    docker run --rm -v "$(git rev-parse --show-toplevel)":/repo -w /repo ghcr.io/gitleaks/gitleaks:v8.30.1 git --no-banner --redact --log-opts="$range" . >"$out" 2>&1 || { grep -v "^$" "$out" | tail -20; echo "check: gitleaks found a secret"; exit 1; }
+    # The repository itself, not this folder's .git: in a worktree that's only
+    # a note of where the repository is, and HEAD is the worktree's own.
+    range=$(git rev-parse -q --verify origin/main >/dev/null && echo "origin/main..$(git rev-parse HEAD)" || echo "--all")
+    docker run --rm -v "$(git rev-parse --path-format=absolute --git-common-dir)":/repo/.git:ro -v "$(cd .. && pwd)/.gitleaks.toml":/repo/.gitleaks.toml:ro -w /repo ghcr.io/gitleaks/gitleaks:v8.30.1 git --no-banner --redact --log-opts="$range" . >"$out" 2>&1 || { grep -v "^$" "$out" | tail -20; echo "check: gitleaks found a secret"; exit 1; }
 fi
 if command -v cargo-audit >/dev/null; then
     cargo audit -q >"$out" 2>&1 || { tail -30 "$out"; echo "check: cargo audit found a vulnerable dependency"; exit 1; }
