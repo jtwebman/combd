@@ -217,6 +217,7 @@ Each type takes these, all optional, checked against these ranges.
 | `timeout_ms` | 30000 (1 to 900000) | The longest a `call` to it waits for an answer. |
 | `max_concurrent` | 32 (1 to 1000) | For an event cell: requests one instance takes at once. |
 | `fresh` | `false` | With `true`, every request gets a new cell. Nothing one leaves reaches the next, and nothing stays warm. |
+| `stream_mb` | none | Bodies go through as [streams](processes.md#streams), and a request's may be this many MB (1 to 5120). |
 | `memory_kb` | none (64 to 4194304) | The most memory a cell may grow to. |
 
 **`durable`**

@@ -53,6 +53,40 @@ dropped, and the next request gets a fresh one.
 With `fresh = true`, every request gets a new cell, so nothing one
 leaves in memory reaches the next.
 
+### Streams
+
+A body is held whole by default: a request's up to 1 MiB (`COMBD_MAX_BODY`),
+an answer's up to 16 MB. For a photo, a song, or a download, give the process
+`stream_mb`, the most a request's body may be:
+
+```toml
+[http.upload]
+module = "upload"
+routes = ["/files/*"]
+stream_mb = 200
+```
+
+Its module starts when the request's head is in, with no body in the line,
+and these calls wait as a query does, at no CPU cost:
+
+| Call | What it does |
+| --- | --- |
+| `body_read(cap) -> i32` | How many bytes came, up to `cap`; `pg_read(ptr, cap)` copies them out. 0: that was all of it. -1: it was cut off, so it isn't whole. |
+| `answer_start(ptr, len) -> i32` | Sends the status and headers now, written as an answer is, with no body. |
+| `answer_write(ptr, len) -> i32` | More of the body, up to 1 MiB at once. It waits while the client is behind. -1: the client is gone. |
+
+Once an answer has begun, what `handle` returns is ignored. If the module
+crashes in the middle, the connection breaks off, so the client knows the
+answer isn't whole. A module that answers without reading the body is fine:
+the connection closes after it.
+
+About 256 KB each way is held per request, however big the body. A client
+that sends or takes nothing for 30 s is given up on.
+
+Durable objects, event modules, and `call` have whole bodies only. An object
+runs one request at a time, so a slow phone's upload would hold up everyone
+else's: take it in a worker, and tell the object when it's done.
+
 ### Event cells
 
 An `http` process whose module exports `on_request` is an event cell. One

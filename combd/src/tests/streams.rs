@@ -74,6 +74,14 @@ fn node<E: Engine + Sync + Send + 'static>(eng: E, mb: u32) -> (u16, impl Sized)
 where
     E::Program: Sync + Send,
 {
+    node_with(eng, mb, |c, _| c)
+}
+
+/// The same, its settings changed by `set` (given a folder of its own).
+fn node_with<E: Engine + Sync + Send + 'static>(eng: E, mb: u32, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
+where
+    E::Program: Sync + Send,
+{
     let app = store::tempdir::Dir::new();
     let toml = format!("[app]\nname = \"s\"\n[http.whole]\nmodule = \"echo\"\nroutes = [\"/whole\"]\n[http.main]\nmodule = \"s\"\nroutes = [\"/*\"]\nstream_mb = {mb}\n");
     std::fs::write(app.0.join("combd.toml"), toml).unwrap();
@@ -82,7 +90,7 @@ where
     std::fs::write(manifest::module_path(&app.0, "echo"), echo(true)).unwrap();
     let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
     let dir = store::tempdir::Dir::new();
-    let (port, x, y) = server_app(eng, http::Config { pg, ..cfg(&dir.0, 1) }, move |_| a);
+    let (port, x, y) = server_app(eng, set(http::Config { pg, ..cfg(&dir.0.join("d"), 1) }, &dir.0), move |_| a);
     (port, (dir, app, x, y))
 }
 
@@ -96,7 +104,7 @@ fn dial(port: u16) -> TcpStream {
     s
 }
 
-fn head(s: &mut TcpStream) -> String {
+fn head(s: &mut impl Read) -> String {
     let (mut h, mut b) = (vec![], [0]);
     while !h.ends_with(b"\r\n\r\n") {
         s.read_exact(&mut b).unwrap_or_else(|e| panic!("{e} after {:?}", String::from_utf8_lossy(&h)));
@@ -106,7 +114,7 @@ fn head(s: &mut TcpStream) -> String {
 }
 
 /// A chunked answer's body, and whether its end came.
-fn body(s: &mut TcpStream) -> (Vec<u8>, bool) {
+fn body(s: &mut impl Read) -> (Vec<u8>, bool) {
     let (mut d, mut out, mut buf) = (stream::Chunked::default(), vec![], [0; 16384]);
     while !d.done() {
         match s.read(&mut buf) {
@@ -320,4 +328,100 @@ fn old_clients_heads_and_expect() {
     s.write_all(b"hi").unwrap();
     assert!(head(&mut s).starts_with("HTTP/1.1 200"));
     assert_eq!(body(&mut s), (b"hi".to_vec(), true));
+}
+
+/// Over TLS: an upload that comes faster than it's read (its head used to be
+/// lost behind it), one that comes back, and an answer the client leaves.
+#[test]
+fn streams_over_tls() {
+    let certs = store::tempdir::Dir::new();
+    wire::make_certs(&certs.0, 1).unwrap();
+    let pair = (certs.0.join("node0.pem"), certs.0.join("node0.key"));
+    let (port, _keep) = node_with(interp(), 16, |c, _| http::Config { tls: Some(pair), ..c });
+    let dial = || {
+        let s = tls_to(port, &certs.0.join("ca.pem"));
+        s.sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s
+    };
+    let mut s = dial();
+    for n in [0, 1, 300_000, 6 << 20] {
+        let mut all = format!("POST /count HTTP/1.1\r\nhost: a\r\ncontent-length: {n}\r\n\r\n").into_bytes();
+        all.extend(bytes(n));
+        s.write_all(&all).unwrap();
+        s.flush().unwrap();
+        assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+        assert_eq!(body(&mut s), ((n as u64).to_le_bytes().to_vec(), true), "{n} bytes");
+    }
+    let want = bytes(200_000);
+    write!(s, "POST /echo HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n").unwrap();
+    s.write_all(&chunked(&want, &[7000, 3])).unwrap();
+    s.flush().unwrap();
+    head(&mut s);
+    assert!(body(&mut s) == (want, true), "it came back as it went");
+    let mut s = dial();
+    write!(s, "GET /pour HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
+    head(&mut s);
+    s.read_exact(&mut vec![0; 3 << 20]).unwrap();
+    drop(s);
+    // The one worker that poured is free again only once it's heard.
+    let t = std::time::Instant::now();
+    loop {
+        let mut s = dial();
+        write!(s, "GET /lost HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
+        if read_answer(&mut s).1 == "1" {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the cell never heard its client was gone");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A client that stops, sending or taking, is given up on; one that's only
+/// slow isn't.
+#[test]
+fn a_client_that_stops_is_given_up_on() {
+    let lim = http::Limits { read_timeout: Duration::from_millis(1500), ..http::Limits::default() };
+    let (port, _keep) = node_with(interp(), 16, |c, _| http::Config { limits: lim, ..c });
+    let mut held = 1;
+    let mut s = dial(port);
+    write!(s, "POST /count HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nhalf").unwrap();
+    assert!(head(&mut s).starts_with("HTTP/1.1 408"));
+    hears(port, &mut held, 0);
+    // It takes none of the answer. (Its end stays open here.)
+    let mut s = dial(port);
+    write!(s, "GET /pour HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
+    hears(port, &mut held, 1);
+    drop(s);
+    // Slow: twice the limit in all, never that long between bytes.
+    let mut s = dial(port);
+    write!(s, "POST /count HTTP/1.1\r\nhost: a\r\ncontent-length: 30\r\n\r\n").unwrap();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        s.write_all(b"x").unwrap();
+    }
+    assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+    assert_eq!(body(&mut s), (30u64.to_le_bytes().to_vec(), true));
+}
+
+/// The cells' process dies in the middle: the answer breaks off, an upload
+/// is told to try again, and the next requests are served.
+#[test]
+fn a_stream_ends_with_the_cells_process() {
+    let kill: Arc<AtomicBool> = Arc::default();
+    let k = kill.clone();
+    let (port, _keep) = node_with(interp(), 16, move |c, _| http::Config { cells_kill: k, ..c });
+    let mut pour = dial(port);
+    write!(pour, "GET /pour HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
+    head(&mut pour);
+    let mut up = dial(port);
+    write!(up, "POST /count HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\ncontent-length: 10\r\n\r\n").unwrap();
+    assert!(head(&mut up).starts_with("HTTP/1.1 100"));
+    kill.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!body(&mut pour).1, "an answer cut off never looks whole");
+    assert!(head(&mut up).starts_with("HTTP/1.1 503"));
+    let t = std::time::Instant::now();
+    while http(port, "GET", "/lost", "").0 != 200 {
+        assert!(t.elapsed() < Duration::from_secs(20), "the cells never came back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
