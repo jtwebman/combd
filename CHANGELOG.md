@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (2026-12-24)
+## 0.2.0 (unreleased)
 
 - Bodies are bytes. A request's body reaches a module as it came if the
   module exports `combd_bytes` (others get text, as before), and an

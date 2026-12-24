@@ -7,8 +7,9 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
 ## 0.1.0, left over
 
 - Release `v0.2.0`: `v0.1.0` is skipped, and both drafts are deleted (their
-  Linux binaries needed glibc 2.39). The tag `v0.2.0` is from before the fix
-  to the Linux builds. Publishing deploys to prod.
+  Linux binaries needed glibc 2.39). Tag it only when it's
+  being released (set the date in CHANGELOG.md first). Publishing deploys to
+  prod.
 - The launch post (`launch/post.md`, JT): run the race against today's
   workerd first, and decide whether the X race goes in. Check its docs
   again then (2026-12-23: its cluster is experimental and runs one app, on
