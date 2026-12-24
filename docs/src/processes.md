@@ -225,7 +225,8 @@ alarms, and ticks always go one at a time.
 
 ### Alarms
 
-An object can set one alarm, a time in ms since the epoch. Setting it
+An object can set one alarm, a time in ms since the epoch. (For more, see
+[timers](#timers).) Setting it
 changes the object's storage, so it commits with the request. A request
 that crashes doesn't set it. When it's due, the object gets an `ALARM`
 request, `do ALARM / <try>`. The alarm is cleared as it fires, and the
@@ -237,6 +238,20 @@ the bucket finds due alarms of objects that aren't running anywhere. The
 fleet fires them as ordinary requests, routed to the object's owner. A
 fire from the index that keeps failing backs off, up to a minute between
 tries.
+
+### Timers
+
+For more than one alarm, an object sends itself messages for later: a
+[durable send](#durable-sends) with `"self": true` and a `delay_ms`. Each has
+its own request and body, comes once, and outlives restarts. It can have
+10,000 of them, and its process needn't be in its own `callers`.
+
+```rust
+let id = combd_sdk::send_durable(&json!({
+    "self": true, "path": "/remind", "body": "call Ann", "delay_ms": 3_600_000,
+}));
+combd_sdk::unsend(id.unwrap());   // changed its mind: true, it will never come
+```
 
 ### Ticks
 

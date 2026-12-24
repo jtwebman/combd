@@ -3652,16 +3652,18 @@ impl Loop<'_> {
         // its own is a broken or hostile message (or no app yet).
         let me = self.app.procs.get(from).ok_or_else(|| format!("no process {from}"))?;
         let (caller, tenant) = (&me.name, me.tenant);
+        // An object may send itself a message, for later.
+        let own = matches!(&to, Some(Asker::Job(name, _)) if v["id"].as_str().is_some_and(|id| self.app.object_name(from, id) == *name) && target == *caller);
         // By name: a caller still on an older version (a deploy just came)
         // is the same process as far as `callers` goes.
         let allowed = |t: &usize| !self.app.router.legacy && self.app.procs[*t].callers.iter().any(|&c| self.app.procs[c].name == *caller);
-        let t = self.app.proc_in(tenant, target).filter(allowed).ok_or_else(|| format!("denied: {caller} may not call {target}"))?;
+        let t = self.app.proc_in(tenant, target).filter(|t| own || allowed(t)).ok_or_else(|| format!("denied: {caller} may not call {target}"))?;
         let proc = &self.app.procs[t];
         let method = v["method"].as_str().unwrap_or("POST");
         // combd's own objects' are how a process knows a schedule or a queue:
         // nothing else can send them, from outside or in.
-        let own = me.builtin.is_some() && crate::builtin::METHODS.contains(&method);
-        if !own && !METHODS.contains(&method) {
+        let ours = me.builtin.is_some() && crate::builtin::METHODS.contains(&method);
+        if !ours && !METHODS.contains(&method) {
             return Err(format!("method {method:?}"));
         }
         let path = v["path"].as_str().unwrap_or("/");
@@ -3854,6 +3856,13 @@ impl Loop<'_> {
     /// A call from object `name` (`start_call`), if its app is still here.
     fn call_from(&mut self, name: &str, msg: &[u8], to: Option<Asker>, head: &str) -> Result<(), String> {
         let from = self.app.object_proc(name).ok_or("its app is gone")?;
+        // To itself (`jobs::first_due`): by its own name.
+        let mut v: serde_json::Value = serde_json::from_slice(msg).unwrap_or_default();
+        if v["self"] == true && matches!(to, Some(Asker::Job(..))) {
+            v["to"] = self.app.procs[from].name.as_str().into();
+            v["id"] = name.splitn(4, '/').nth(3).unwrap_or(name).into();
+            return self.start_call(from, v.to_string().as_bytes(), to, head);
+        }
         self.start_call(from, msg, to, head)
     }
 

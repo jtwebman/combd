@@ -240,6 +240,7 @@ mod host {
         pub fn fetch(ptr: *const u8, len: u32) -> u32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn send_durable(ptr: *const u8, len: u32) -> i64;
+        pub fn unsend(id: u64) -> u32;
         pub fn pg_read(ptr: *mut u8, cap: u32) -> u32;
         pub fn pg_query(handle: u64, ptr: *const u8, len: u32) -> u32;
         pub fn body_read(cap: u32) -> i32;
@@ -429,6 +430,9 @@ pub fn send(msg: &Value) -> bool {
 /// (20, about an hour). After those, this object gets an `UNSENT` request,
 /// its body the message with the last `"status"` and `"error"`.
 ///
+/// With `"self": true` for `"to"`, it comes to this object: a timer, of which
+/// it can have many. `unsend` takes one back.
+///
 /// A receiving object does each message once; a worker may see one twice,
 /// and tells by `Request::message_id`. Its id is the result; `None`: 10,000
 /// are waiting already.
@@ -439,6 +443,13 @@ pub fn send_durable(msg: &Value) -> Option<u64> {
         0 => None,
         id => Some(id as u64),
     }
+}
+
+/// Take back a `send_durable` that hasn't gone yet, as one with a
+/// `"delay_ms"`. `false`: too late, it has. An object's only.
+#[cfg(target_arch = "wasm32")]
+pub fn unsend(id: u64) -> bool {
+    unsafe { host::unsend(id) == 1 }
 }
 
 /// An environment variable: the app's vars and secrets (`combd.toml`,

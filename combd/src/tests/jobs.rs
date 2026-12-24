@@ -84,6 +84,26 @@ fn a_refused_message_is_answered_once() {
     becomes(port, "a", json!([["unsent /take?as=x 0 2", 1]]));
 }
 
+/// Timers: messages to itself, for later, each once and in its own time. Its
+/// process needn't be in its own `callers`.
+#[test]
+fn an_object_has_many_timers() {
+    let m = GUEST_SDK.replace("callers = [\"worker\", \"object\"]\nfetch", "callers = [\"worker\"]\nfetch");
+    assert_ne!(m, GUEST_SDK);
+    let (port, _keep) = app("guest-sdk", "guest", Some(&m));
+    let at = |ms: u64, k: &str| json!({ "self": true, "method": "POST", "path": format!("/take?as={k}"), "delay_ms": ms });
+    let (_, ids) = post(port, "/o/a/post", json!([at(1500, "third"), at(500, "first"), at(1000, "never"), at(900, "second")]));
+    assert_eq!(post(port, &format!("/o/a/unsend?id={}", ids[2]), json!(null)).1, true);
+    becomes(port, "a", json!([["first", 1]]));
+    becomes(port, "a", json!([["first", 1], ["second", 1]]));
+    becomes(port, "a", json!([["first", 1], ["second", 1], ["third", 1]]));
+    assert_eq!(post(port, &format!("/o/a/unsend?id={}", ids[1]), json!(null)).1, false, "it's gone already");
+    // Itself, and no other of its process.
+    post(port, "/o/a/post", json!([{ "to": "object", "id": "b", "path": "/take?as=x", "max_retries": 0 }]));
+    assert!(eventually(10_000, || kv(port, "a").to_string().contains("unsent /take?as=x 0 1")), "{}", kv(port, "a"));
+    assert_eq!(kv(port, "b"), json!([]));
+}
+
 fn ask(port: u16, req: &str) -> String {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

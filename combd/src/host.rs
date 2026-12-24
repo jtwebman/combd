@@ -386,6 +386,14 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             let msg = mem.read(arg(0)? as u32, len as u32).ok_or("send_durable: bad pointer")?;
             st.send_durable(&msg)?.unwrap_or(0)
         }
+        // `unsend(id)`: take back one that hasn't gone yet. 1: it never will;
+        // 0: too late.
+        ("combd", "unsend") => {
+            let db = st.db.as_ref().ok_or("unsend: this cell has no storage: only an object can")?;
+            let id = arg(0)? as i64;
+            let gone = db.lock().unwrap().job_cancel(id).map_err(|e| format!("unsend: {e}"))?;
+            gone as u64
+        }
         ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call" | "fetch")) => {
             if !st.can_park {
                 return Err(format!("{name}: this engine can't wait on the host yet"));

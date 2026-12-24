@@ -83,8 +83,9 @@ fn backoff(tries: u32) -> i64 {
 /// hour later.
 pub fn first_due(msg: &[u8], now: i64) -> Result<i64, String> {
     let v: serde_json::Value = serde_json::from_slice(msg).map_err(|_| "send_durable: want JSON: {\"to\", \"method\", \"path\", \"body\"}")?;
-    if !v["to"].is_string() {
-        return Err("send_durable: name the process: \"to\"".into());
+    // To itself: no process to name, and no `callers` to be in.
+    if v["self"] == true && !(v["to"].is_null() && v["id"].is_null()) || v["self"] != true && !v["to"].is_string() {
+        return Err("send_durable: name the process, \"to\", or for this object itself, \"self\": true".into());
     }
     if !v["tell"].is_null() {
         return Err("send_durable: nobody waits for an answer: have the receiver send a message back".into());
@@ -177,7 +178,7 @@ pub fn commit(db: &Db, done: Option<Note>, app: &App, proc: usize, out: &mut Vec
 /// How long its call may take (`start_call`).
 fn lease(app: &App, proc: usize, msg: &[u8]) -> i64 {
     let v: serde_json::Value = serde_json::from_slice(msg).unwrap_or_default();
-    let to = app.procs.get(proc).zip(v["to"].as_str()).and_then(|(p, to)| app.proc_in(p.tenant, to));
+    let to = if v["self"] == true { Some(proc).filter(|p| *p < app.procs.len()) } else { app.procs.get(proc).zip(v["to"].as_str()).and_then(|(p, to)| app.proc_in(p.tenant, to)) };
     let most = to.map_or(30_000, |t| app.procs[t].timeout.as_millis() as u64);
     v["timeout_ms"].as_u64().map_or(most, |ms| ms.min(most)) as i64
 }
@@ -211,6 +212,14 @@ impl Db {
             c.execute("INSERT INTO _combd_out VALUES (?, ?, 0, ?)", params![id, due, msg])?;
             Ok(Some(id as u64))
         })
+    }
+
+    /// Take back a message that hasn't gone yet. `false`: it has, or is over.
+    pub fn job_cancel(&self, id: i64) -> rusqlite::Result<bool> {
+        if !self.has_jobs() {
+            return Ok(false);
+        }
+        self.hosted_write(|c| c.execute("DELETE FROM _combd_out WHERE id = ? AND tries = 0", [id])).map(|n| n > 0)
     }
 
     /// When the next one is due.
@@ -318,10 +327,11 @@ mod tests {
 
     #[test]
     fn a_bad_message_is_refused_at_once() {
-        for bad in ["", "[]", "{}", r#"{"to":1}"#, r#"{"to":"a","delay_ms":-1}"#, r#"{"to":"a","delay_ms":99999999999999}"#, r#"{"to":"a","max_retries":1001}"#, r#"{"to":"a","max_retries":"3"}"#, r#"{"to":"a","tell":true}"#] {
+        for bad in ["", "[]", "{}", r#"{"to":1}"#, r#"{"to":"a","delay_ms":-1}"#, r#"{"to":"a","delay_ms":99999999999999}"#, r#"{"to":"a","max_retries":1001}"#, r#"{"to":"a","max_retries":"3"}"#, r#"{"to":"a","tell":true}"#, r#"{"to":"a","self":true}"#, r#"{"self":1}"#, r#"{"self":true,"id":"x"}"#] {
             assert!(first_due(bad.as_bytes(), 5).is_err(), "{bad}");
         }
         assert_eq!(first_due(br#"{"to":"a","delay_ms":10}"#, 5), Ok(15));
+        assert_eq!(first_due(br#"{"self":true}"#, 5), Ok(5));
         assert_eq!((backoff(1), backoff(2), backoff(9), backoff(u32::MAX)), (1000, 2000, 256_000, 300_000));
     }
 

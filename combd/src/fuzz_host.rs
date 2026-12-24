@@ -62,6 +62,7 @@ const IMPORTS: &[(&str, &str, usize)] = &[
     ("combd", "ev_read", 2),
     ("combd", "send", 2),
     ("combd", "send_durable", 2),
+    ("combd", "unsend", 1),
     ("combd", "call", 2),
     ("combd", "call_async", 3),
     ("combd", "fetch", 2),
