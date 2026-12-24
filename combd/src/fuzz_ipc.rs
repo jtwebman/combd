@@ -24,11 +24,14 @@ use crate::line::{Asked, CallTo, DbAsk, Down, Up};
 use crate::sim::Rng;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The node's own check answers within this, however hostile its cells.
 pub const SLOW: Duration = Duration::from_millis(500);
+/// How long to wait for what must happen, however busy the machine.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the node has said to its cells, to make messages it will take
 /// for real ones.
@@ -218,14 +221,18 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
     }
 }
 
-/// A request on the node, its answer's status, or 0 if none came in time.
-fn ask(port: u16, method: &str, path: &str, wait: Duration) -> u16 {
-    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return 0 };
+/// A request on the node: its answer's status, or 0 if none came in time,
+/// and how long it took once connected. Connecting is the kernel's part, not
+/// the node's, and on a busy machine it can take seconds; a node that has
+/// stalled still gets connections, and leaves them without an answer.
+fn ask(port: u16, method: &str, path: &str, wait: Duration) -> (u16, Duration) {
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return (0, Duration::ZERO) };
+    let t = Instant::now();
     let _ = s.set_read_timeout(Some(wait));
     let _ = write!(s, "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
-    out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0)
+    (out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0), t.elapsed())
 }
 
 /// `fleet`: a node in a fleet of one, on the bucket `COMBD_S3` names, so
@@ -247,9 +254,14 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
             return st;
         };
         let s3 = crate::s3::S3 { bucket: format!("combd-fuzz-ipc-{}-{seed}", std::process::id()), ..base };
-        if let Err(e) = s3.make_bucket() {
-            st.problems.push(format!("the bucket: {e:?}"));
-            return st;
+        // Made and tested here, where a bucket that's only slow to answer is
+        // asked again; the node then finds it passed (`S3::check`).
+        let t = Instant::now();
+        while let Err(e) = s3.make_bucket().map_err(|e| e.to_string()).and_then(|()| s3.check()) {
+            if !e.contains("timed out") || t.elapsed() > PATIENCE {
+                st.problems.push(format!("the bucket: {e}"));
+                return st;
+            }
         }
         crate::wire::make_certs(&data.join("certs"), 1).unwrap();
         let wire_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -274,7 +286,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     for _ in 0..threads {
         let (a, b) = UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
-        b.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        b.set_write_timeout(Some(PATIENCE)).unwrap();
         node_ends.push(mio::net::UnixStream::from_std(a));
         ours.push(b);
     }
@@ -283,7 +295,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     std::thread::spawn(move || http::serve_linked(&http::Live::new(app), port, cfg, None, node_ends));
     let seen = Arc::new(Mutex::new(Seen::default()));
     // Each line, once the node has closed it.
-    let closed: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..threads).map(|_| Arc::default()).collect();
+    let closed: Vec<Arc<AtomicBool>> = (0..threads).map(|_| Arc::default()).collect();
     for (s, closed) in ours.iter().zip(&closed) {
         let (mut s, seen, closed) = (s.try_clone().unwrap(), seen.clone(), closed.clone());
         std::thread::spawn(move || {
@@ -292,12 +304,12 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
                     learn(&seen, &m);
                 }
             }
-            closed.store(true, std::sync::atomic::Ordering::Relaxed);
+            closed.store(true, Relaxed);
         });
     }
     let start = Instant::now();
-    while ask(port, "GET", "/_combd/ping", SLOW) != 200 {
-        if start.elapsed() > Duration::from_secs(10) {
+    while ask(port, "GET", "/_combd/ping", SLOW).0 != 200 {
+        if start.elapsed() > PATIENCE {
             st.problems.push("the node never answered".into());
             return st;
         }
@@ -305,21 +317,18 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     }
     // Clients: requests the fake cells may or may not answer, and the
     // node's own check, timed.
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     let slowest = Arc::new(Mutex::new(Duration::ZERO));
     for k in 0..4 {
         let (stop, slowest) = (stop.clone(), slowest.clone());
         std::thread::spawn(move || {
             let mut i = 0u64;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            while !stop.load(Relaxed) {
                 i += 1;
                 if k == 0 {
-                    let t = Instant::now();
-                    if ask(port, "GET", "/_combd/ping", SLOW * 4) != 200 {
-                        *slowest.lock().unwrap() = Duration::MAX;
-                    }
+                    let (code, took) = ask(port, "GET", "/_combd/ping", PATIENCE);
                     let mut s = slowest.lock().unwrap();
-                    *s = (*s).max(t.elapsed());
+                    *s = (*s).max(if code == 200 { took } else { Duration::MAX });
                     drop(s);
                     std::thread::sleep(Duration::from_millis(20));
                 } else {
@@ -356,13 +365,17 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     // theirs, and the node still answers its check.
     let junk: Vec<u8> = (0..64).map(|_| r.next() as u8).collect();
     let _ = ours[0].write_all(&(junk.len() as u32).to_le_bytes()).and_then(|()| ours[0].write_all(&junk));
+    let junked = Instant::now();
+    while !closed[0].load(Relaxed) && junked.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::thread::sleep(Duration::from_millis(200));
-    let shut: Vec<bool> = closed.iter().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    let shut: Vec<bool> = closed.iter().map(|c| c.load(Relaxed)).collect();
     if shut.first() != Some(&true) || shut[1..].contains(&true) {
         st.problems.push(format!("seed {seed}: after junk on line 0, the lines closed are {shut:?}"));
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let up = (0..20).any(|_| ask(port, "GET", "/_combd/ping", SLOW) == 200);
+    stop.store(true, Relaxed);
+    let up = (0..20).any(|_| ask(port, "GET", "/_combd/ping", SLOW).0 == 200);
     if !up {
         st.problems.push(format!("seed {seed}: the node stopped answering its check after a loop's junk"));
     }
