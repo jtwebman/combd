@@ -54,7 +54,7 @@ callers = ["api", "cart"]
 ```
 
 The top level takes only `app`, `vars`, `secrets`, `modules`, `http`,
-`ws`, `durable`, and `pool`.
+`ws`, `durable`, `pool`, and `env`.
 
 ## `[app]`
 
@@ -74,6 +74,9 @@ The org isn't in the manifest. It comes from who deployed the app with
 `combd deploy <dir> <org> <url>`, or on a single node from the app's
 folder, `<root>/<org>/<app>/`. Everything an app owns is scoped to
 `<org>/<app>`: its objects, its pools, its calls.
+
+With [environments](#environments), each one is an app of its own here,
+`<org>/shop@staging`.
 
 ## `[vars]`
 
@@ -275,6 +278,87 @@ module must exist in `modules/`. A compiled module is built by builders,
 and a deploy waits for its builds. See
 [Compiled modules and builders](builders.md).
 
+## Environments
+
+One manifest can say several environments of the app, like staging beside
+production. Each has its own domains, vars, secrets, objects, and pools:
+
+```toml
+[app]
+name = "shop"
+domains = ["shop.example.com"]
+
+[vars]
+API_URL = { type = "url", default = "https://api.example.com" }
+PG_MAX = 8
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+
+[http.api]
+module = "shop"
+routes = ["/api/*"]
+timeout_ms = 10000
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+max = "$PG_MAX"
+callers = ["api"]
+
+[env.staging]
+domains = ["staging.shop.example.com"]
+vars = { API_URL = "https://api.staging.example.com", PG_MAX = 2 }
+
+[env.staging.http.api]                      # only what differs
+timeout_ms = 60000
+```
+
+```sh
+combd deploy ./shop acme $URL                   # acme/shop, the default one
+combd deploy ./shop acme $URL --env staging     # acme/shop@staging
+```
+
+The top of the file is the default environment, and `[env]` changes
+nothing about it. An app that adds environments keeps its name, its
+objects, and its data.
+
+An environment is an app of its own to the rest of combd, named
+`<app>@<environment>`. So what keeps two apps apart keeps two environments
+apart: neither can call, read, or write the other's objects, and deploying,
+setting, rolling back, or removing one leaves the other as it was. Its name
+is lowercase letters, digits, `-` and `_`, at most 32, and a manifest has at
+most 64. Its processes see `COMBD_APP` as `shop@staging`.
+
+What it takes from the top of the file, and what it must say itself:
+
+| | In an environment |
+|---|---|
+| Modules, processes, routes, `callers`, `fetch`, settings | Inherited. `[env.<name>.<type>.<process>]` changes a setting at a time. It can't add a process. |
+| `domains` | Its own, required. No two environments may share one. |
+| `[vars]` | The names, types, and limits are inherited. The defaults aren't. |
+| `[secrets]` | The names are inherited. The values never are. |
+| A pool's `url` written out in the manifest | Not inherited. Say it again, or use a secret. |
+
+So a value that points at production never reaches staging because someone
+forgot to change it. Give a var its value in `vars`, or with
+`combd vars --env staging`. Set each secret for each environment with
+`combd secret put --env staging`, by the same name. A deploy that lacks
+one is refused, and says which. An optional var or secret that isn't set
+is just not there.
+
+Watch for three things combd can't tell apart. A setting written out on a
+process, like a `fetch` host, is inherited with the process. So is a
+module, with any address compiled into it. And two environments given the
+same database URL share that database.
+
+A route that names a host, like `shop.example.com/api/*`, has to be said
+again with the environment's host. Routes with no host follow the domains,
+and need nothing.
+
+Every environment is checked at each deploy, whichever one it's for, so a
+mistake in staging's table also stops a deploy of production.
+
 ## The dev environment
 
 On your machine, vars and secrets come from `combd.dev.toml`, `.yaml`, or
@@ -289,7 +373,9 @@ PG_MAX = 4
 pg-url = "postgres://me:pw@localhost/shop"
 ```
 
-`combd dev` and `combd serve-apps` read it. It holds secrets, so combd
+`combd dev` and `combd serve-apps` read it. It's your machine's, for
+whichever environment `combd dev --env <name>` runs. `serve-apps` runs the
+default one. It holds secrets, so combd
 refuses it if git tracks it. `git rm --cached` it and put it in
 `.gitignore`. It never goes up with a deploy.
 

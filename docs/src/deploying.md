@@ -31,6 +31,41 @@ combd status acme/shop https://node.example.com:9443
 Each prints the API's JSON answer, or the error and exits 1. Org and app
 names are lowercase letters, digits, `-` and `_`.
 
+### Environments
+
+Each command takes `--env <name>`, for one of the app's
+[environments](apps.md#environments). Without it, a command is about the
+default one.
+
+```sh
+printf %s "$STAGING_DB" | combd secret put acme/shop pg-url $URL --env staging
+combd deploy ./shop acme $URL --env staging
+combd vars acme/shop $URL LOG_LEVEL=debug --env staging
+combd status acme/shop $URL --env staging
+combd rollback acme/shop 3f9a... $URL --env staging
+combd remove acme/shop $URL --env staging
+```
+
+`acme/shop@staging` says the same as `acme/shop --env staging`, and it's
+the name in the admin API's paths, tokens' scopes, stats, and logs.
+
+- A name the manifest doesn't have stops the deploy, and the error lists
+  those it has. `--env` with nothing after it is an error too, so
+  `--env $NAME` with `NAME` unset never deploys the default one.
+- Like an app never deployed, an environment that isn't live takes vars and
+  secrets unchecked, so a misspelled `--env` there isn't caught until the
+  deploy says what's missing.
+- Versions are an environment's own. To move what you tried in staging to
+  production, deploy the same folder there: it's the same version.
+- `combd remove` takes down that environment alone. To take down the whole
+  app, remove each. Objects, vars, and secrets stay in the bucket, as an
+  app's do.
+
+**Update every node before the first deploy of a manifest with `[env]`.**
+A combd from before environments can't read one: it skips that version and
+keeps serving what it had, and it says so in its log. It may also run a
+staging object's due alarm with the wrong app's code.
+
 ### Reaching the node
 
 - **A node with a public certificate**, ending TLS itself with
@@ -116,7 +151,10 @@ token's scopes look like `<org>/<app>:<action>`, and any part may be `*`:
 | `secrets` | set and delete secrets |
 | `read` | read an app's live version |
 
-`acme/shop:deploy`, `acme/*:vars`, and `*/*:*` are all scopes. The
+`acme/shop:deploy`, `acme/*:vars`, and `*/*:*` are all scopes. An
+environment is named in full: `acme/shop@staging:*` is for staging alone,
+and `acme/shop:*` for the default environment alone. `acme/*` is every app
+in every environment, production too. The
 fleet-wide endpoints, `/v1/nodes` and `/v1/deploys`, take a `*/*:read` or
 `*/*:*` token.
 
@@ -160,6 +198,8 @@ POST   /v1/builds/next                       a builder's next job (signed by a b
 POST   /v1/builds/done                       what a builder built (signed by a builder key)
 GET    /                                     the panel
 ```
+
+`<app>` is `shop`, or `shop@staging` for an environment.
 
 Answers are JSON, the result with `200`, or `{"error": "..."}` with `400`
 for a bad request or a failed deploy, `401` for no token, `403` for a

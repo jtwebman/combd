@@ -77,14 +77,14 @@ pub struct Db {
 /// Where an object's file lives. Names come from users, so the file name is
 /// a hash of the name (SHA-256): no path tricks, no collisions, and no length
 /// limit. An app's objects (`<org>/<app>/...`) live in its own folder,
-/// `<org>/<app>/`, so an app's data can be found, sized, and deleted.
+/// `<org>/<app>/`, so an app's data can be found, sized, and deleted (an
+/// environment's in one of its own, `<org>/<app>@<env>/`).
 pub fn path_for(dir: &Path, name: &str) -> PathBuf {
     use sha2::Digest;
     let hex: String = sha2::Sha256::digest(name.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-    let ident = |s: &str| !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
     let mut parts = name.splitn(4, '/');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(org), Some(app), Some(_), Some(_)) if ident(org) && ident(app) => dir.join(org).join(app).join(format!("{hex}.sqlite")),
+        (Some(org), Some(app), Some(_), Some(_)) if crate::manifest::ident(org) && crate::manifest::app_ident(app) => dir.join(org).join(app).join(format!("{hex}.sqlite")),
         _ => dir.join(format!("{hex}.sqlite")),
     }
 }

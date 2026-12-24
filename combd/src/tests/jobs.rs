@@ -202,3 +202,53 @@ fn an_app_taken_down_leaves_its_objects_alone() {
     http::deploy_dir(&eng, &live, "local", &b).unwrap();
     assert!(eventually(15_000, || to_b("GET", "/room/x/alarms", "").contains("\"fired\":1")), "{}", to_b("GET", "/room/x/alarms", ""));
 }
+
+/// A cell that won't start is a 500 at once in a fleet too, and its object
+/// takes the next request: the core must hear that the first one ended.
+#[test]
+fn a_cell_that_wont_start_says_so_in_a_fleet() {
+    let Some(base) = s3::S3::from_env() else {
+        eprintln!("skipping: set COMBD_S3 to test fleet mode against a real bucket");
+        return;
+    };
+    let late = host::now_ms() + 6000;
+    let wasm = wat::parse_str(format!(
+        r#"(module (import "combd" "now_ms" (func $now (result i64))) (memory (export "memory") 2)
+        (func (export "_initialize") (if (i64.gt_s (call $now) (i64.const {late})) (then unreachable)))
+        (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+        (func (export "release") (param i32 i32))
+        (func (export "handle") (param i32 i32) (result i64) (i64.const 6))
+        (data (i32.const 0) "200 ok"))"#
+    ))
+    .unwrap();
+    let dir = store::tempdir::Dir::new();
+    std::fs::create_dir(dir.0.join("modules")).unwrap();
+    std::fs::write(manifest::module_path(&dir.0, "m"), wasm).unwrap();
+    std::fs::write(dir.0.join("combd.toml"), "[app]\nname = \"late\"\n[durable.o]\nmodule = \"m\"\nroutes = [\"/o/:id/*\"]\n").unwrap();
+    let (a, _) = http::load_app(&interp::Interp { max_pages: 16384 }, &dir.0).unwrap();
+    wire::make_certs(&dir.0.join("certs"), 1).unwrap();
+    let wire_port = free_ports(1)[0];
+    let fc = fleet::FleetCfg {
+        node: 0,
+        lease_ms: LEASE_MS,
+        replicas: 0,
+        s3: s3::S3 { bucket: ready_bucket(&base), ..base },
+        peers: HashMap::from([(0, format!("127.0.0.1:{wire_port}"))]),
+        wire_port,
+        wire_certs: Some(dir.0.join("certs")),
+        insecure: false,
+        upload_ms: 0,
+        upload_bytes: 1 << 20,
+        read_lease: true,
+        regions: HashMap::new(),
+        place_ms: 0,
+        areas: HashMap::new(),
+    };
+    let (port, ..) = server_app(interp::Interp { max_pages: 16384 }, http::Config { fleet: Some(fc), ..cfg(&dir.0.join("d"), 1) }, move |_| a);
+    assert!(eventually(5000, || http(port, "GET", "/o/a/x", "").0 == 200), "before then, it starts");
+    std::thread::sleep(Duration::from_millis((late - host::now_ms()).max(0) as u64 + 100));
+    for _ in 0..3 {
+        let t = Instant::now();
+        assert_eq!((http(port, "GET", "/o/b/x", "").0, t.elapsed() < Duration::from_secs(5)), (500, true), "after {:?}", t.elapsed());
+    }
+}

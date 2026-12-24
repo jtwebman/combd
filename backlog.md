@@ -72,7 +72,7 @@ its own.
    - Caps on subscribers, message size, calls in flight, and stored backlog; at a cap, the source stops pulling. The simulator covers moves, crashes, and duplicates.
 9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8.
 10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, telling a sidecar which app asks, and a private CA. What 2 left for later goes for these too.
-11. **Environments.** Staging and production of one app, each with its own domains, vars, secrets, and objects.
+11. **Environments.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/apps.md`). Left for later: a scope for every environment of one app (`acme/shop@*`), environments with `serve-apps`, and a list of an app's environments from the admin API.
 
 ## Later
 

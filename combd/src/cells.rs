@@ -2332,7 +2332,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 Ok(Runs::Done) => continue,
                 Err(reply) => {
                     for o in std::iter::once(origin).chain(more) {
-                        let _ = self.answer(o, reply.clone());
+                        self.refuse(name, o, reply.clone());
                     }
                 }
             }
@@ -2582,9 +2582,18 @@ impl<E: Engine> CellLoop<'_, E> {
         match self.run_object(&name, origin, req, vec![]) {
             Ok(Runs::Yes | Runs::Done) => {}
             Ok(Runs::No) => self.fleet_skip(&name, origin),
-            Err(reply) => {
-                let _ = self.answer(origin, reply);
-            }
+            Err(reply) => self.refuse(&name, origin, reply),
+        }
+    }
+
+    /// An object's request that never ran: its answer. In a fleet the core
+    /// must hear that it's over and changed nothing, or its client waits for
+    /// good, and the object can't move.
+    fn refuse(&mut self, name: &str, origin: Origin, reply: Reply) {
+        if let Origin::Fleet(req) = origin {
+            let _ = self.up(Up::Ran { name: name.to_string(), req, reply, wrote: None, ws: vec![], rest: vec![] });
+        } else {
+            let _ = self.answer(origin, reply);
         }
     }
 
@@ -2595,13 +2604,8 @@ impl<E: Engine> CellLoop<'_, E> {
         match origin {
             // (Not here any more: dropped while it waited; the core failed it.)
             Origin::Fleet(_) if !self.objects.contains_key(name) => {}
-            Origin::Fleet(req) => {
-                let _ = self.up(Up::Ran { name: name.to_string(), req, reply: gone_reply(), wrote: None, ws: vec![], rest: vec![] });
-            }
             Origin::Alarm { .. } => self.alarms.push(Reverse((now_ms() + GONE_AGAIN_MS, name.to_string()))),
-            o => {
-                let _ = self.answer(o, gone_reply());
-            }
+            o => self.refuse(name, o, gone_reply()),
         }
     }
 

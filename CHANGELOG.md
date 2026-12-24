@@ -85,6 +85,16 @@
   removed) ran on the node's first process instead, which can be another
   app's: a leftover alarm was enough. Now nothing runs on it, its storage
   stays as it was, and its alarm fires once the app is back.
+- Environments (`[env.staging]`, and `--env staging` on `combd deploy` and
+  the rest): one manifest, and for each environment its own domains, vars,
+  secrets, objects, pools, versions, and token scopes. It's an app of its
+  own to combd, `shop@staging`. Domains, vars' defaults, secrets, and pool
+  URLs written out are never inherited, and a deploy that lacks one says
+  which. The default environment keeps its name and data. Update every node
+  first.
+- Fixed: in a fleet, a request to an object whose cell couldn't start (its
+  module's start crashed, or its storage failed) was never answered, and the
+  object couldn't move. It's a 500 at once now, as on one node.
 
 ## 0.1.0 (2026-12-23)
 
