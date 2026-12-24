@@ -149,6 +149,14 @@
   `combd-sdk`: `cell_async!(worker, async object)`.
 - Fixed: in a fleet, what an object sent to a WebSocket before accepting it
   was lost, like the past messages `examples/chat` sends to who joins.
+- Fixed: in a fleet, an object dropped and restored on the same node while an
+  old request of it still waited (on a query, say) could be damaged by that
+  request's end: a half-done transaction committed, and later writes going to
+  the old, deleted file.
+- Fixed: on one node, a failed fsync while the object's next request ran
+  stopped its event loop's cells.
+- Fixed: in a fleet, an object whose changes couldn't be read to upload them
+  took requests and never answered.
 
 ## 0.1.0 (2026-12-23)
 

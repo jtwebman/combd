@@ -18,12 +18,6 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
   `combd watch` warns before a certificate ends.
 - Suspected bugs, seen while making the tests steady (each needs a test that
   shows it first):
-  - From reading, not shown yet: an object that takes one request at a time
-    can make a `call` or a `fetch` that rests on a write that isn't safe yet
-    (the one before it, still on its way to the disk or the bucket).
-  - The same: after a seal that failed, the ownership core isn't told, and may
-    wait for it for good. And if an object is dropped and restored while an
-    old task of it runs, that task may act on the new one.
   - The limits on a statement (100 ms) and on a request's host time (1 s) are
     wall time, so a busy machine can stop a request that did little.
     `a_big_wal_is_checkpointed_once` may fail there for this reason.

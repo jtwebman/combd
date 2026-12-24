@@ -1351,6 +1351,31 @@ impl<E: Engine> CellLoop<'_, E> {
         let _ = self.up(Up::Db { to: CallTo::Park(park), proc, ask });
     }
 
+    /// Its object was dropped while it ran, and may be here again, restored:
+    /// another database, which this one has no part in.
+    fn outlived(&self, t: &mut Task<E>) -> bool {
+        let Some(name) = t.obj.as_ref().filter(|_| !self.app.procs[t.cell.proc].socket) else { return false };
+        let now = self.objects.get(name).map(|o| Arc::as_ptr(&o.db));
+        now != t.cell.host().db.as_ref().map(Arc::as_ptr)
+    }
+
+    /// The end of such a request: its cell goes, and its transaction with it.
+    /// In a fleet the core failed it as it dropped the object.
+    fn finish_outlived(&mut self, t: Task<E>) -> Option<(Reply, Vec<WsOut>)> {
+        if let Origin::Fleet(_) = t.origin {
+            return None;
+        }
+        // Still due, if it was an alarm: storage says so when it's looked at.
+        if let (Origin::Alarm { .. }, Some(name)) = (t.origin, t.obj) {
+            self.alarms.push(Reverse((now_ms() + ALARM_BACKOFF_MS, name)));
+        }
+        let reply = Reply::new(500, "{\"error\":\"storage\"}");
+        for origin in t.more {
+            let _ = self.answer(origin, reply.clone());
+        }
+        Some((reply, vec![]))
+    }
+
     /// The handles a waiter's request opened.
     fn pg_mut<'t>(&'t mut self, w: &'t mut Waiter<E>) -> Option<&'t mut Vec<u64>> {
         match w {
@@ -1369,9 +1394,17 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             return;
         };
+        let gone = match &mut w {
+            Waiter::Here(t, _) => self.outlived(t),
+            Waiter::Job(_) => false,
+        };
         let (value, out) = match done {
             Back::Answer(a) => (a.len() as u64, a),
             Back::Failed(e) => (0, json_err(&e)),
+            Back::Handle(h, _) if gone => {
+                let _ = self.up(Up::DbClose(h));
+                (0, json_err("the object is gone"))
+            }
             Back::Handle(h, idle) => {
                 let obj = self.of(&w).and_then(|(_, _, obj, _)| obj.cloned());
                 self.pg_of.insert(h, (obj.clone(), idle));
@@ -1879,7 +1912,10 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A cell that trapped is never used again. Its memory is half an
     /// operation, and the guard-page AOT tier doesn't promise it's exact
     /// at a trap either (LLVM may drop a store around a load that faults).
-    fn finish_task(&mut self, t: Task<E>, answer: Result<Vec<u8>, String>) -> Option<(Reply, Vec<WsOut>)> {
+    fn finish_task(&mut self, mut t: Task<E>, answer: Result<Vec<u8>, String>) -> Option<(Reply, Vec<WsOut>)> {
+        if self.outlived(&mut t) {
+            return self.finish_outlived(t);
+        }
         let Task { mut cell, obj, origin, ws_open, ws_drop, pg, more, .. } = t;
         // A batch: an answer each, in order. A count that's off fails them all.
         let (answer, rest) = if more.is_empty() {
@@ -3023,6 +3059,100 @@ mod tests {
         let mut pool = vec![(1, old), (2, old)];
         trim_idle(&mut pool, Duration::from_secs(60));
         assert_eq!(pool.iter().map(|x| x.0).collect::<Vec<_>>(), [2], "the newest stays, however old");
+    }
+
+    type L<'a> = CellLoop<'a, crate::interp::Interp>;
+
+    /// guest-sdk's cells, driven by hand: no node, no line.
+    fn driven(node: Option<u32>, f: impl FnOnce(&mut L, &str)) {
+        let dir = crate::store::tempdir::Dir::new();
+        let built = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-sdk/target/wasm32-unknown-unknown/release")).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "wasm")).unwrap();
+        std::fs::create_dir(dir.0.join("modules")).unwrap();
+        std::fs::copy(built, crate::manifest::module_path(&dir.0, "guest")).unwrap();
+        std::fs::write(dir.0.join("combd.toml"), "[app]\nname = \"x\"\n[http.worker]\nmodule = \"guest\"\nroutes = [\"/sleep/*\"]\ncallers = [\"object\"]\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\n").unwrap();
+        let eng = crate::interp::Interp { max_pages: 16384 };
+        let (app, _) = crate::http::load_app(&eng, &dir.0).unwrap();
+        let set = Settings { data: dir.0.join("data"), threads: 1, idle: Duration::from_secs(60), max_awake: 100, max_objects: 100, cpu_threads: 0, environ: Default::default(), node };
+        std::fs::create_dir(&set.data).unwrap();
+        let (cells, progs, cpu) = (Cells::start(&set.data, Duration::ZERO, |_, _| {}), Progs::new(), Cpu::new(0, vec![]));
+        let mut c = CellLoop::new(&eng, &set, &cells, &progs, &cpu, 0);
+        c.on_down(Down::Deploy(app.for_cells(0)));
+        let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
+        let name = c.app.object_name(proc, "o");
+        f(&mut c, &name);
+    }
+
+    /// Run until nothing can go on by itself; what the cells said.
+    fn turn(c: &mut L) -> Vec<Up> {
+        while c.busy() {
+            c.round_begin();
+            while c.round_some(64).unwrap() {}
+            c.round_end();
+        }
+        c.take_ups().into()
+    }
+
+    fn ask(c: &mut L, obj: &str, origin: Origin, req: &str) -> Vec<Up> {
+        c.on_down(Down::Run { origin, name: obj.into(), req: req.into(), new: true });
+        turn(c)
+    }
+
+    /// The one `call` in `ups`: where its answer goes.
+    fn waits(ups: &[Up]) -> CallTo {
+        let all: Vec<_> = ups.iter().filter_map(|u| if let Up::Call { to: Some(to), .. } = u { Some(*to) } else { None }).collect();
+        assert_eq!(all.len(), 1, "{ups:?}");
+        all[0]
+    }
+
+    fn back(c: &mut L, to: CallTo) -> Vec<Up> {
+        c.on_down(Down::Back { to, back: Back::Answer(b"{\"status\":200,\"body\":\"\"}".to_vec()) });
+        turn(c)
+    }
+
+    /// An object dropped and restored while a request of it waited (another
+    /// node had it meanwhile): what's left of that request touches nothing
+    /// of the new one, not its transaction, and not its cell.
+    #[test]
+    fn an_old_request_leaves_the_restored_object_alone() {
+        driven(Some(0), |c, obj| {
+            let restore = |c: &mut L, act| {
+                c.on_down(Down::Restore { name: obj.into(), act, segs: Ok(vec![]), image: None });
+                assert!(matches!(&turn(c)[..], [Up::Restored { alarm: Some(_), .. }]));
+            };
+            let ran = |ups: &[Up]| ups.iter().filter_map(|u| if let Up::Ran { req, reply, .. } = u { Some((*req, reply.status)) } else { None }).collect::<Vec<_>>();
+            restore(c, 1);
+            let old = waits(&ask(c, obj, Origin::Fleet(1), "do POST /slow"));
+            c.on_down(Down::Drop { name: obj.into() });
+            restore(c, 2);
+            let new = waits(&ask(c, obj, Origin::Fleet(2), "do POST /slow"));
+            let db = c.objects[obj].db.clone();
+            let ups = back(c, old);
+            assert!(ran(&ups).is_empty(), "the core failed it when it dropped the object: {ups:?}");
+            assert!(c.objects[obj].busy, "the new one's request is still at work");
+            assert!(db.lock().unwrap().begin().is_err(), "and its transaction open");
+            assert_eq!(ran(&back(c, new)), [(2, 200)]);
+            assert!(Arc::ptr_eq(c.objects.get_mut(obj).unwrap().cell.as_mut().unwrap().host().db.as_ref().unwrap(), &db), "its own cell stays");
+            assert_eq!(ran(&ask(c, obj, Origin::Fleet(3), "do POST /count?as=n")), [(3, 200)]);
+            c.on_down(Down::Seal { name: obj.into(), act: 2, image: None });
+            assert!(matches!(&turn(c)[..], [Up::Sealed { act: 2, changes: Ok(b), .. }] if !b.is_empty()));
+            let ups = ask(c, obj, Origin::Fleet(4), "do GET /kv");
+            assert!(matches!(&ups[..], [Up::Ran { reply, .. }] if String::from_utf8_lossy(&reply.body) == "[[\"n\",1],[\"slow\",1]]"), "{ups:?}");
+        });
+    }
+
+    /// One node: the disk fails (an fsync) while the next request is at
+    /// work. The object goes, that request fails, and the cells go on.
+    #[test]
+    fn an_fsync_fails_while_the_next_request_runs() {
+        driven(None, |c, obj| {
+            ask(c, obj, Origin::Token(1), "do POST /count?as=n");
+            let at = waits(&ask(c, obj, Origin::Token(2), "do POST /slow"));
+            c.synced(obj, 1, false).unwrap();
+            let status = |ups: Vec<Up>| ups.into_iter().filter_map(|u| if let Up::Answer { token, reply } = u { Some((token, reply.status)) } else { None }).collect::<Vec<_>>();
+            assert_eq!(status(turn(c)), [(1, 500)]);
+            assert_eq!(status(back(c, at)), [(2, 500)]);
+            assert!(!c.objects.contains_key(obj));
+        });
     }
 }
 

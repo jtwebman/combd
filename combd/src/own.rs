@@ -235,6 +235,8 @@ pub enum Event {
     Part { obj: Obj, act: Act, req: ReqId, changed: bool },
     /// The changes since the last seal: the next entry.
     Sealed { obj: Obj, act: Act, changes: Vec<u8> },
+    /// The executor couldn't seal it, and dropped it: `Lost`, for one object.
+    Gone { obj: Obj, act: Act },
     /// The executor rebuilt the object from its segments (or couldn't).
     Restored { obj: Obj, act: Act, ok: bool },
     /// The image `Restore` asked for is written: once ownership is proven
@@ -357,7 +359,8 @@ pub struct Bugs {
     /// Compaction: delete by the newest image the listing shows, not the one
     /// the round proved (a later one may be unproven).
     pub gc_newest_image: bool,
-    /// The executor lost everything (`Event::Lost`), and the core serves on
+    /// The executor lost everything (`Event::Lost`) or one object
+    /// (`Event::Gone`), and the core serves on
     /// as if it hadn't.
     pub ignore_lost: bool,
     /// A stretch's writes don't count (`Event::Part`): what it lets out
@@ -1198,7 +1201,12 @@ impl Core {
                     self.reply(now, w, res);
                 }
             }
-            Event::Lost if self.bugs.ignore_lost => {}
+            Event::Lost | Event::Gone { .. } if self.bugs.ignore_lost => {}
+            Event::Gone { obj, act } => {
+                if self.serving(obj, act).is_some() {
+                    self.drop_obj(obj);
+                }
+            }
             Event::Lost => {
                 let gone: Vec<Obj> = self.objs.iter().filter(|(_, st)| matches!(st.phase, Phase::Serving(_)) || st.restoring).map(|(&o, _)| o).collect();
                 for o in gone {

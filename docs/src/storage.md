@@ -47,6 +47,13 @@ The host opens a transaction before each request and commits it after.
 An alarm set in a request commits with it. WebSocket messages and `send`s
 from a request go out only after it commits and its writes are safe.
 
+A `call`, a `fetch`, or a query is different: the request waits for its
+answer, so it goes out at once, in the middle of the transaction. If the
+request then crashes, or its node does, the other side has done its part
+and the object's own writes are gone, its last request's too if they
+weren't safe yet. For work that must happen exactly when the writes do, use
+a [durable send](messages.md), or make the other side fine with a repeat.
+
 An object with [`max_concurrent`](processes.md#many-requests-at-once) takes
 other requests while one waits. There, each stretch of a request between two
 waits is its own transaction, and what it asks for at the wait goes out only

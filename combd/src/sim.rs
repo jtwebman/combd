@@ -22,6 +22,8 @@
 //! - with `cells`, a process's executor dies (a node's cells' process) and
 //!   another starts, while the process and its core go on: its data, and
 //!   every answer it hadn't sent, are gone (`Event::Lost`),
+//! - with `bad_seals`, a seal fails now and then, and the executor drops the
+//!   object (`Event::Gone`),
 //! - with `parts`, half the requests run in two stretches, others in
 //!   between (`Event::Part`): what the first lets out is checked as an
 //!   answer is.
@@ -123,6 +125,8 @@ pub struct Settings {
     /// Now and then a process's executor dies and another starts (a node's
     /// cells' process), and its answers take 0 to 3 ms, so some are lost.
     pub cells: bool,
+    /// Now and then a seal fails (a disk that's full, or broken).
+    pub bad_seals: bool,
     /// Requests that wait halfway, letting others run.
     pub parts: bool,
     pub bugs: Bugs,
@@ -130,7 +134,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { nodes: 3, objects: 2, clients: 6, duration: 20_000, lost: 0.03, crash: 0.005, freeze: 0.005, replicas: 0, splits: false, wipes: false, loss: false, lease: true, uploads: None, beats: false, peer_ms: None, moves: false, cells: false, parts: false, bugs: Bugs::default() }
+        Settings { nodes: 3, objects: 2, clients: 6, duration: 20_000, lost: 0.03, crash: 0.005, freeze: 0.005, replicas: 0, splits: false, wipes: false, loss: false, lease: true, uploads: None, beats: false, peer_ms: None, moves: false, cells: false, bad_seals: false, parts: false, bugs: Bugs::default() }
     }
 }
 
@@ -163,6 +167,8 @@ pub struct Stats {
     pub lost: u64,
     /// Executors lost while their process went on (`cells`).
     pub cells_lost: u64,
+    /// Seals that failed (`bad_seals`).
+    pub seals_lost: u64,
     /// First stretches whose output left (`parts`).
     pub parts: u64,
     /// The longest time any object went without an acknowledged write, in ms
@@ -793,6 +799,11 @@ impl Sim {
                 let (d, gen) = (1 + self.rng.below(100), self.procs[p].exec);
                 self.at(d, Msg::Rest(p, gen, obj, act, req));
             }
+            Effect::Seal { obj, act, .. } if self.s.bad_seals && self.faulty() && self.rng.chance(0.01) => {
+                self.stats.seals_lost += 1;
+                self.procs[p].data.remove(&obj);
+                self.exec_answer(p, Event::Gone { obj, act });
+            }
             Effect::Seal { obj, act, image } => {
                 let d = self.procs[p].data.entry(obj).or_default();
                 let changes = encode(&std::mem::take(&mut d.unsealed));
@@ -1134,6 +1145,7 @@ pub fn run_with(seeds: std::ops::Range<u64>, settings: &dyn Fn() -> Settings) ->
         total.wipes += s.wipes;
         total.lost += s.lost;
         total.cells_lost += s.cells_lost;
+        total.seals_lost += s.seals_lost;
         total.parts += s.parts;
         total.max_gap = total.max_gap.max(s.max_gap);
         total.probe_ms = total.probe_ms.max(s.probe_ms);
@@ -1317,6 +1329,23 @@ mod tests {
         }
         let (_, bad) = run_with(0..300, &|| Settings { replicas: 2, cells: true, wipes: true, loss: true, ..Settings::default() });
         assert!(bad.is_none(), "with a lost disk and a lost node: {bad:?}");
+    }
+
+    /// A seal fails, and the object goes from its executor alone
+    /// (`Event::Gone`): nothing acknowledged is lost, and it's served again.
+    /// A core that isn't told waits for that seal for good, and is caught.
+    #[test]
+    fn a_failed_seal_loses_nothing() {
+        for replicas in [0, 2] {
+            let all = || Settings { replicas, bad_seals: true, cells: true, parts: true, moves: true, splits: true, beats: true, ..Settings::default() };
+            for (s, bad) in [run_with(0..300, &|| Settings { replicas, bad_seals: true, ..Settings::default() }), run_with(0..300, &all)] {
+                assert!(bad.is_none(), "replicas {replicas}: {bad:?}");
+                assert!(s.seals_lost > 100 && s.writes_acked > 10_000, "{s:?}");
+            }
+            let ignore = Bugs { ignore_lost: true, ..Bugs::default() };
+            let (_, bad) = run_with(0..300, &|| Settings { replicas, bad_seals: true, bugs: ignore, ..Settings::default() });
+            assert!(bad.is_some(), "replicas {replicas}: a core that isn't told wasn't caught");
+        }
     }
 
     /// Requests that wait halfway, with others in between: what a stretch

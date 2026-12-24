@@ -4348,9 +4348,10 @@ impl Loop<'_> {
     /// alarm nobody finds. (Not what storage reads now: a request may be
     /// mid-transaction.)
     fn sealed(&mut self, name: String, act: Act, changes: Result<Vec<u8>, String>, image: Option<(String, Vec<u8>)>) {
+        // The cells dropped it, with what it hadn't sealed: so does the core
+        // (failing what waits on that), to claim it again when asked.
         let Ok(changes) = changes else {
-            self.owned.remove(&name);
-            return;
+            return self.core_on(own::Event::Gone { obj: own::obj_id(&name), act });
         };
         if let Some(f) = self.owned.get_mut(&name) {
             f.image = image;
