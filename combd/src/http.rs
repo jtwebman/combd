@@ -579,7 +579,12 @@ enum Asker {
     Cell(CallTo),
     /// An object's durable send (`jobs.rs`), by its id.
     Job(String, u64),
+    /// An app's schedules, told to start (`cron.rs`).
+    Cron(usize),
 }
+
+/// The most of a consumer's answer its queue gets.
+const ANSWER_MAX: usize = 256 << 10;
 
 /// Between loops.
 enum Msg {
@@ -1566,6 +1571,8 @@ pub(crate) fn serve_linked(live: &Live, port: u16, mut cfg: Config, link: Option
                     live,
                     // None yet: the first turn sends the cells all of it.
                     app_gen: u64::MAX,
+                    crons: HashMap::new(),
+                    crons_seen: None,
                     cells_progs: 0,
                     sh,
                     me,
@@ -1646,6 +1653,10 @@ struct Loop<'a> {
     app: Arc<App>,
     live: &'a Live,
     app_gen: u64,
+    /// The apps' schedules (their process, `cron::PROC`) told to start: when
+    /// to say it again, `None` once one took it. Loop 0's.
+    crons: HashMap<usize, Option<Instant>>,
+    crons_seen: Option<Instant>,
     sh: &'a Shared,
     me: usize,
     inbox: Receiver<Msg>,
@@ -2097,6 +2108,7 @@ impl Loop<'_> {
                 }
             }
             self.calls_due();
+            self.cron_start();
             self.flush_line()?;
         }
         Ok(())
@@ -3636,7 +3648,10 @@ impl Loop<'_> {
         let t = self.app.proc_in(tenant, target).filter(allowed).ok_or_else(|| format!("denied: {caller} may not call {target}"))?;
         let proc = &self.app.procs[t];
         let method = v["method"].as_str().unwrap_or("POST");
-        if !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(&method) {
+        // Its own two are how a process knows a schedule or a queue by its
+        // method: nothing else can send them, from outside or in.
+        let own = me.builtin.is_some() && ["CRON", "QUEUE"].contains(&method);
+        if !own && !METHODS.contains(&method) {
             return Err(format!("method {method:?}"));
         }
         let path = v["path"].as_str().unwrap_or("/");
@@ -3743,7 +3758,16 @@ impl Loop<'_> {
         let Some((to, _)) = self.calls.remove(&id) else { return };
         let to = match to {
             Asker::Cell(to) => to,
-            Asker::Job(name, id) => return self.job_answered(name, id, r.status, &String::from_utf8_lossy(&r.body[..r.body.len().min(500)])),
+            Asker::Cron(p) => return self.cron_told(p, r.status),
+            // A queue reads its consumer's answer. Others need only the why.
+            Asker::Job(name, id) => {
+                let whole = self.app.proc_of(&name).is_some_and(|p| p.builtin.is_some());
+                return match (whole, r.body.len()) {
+                    (true, ANSWER_MAX..) => self.job_answered(name, id, 0, "the answer's too long"),
+                    (true, n) => self.job_answered(name, id, r.status, &String::from_utf8_lossy(&r.body[..n])),
+                    (false, n) => self.job_answered(name, id, r.status, &String::from_utf8_lossy(&r.body[..n.min(500)])),
+                };
+            }
         };
         // Bytes that aren't text can't go in JSON as they are: `body_b64` has
         // them, and `body` what can be read.
@@ -3758,6 +3782,37 @@ impl Loop<'_> {
         self.down(Down::Back { to, back: Back::Answer(payload) });
     }
 
+    /// Apps with schedules that are new here (a deploy, or this node's
+    /// start) have the object that keeps them told: it takes up what changed,
+    /// and sets its alarm. Every node does, and again until it's answered; it
+    /// comes to nothing the second time.
+    fn cron_start(&mut self) {
+        let now = Instant::now();
+        if self.me != 0 || self.line.is_none() || self.crons_seen.is_some_and(|t| now < t + Duration::from_millis(500)) {
+            return;
+        }
+        self.crons_seen = Some(now);
+        let app = self.app.clone();
+        self.crons.retain(|&p, _| app.procs.get(p).is_some_and(|x| !x.retired));
+        for (p, _) in app.procs.iter().enumerate().filter(|(_, x)| !x.retired && x.name == crate::cron::PROC) {
+            if self.crons.get(&p).is_some_and(|again| again.is_none_or(|t| t > now)) {
+                continue;
+            }
+            self.crons.insert(p, Some(now + Duration::from_secs(60)));
+            self.next_call += 1;
+            self.calls.insert(self.next_call, (Asker::Cron(p), now + Duration::from_secs(30)));
+            let (origin, name) = (Origin::Call(self.me, self.next_call), app.object_name(p, crate::builtin::ID));
+            if let Err(e) = self.run_obj(origin, name, "do START /".into()) {
+                eprintln!("cron: {e}");
+            }
+        }
+    }
+
+    /// Done, or again in a while.
+    fn cron_told(&mut self, p: usize, status: u16) {
+        self.crons.insert(p, (status != 200).then(|| Instant::now() + Duration::from_secs(2)));
+    }
+
     /// `call`s past their time get a timeout.
     fn calls_due(&mut self) {
         let now = Instant::now();
@@ -3765,6 +3820,7 @@ impl Loop<'_> {
         for id in late {
             let (to, _) = self.calls.remove(&id).unwrap();
             match to {
+                Asker::Cron(p) => self.cron_told(p, 0),
                 Asker::Job(name, id) => self.job_answered(name, id, 0, "timeout"),
                 Asker::Cell(to) => self.call_reply(to, json_err("timeout")),
             }

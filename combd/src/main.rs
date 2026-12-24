@@ -1503,6 +1503,7 @@ mod tests {
     mod cpu;
     mod edge;
     mod jobs;
+    mod queue;
     mod env;
     mod streams;
     use super::*;

@@ -2687,7 +2687,7 @@ impl<E: Engine> CellLoop<'_, E> {
             let kept = if req.starts_with("do JOBDONE ") {
                 jobs::settle(&db, &req, now_ms()).map(|s| match s {
                     Settled::Kept => alone = Some(Reply::new(200, "")),
-                    Settled::GivenUp(tell) => req = tell,
+                    Settled::GivenUp(tell) | Settled::Answered(tell) => req = tell,
                 })
             } else {
                 jobs::note_of(&req).map_or(Ok(()), |n| {

@@ -15,6 +15,9 @@
 //! goes, and sent again if its answer is lost. So a message is done at least
 //! once, and a consumer can see one twice; its `id` is the same.
 
+use crate::builtin::{Ask, Kind};
+use crate::host::{now_ms, HostState};
+use crate::manifest::Process;
 use crate::store::Db;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -46,6 +49,92 @@ pub struct Cfg {
     pub at_once: usize,
     /// `dead_letter_queue`.
     pub dead: Option<String>,
+}
+
+/// The settings are Cloudflare's, by name and unit (times in seconds).
+/// `consumer` and `dead_letter_queue` are the manifest's to check: they name
+/// processes (`manifest::from_tree`).
+pub const KIND: Kind = Kind {
+    name: "combd:queue",
+    settings: r#"
+        consumer = { type = "string" }
+        max_batch_size = { type = "int", min = 1, max = 100, default = 10 }
+        max_batch_timeout = { type = "int", min = 0, max = 60, default = 5 }
+        max_retries = { type = "int", min = 0, max = 100, default = 3 }
+        retry_delay = { type = "int", min = 0, max = 43200, default = 0 }
+        max_concurrency = { type = "int", min = 1, max = 250, default = 10 }
+        "dead_letter_queue?" = { type = "string" }
+    "#,
+    config,
+    check: |c| cfg(c).map(|_| ()),
+    run,
+};
+
+fn config(_: &std::path::Path, name: &str, p: &Process) -> Result<(Vec<u8>, u32), String> {
+    let s = |k: &str| p.settings.get(k).cloned().unwrap_or_default();
+    let all = ["consumer", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay", "max_concurrency", "dead_letter_queue"];
+    let mut v: serde_json::Map<String, Value> = all.iter().map(|k| (k.to_string(), s(k))).collect();
+    v.insert("name".into(), name.into());
+    Ok((Value::Object(v).to_string().into_bytes(), 0))
+}
+
+fn cfg(config: &[u8]) -> Result<Cfg, String> {
+    let v: Value = serde_json::from_slice(config).map_err(|_| "queue: bad config")?;
+    let n = |k: &str, max: u64| v[k].as_u64().filter(|n| *n <= max).ok_or(format!("queue: bad {k}"));
+    let s = |k: &str| v[k].as_str().map(String::from);
+    Ok(Cfg {
+        name: s("name").ok_or("queue: no name")?,
+        consumer: s("consumer").ok_or("queue: no consumer")?,
+        size: n("max_batch_size", 100)?.max(1) as usize,
+        timeout: n("max_batch_timeout", 60)? as i64 * 1000,
+        retries: n("max_retries", 100)? as u32,
+        delay: n("retry_delay", 43_200)? as i64 * 1000,
+        at_once: n("max_concurrency", 250)?.max(1) as usize,
+        dead: s("dead_letter_queue"),
+    })
+}
+
+/// `POST /` puts messages in, `GET /` says how many there are. The rest is
+/// the host's: a batch's answer, or that it had none, and the alarm.
+fn run(st: &mut HostState, config: &[u8], ask: &Ask) -> Result<Vec<u8>, String> {
+    let c = cfg(config)?;
+    let now = now_ms();
+    let db = st.db.clone().ok_or("queue: no storage")?;
+    let (had, wake, answer) = {
+        let db = db.lock().unwrap();
+        let id = || ask.path.trim_start_matches('/').parse().unwrap_or(0);
+        let answer = match ask.method {
+            "POST" => match put(&db, ask.body, now)? {
+                Put::Ids(ids) => format!("200 {}", json!({ "ids": ids })),
+                Put::Bad(why) => return Ok(format!("400 {}", json!({ "error": why })).into_bytes()),
+                Put::Full => return Ok(b"507 {\"error\":\"the queue is full\"}".to_vec()),
+            },
+            "GET" => {
+                let (n, bytes) = sums(&db)?;
+                format!("200 {}", json!({ "messages": n, "bytes": bytes }))
+            }
+            "ANSWERED" => {
+                answered(&db, &c, id(), Some(ask.body), now)?;
+                "200 {}".into()
+            }
+            "UNSENT" => {
+                let v: Value = serde_json::from_slice(ask.body).unwrap_or_default();
+                if v["method"] == "QUEUE" {
+                    answered(&db, &c, id(), None, now)?;
+                } else {
+                    eprintln!("queue {:?}: a message for its dead_letter_queue couldn't be sent: {} {}", c.name, v["status"], v["error"].as_str().unwrap_or(""));
+                }
+                "200 {}".into()
+            }
+            "ALARM" => "200 {}".into(),
+            _ => return Ok(b"405 {\"error\":\"POST messages, or GET how many there are\"}".to_vec()),
+        };
+        (db.alarm(), beat(&db, &c, now)?, answer)
+    };
+    if had != wake {
+        st.set_alarm(wake)?;
+    }
+    Ok(answer.into_bytes())
 }
 
 fn sql(e: rusqlite::Error) -> String {
@@ -168,10 +257,18 @@ fn bury(db: &Db, cfg: &Cfg, id: i64, tries: u32, now: i64) -> Result<(), String>
     db.job_add(msg.to_string().as_bytes(), now).map_err(sql)?.map(|_| ()).ok_or("queue: its dead_letter_queue is behind".into())
 }
 
-/// Send what's ready, as many batches as may be at work, and set the alarm
-/// for the next. At the end of every request.
-pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<(), String> {
+/// Send what's ready, as many batches as may be at work, and say when to
+/// look again. At the end of every request.
+pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<Option<i64>, String> {
     tables(db)?;
+    // A batch whose send is over, and whose answer never got here (the
+    // object crashed on it, over and over): its messages are out no more.
+    let outs: Vec<i64> = db.hosted(|c| c.prepare_cached("SELECT DISTINCT batch FROM _combd_queue WHERE batch > 0")?.query_map([], |r| r.get(0))?.collect()).map_err(sql)?;
+    for job in outs {
+        if !db.job_waits(job).map_err(sql)? {
+            answered(db, cfg, job, None, now)?;
+        }
+    }
     let mut out: usize = db.hosted(|c| c.query_row("SELECT count(DISTINCT batch) FROM _combd_queue WHERE batch > 0", [], |r| r.get::<_, i64>(0))).map_err(sql)? as usize;
     let mut wake = None;
     while out < cfg.at_once {
@@ -220,10 +317,7 @@ pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<(), String> {
         out += 1;
     }
     // (With as many batches out as may be, an answer is what comes next.)
-    if db.alarm() != wake {
-        db.set_alarm(wake).map_err(sql)?;
-    }
-    Ok(())
+    Ok(wake)
 }
 
 #[cfg(test)]
@@ -243,11 +337,17 @@ mod tests {
         r
     }
 
+    /// `beat`, and the alarm, as `run` does.
+    fn beat_to(db: &Db, c: &Cfg, now: i64) -> Result<(), String> {
+        let wake = beat(db, c, now)?;
+        db.set_alarm(wake).map_err(sql)
+    }
+
     fn putting(db: &Db, c: &Cfg, now: i64, bodies: &[Value]) -> Vec<i64> {
         let all: Vec<Value> = bodies.iter().map(|b| json!({ "body": b })).collect();
         tx(db, || {
             let Put::Ids(ids) = put(db, json!({ "messages": all }).to_string().as_bytes(), now)? else { panic!() };
-            beat(db, c, now).map(|()| ids)
+            beat_to(db, c, now).map(|()| ids)
         })
     }
 
@@ -271,7 +371,7 @@ mod tests {
         tx(db, || {
             crate::jobs::settle(db, &crate::jobs::done(job as u64, 200, ""), now).unwrap();
             answered(db, c, job, ok.map(|v| v.to_string()).as_deref().map(str::as_bytes), now)?;
-            beat(db, c, now)
+            beat_to(db, c, now)
         });
     }
 
@@ -284,7 +384,7 @@ mod tests {
         putting(&db, &c, 200, &[json!(3), json!(4)]);
         assert_eq!(out(&db), BTreeMap::from([(1, vec![(1, 1), (2, 1), (3, 1)])]), "full");
         assert_eq!(db.alarm(), Some(1200), "the fourth's time");
-        tx(&db, || beat(&db, &c, 1200));
+        tx(&db, || beat_to(&db, &c, 1200));
         assert_eq!(out(&db)[&2], [(4, 1)]);
         // Two at once is the most: the rest wait for an answer.
         putting(&db, &c, 1300, &[json!(5), json!(6), json!(7)]);
@@ -303,11 +403,11 @@ mod tests {
         // The second, in a while; the others are done. An id it doesn't have changes nothing.
         answer(&db, &c, 1, Some(json!({ "retry": [{ "id": 2, "delay_ms": 5000 }, { "id": 99 }] })), 10);
         assert_eq!((sums(&db).unwrap().0, db.alarm()), (1, Some(5010)));
-        tx(&db, || beat(&db, &c, 6010));
+        tx(&db, || beat_to(&db, &c, 6010));
         assert_eq!(out(&db), BTreeMap::from([(2, vec![(2, 2)])]));
         // A failure is all of it again: its last try, and then it's buried.
         answer(&db, &c, 2, None, 6020);
-        tx(&db, || beat(&db, &c, 7020));
+        tx(&db, || beat_to(&db, &c, 7020));
         assert_eq!(out(&db), BTreeMap::from([(3, vec![(2, 3)])]));
         answer(&db, &c, 3, None, 7030);
         assert_eq!((sums(&db).unwrap(), db.alarm()), ((0, 0), None));
@@ -345,7 +445,7 @@ mod tests {
         for _ in 0..8 {
             putting(&db, &c, 0, &[json!("\"".repeat(60 << 10))]);
         }
-        tx(&db, || beat(&db, &c, 5000));
+        tx(&db, || beat_to(&db, &c, 5000));
         let sent: usize = out(&db).values().map(Vec::len).sum();
         assert!(out(&db).len() == 2 && sent >= 6, "{:?}", out(&db));
     }
@@ -386,7 +486,7 @@ mod tests {
                             answer(&db, &c, job, Some(json!({ "retry": again.iter().map(|i| json!({ "id": i })).collect::<Vec<_>>() })), now);
                         }
                     }
-                    _ if db.alarm().is_some_and(|t| t <= now) => tx(&db, || beat(&db, &c, now)),
+                    _ if db.alarm().is_some_and(|t| t <= now) => tx(&db, || beat_to(&db, &c, now)),
                     _ => {}
                 }
             }
@@ -397,7 +497,7 @@ mod tests {
                     answer(&db, &c, job, Some(json!({})), now);
                 } else if let Some(t) = db.alarm() {
                     now = now.max(t);
-                    tx(&db, || beat(&db, &c, now));
+                    tx(&db, || beat_to(&db, &c, now));
                 } else {
                     break;
                 }

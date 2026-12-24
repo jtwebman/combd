@@ -104,6 +104,8 @@ pub enum Settled {
     Kept,
     /// Out of tries: off the list, if the cell takes this request.
     GivenUp(CellReq),
+    /// A queue's batch (`queue.rs`): the same, with what it was answered.
+    Answered(CellReq),
 }
 
 /// A message was answered (`done`). In the open transaction.
@@ -114,11 +116,13 @@ pub fn settle(db: &Db, req: &CellReq, now: i64) -> rusqlite::Result<Settled> {
     let status: u16 = status.parse().unwrap_or(0);
     // Gone: a late answer to one that's finished.
     let Some((tries, msg)) = db.job(id)? else { return Ok(Settled::Kept) };
+    let mut v: serde_json::Value = serde_json::from_slice(&msg).unwrap_or_default();
     if (200..300).contains(&status) {
         db.job_drop(id)?;
-        return Ok(Settled::Kept);
+        // (Only an object of combd's own can send with this method and be
+        // answered: `http::start_call`.)
+        return Ok(if v["method"] == "QUEUE" { Settled::Answered(CellReq::new(format!("do ANSWERED /{id}"), why.as_bytes())) } else { Settled::Kept });
     }
-    let mut v: serde_json::Value = serde_json::from_slice(&msg).unwrap_or_default();
     let most = v["max_retries"].as_u64().map_or(RETRIES, |n| n as u32);
     if tries <= most {
         db.job_due(id, now + backoff(tries))?;

@@ -443,6 +443,18 @@ pub fn env(name: &str) -> Option<String> {
     buf.split(|&b| b == 0).filter_map(|e| core::str::from_utf8(e).ok()).find_map(|e| e.strip_prefix(want.as_str()).map(String::from))
 }
 
+/// Queues (`module = "combd:queue"`).
+pub mod queue {
+    use serde_json::{json, Value};
+
+    /// These messages, for `queue`: give it to `call`, `task::call`, `send`,
+    /// or `send_durable`. Its consumer gets each as a `body`.
+    pub fn put(queue: &str, messages: &[Value]) -> Value {
+        let all: Vec<Value> = messages.iter().map(|m| json!({ "body": m })).collect();
+        json!({ "to": queue, "method": "POST", "path": "/", "body": json!({ "messages": all }).to_string() })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

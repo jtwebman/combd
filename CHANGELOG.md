@@ -95,6 +95,12 @@
 - Fixed: in a fleet, a request to an object whose cell couldn't start (its
   module's start crashed, or its storage failed) was never answered, and the
   object couldn't move. It's a 500 at once now, as on one node.
+- Queues: `module = "combd:queue"` keeps messages and gives them to a consumer
+  in batches, with Cloudflare's settings: batch size and wait, retries with a
+  delay, batches at once, and a dead letter queue. The consumer says for each
+  message if it's to be tried again. No other service needed.
+- Cron: `cron = ["0 3 * * *"]` on an http process runs it on a schedule, once
+  in the whole fleet for each time, never over itself, and once after downtime.
 
 ## 0.1.0 (2026-12-23)
 

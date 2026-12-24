@@ -12,6 +12,9 @@
 //! and the next one waits. Times missed while everything was down, or while a
 //! run took too long, come to one run.
 
+use crate::builtin::{Ask, Kind};
+use crate::host::{now_ms, HostState};
+use crate::manifest::Process;
 use crate::store::Db;
 use rusqlite::params;
 
@@ -29,6 +32,46 @@ const RETRIES: u32 = 3;
 /// A run's still going and its next is due: look again this much later.
 const AGAIN: i64 = 5_000;
 
+/// The process that keeps an app's schedules, there if it has any: no
+/// process of the app's own can have the name. Its `Process::cron` has them
+/// all, each after its process's name.
+pub const PROC: &str = "~cron";
+
+pub const KIND: Kind = Kind { name: "combd:cron", settings: "", config, check: |c| entries(c).map(|_| ()), run };
+
+fn config(_: &std::path::Path, _: &str, p: &Process) -> Result<(Vec<u8>, u32), String> {
+    Ok((p.cron.join("\n").into_bytes(), 0))
+}
+
+fn entries(config: &[u8]) -> Result<Vec<Entry>, String> {
+    let text = std::str::from_utf8(config).map_err(|_| "cron: not text")?;
+    text.lines()
+        .map(|l| {
+            let (proc, cron) = l.split_once(' ').ok_or("cron: no schedule")?;
+            Schedule::parse(cron)?;
+            Ok(Entry { proc: proc.into(), cron: cron.into() })
+        })
+        .collect()
+}
+
+/// Its alarm, a deploy or a node's start (`START`), or a run given up on.
+fn run(st: &mut HostState, config: &[u8], ask: &Ask) -> Result<Vec<u8>, String> {
+    if ask.method == "UNSENT" {
+        let v: serde_json::Value = serde_json::from_slice(ask.body).unwrap_or_default();
+        eprintln!("cron: {} of {} failed {} times, the last with {} {}", v["body"].as_str().unwrap_or(""), v["to"].as_str().unwrap_or(""), v["tries"], v["status"], v["error"].as_str().unwrap_or(""));
+    }
+    let db = st.db.clone().ok_or("cron: no storage")?;
+    let (had, wake) = {
+        let db = db.lock().unwrap();
+        (db.alarm(), beat(&db, &entries(config)?, now_ms())?)
+    };
+    // (An alarm that fired is gone, so its next is always set.)
+    if had != wake {
+        st.set_alarm(wake)?;
+    }
+    Ok(b"200 {}".to_vec())
+}
+
 /// One schedule of one process.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -37,9 +80,9 @@ pub struct Entry {
 }
 
 /// Whatever woke the object, in its transaction: keep to `all` (what this
-/// version of the app has), send what's due, and set the alarm for the next.
+/// version of the app has), send what's due, and say when to look again.
 /// A schedule that's new starts now: its past times aren't missed ones.
-pub fn beat(db: &Db, all: &[Entry], now: i64) -> Result<(), String> {
+pub fn beat(db: &Db, all: &[Entry], now: i64) -> Result<Option<i64>, String> {
     let sql = |e: rusqlite::Error| format!("cron: {e}");
     let has = db.hosted(|c| c.query_row("SELECT count(*) FROM sqlite_schema WHERE name = '_combd_cron'", [], |r| r.get::<_, i64>(0))).map_err(sql)? > 0;
     if !has {
@@ -78,10 +121,7 @@ pub fn beat(db: &Db, all: &[Entry], now: i64) -> Result<(), String> {
         }
         wake = Some(wake.map_or(look, |w| w.min(look)));
     }
-    if db.alarm() != wake {
-        db.set_alarm(wake).map_err(sql)?;
-    }
-    Ok(())
+    Ok(wake)
 }
 
 /// A bit for each value a field matches.
@@ -209,7 +249,7 @@ mod tests {
         let most = |c: &rusqlite::Connection| c.query_row("SELECT coalesce(max(id), 0) FROM _combd_out", [], |r| r.get::<_, i64>(0));
         let before = db.hosted(most).unwrap_or(0);
         db.begin().unwrap();
-        beat(db, all, now).unwrap();
+        let wake = beat(db, all, now).unwrap();
         let wrote = db.commit().unwrap();
         let sent = db.hosted(|c| c.prepare("SELECT id, msg FROM _combd_out WHERE id > ? ORDER BY id")?.query_map([before], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?.collect::<Result<Vec<_>, _>>());
         let sent = sent.unwrap_or_default().into_iter().map(|(id, m)| {
@@ -218,7 +258,7 @@ mod tests {
             assert_eq!((v["method"].as_str(), v["max_retries"].as_u64()), (Some("CRON"), Some(3)));
             (id, v["to"].as_str().unwrap().into(), b["cron"].as_str().unwrap().into(), b["time"].as_i64().unwrap())
         });
-        (sent.collect(), db.alarm(), wrote)
+        (sent.collect(), wake, wrote)
     }
 
     fn answered(db: &Db, id: i64) {
@@ -242,7 +282,7 @@ mod tests {
         assert_eq!(alarm, Some(t("03:10")));
         assert_eq!(beat_at(&db, &all, t("03:00")).0, []);
         // The first still runs at its next time, and the one after: it waits.
-        assert_eq!(beat_at(&db, &all, t("03:10")), (vec![], Some(t("03:10") + AGAIN), true));
+        assert_eq!(beat_at(&db, &all, t("03:10")), (vec![], Some(t("03:10") + AGAIN), false));
         assert_eq!(beat_at(&db, &all, t("03:20")).0, []);
         // It's done: the times it ran over are one run, late.
         answered(&db, 1);

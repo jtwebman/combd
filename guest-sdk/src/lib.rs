@@ -117,6 +117,32 @@ async fn worker(req: Request<'_>) -> Response {
         ("GET", "big") => Response::text(200, &"x".repeat(17 << 20)),
         ("GET", "big-ask") => ok(task::call(&json!({ "to": "object", "body": "x".repeat(2 << 20) })).await),
         ("POST", "call") => ok(task::call(&req.json()).await),
+        // Its schedule's time, counted.
+        ("CRON", _) => {
+            task::call(&json!({ "to": "object", "id": "cron", "method": "POST", "path": format!("/count?as={}", req.json()["time"]) })).await;
+            Response::text(200, "")
+        }
+        // A batch of `{"k", "fail"}`: count each, and fail it its first
+        // `fail` times. `"all"`: fail the batch. `"slow"`: take that long.
+        ("QUEUE", _) => {
+            let v = req.json();
+            let mut retry = vec![];
+            let mut status = 200;
+            for m in v["messages"].as_array().unwrap() {
+                let b = &m["body"];
+                if let Some(ms) = b["slow"].as_u64() {
+                    task::sleep(ms).await;
+                }
+                task::call(&json!({ "to": "object", "id": v["queue"], "method": "POST", "path": format!("/count?as={}", b["k"].as_str().unwrap()) })).await;
+                if m["attempts"].as_u64() <= b["fail"].as_u64() {
+                    retry.push(json!({ "id": m["id"] }));
+                }
+                if b["all"] == true && m["attempts"] == 1 {
+                    status = 500;
+                }
+            }
+            Response::json(status, &json!({ "retry": retry }))
+        }
         // A durable send's: which, and which try this is.
         ("POST", "told") => {
             task::call(&json!({ "to": "object", "id": "told", "method": "POST", "path": format!("/count?as={:?}", req.message_id().map(|m| m.1)) })).await;

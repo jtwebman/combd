@@ -58,6 +58,8 @@ pub struct Ask<'a> {
 }
 
 pub const KINDS: &[Kind] = &[
+    crate::cron::KIND,
+    crate::queue::KIND,
     #[cfg(test)]
     crate::tests::builtin::TALLY,
 ];

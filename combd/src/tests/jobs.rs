@@ -13,11 +13,11 @@ fn to(id: &str, path: &str) -> Value {
     json!({ "to": "object", "id": id, "method": "POST", "path": path })
 }
 
-fn kv(port: u16, id: &str) -> Value {
+pub(super) fn kv(port: u16, id: &str) -> Value {
     get(port, &format!("/o/{id}/kv")).1
 }
 
-fn becomes(port: u16, id: &str, want: Value) {
+pub(super) fn becomes(port: u16, id: &str, want: Value) {
     assert!(eventually(20_000, || kv(port, id) == want), "{id}: {}, want {want}", kv(port, id));
 }
 

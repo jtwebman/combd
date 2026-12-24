@@ -676,6 +676,9 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         } else if !has_module(&module) {
             errs.push(format!("{at}.module: no module modules/{module}.wasm"));
         }
+        if module == crate::cron::KIND.name {
+            errs.push(format!("{at}.module: schedules go on the process they run: cron = [\"0 3 * * *\"] on an http process"));
+        }
         let takes = if builtin { module.clone() } else { format!("combd:{ty}") };
         check_settings(&at, &settings_of(&takes), &flat, &names, &mut errs);
         let durable = *ty == "durable";
@@ -742,6 +745,21 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         flat.insert("socket".into(), Json::Bool(*ty == "ws"));
         processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, cron });
     }
+    // A queue calls its consumer, and its dead letters' queue. (Written out:
+    // who may reach whom doesn't change with the environment.)
+    let queues: Vec<(String, Process)> = processes.iter().filter(|(_, p)| p.kind == crate::queue::KIND.name).map(|(n, p)| (n.clone(), p.clone())).collect();
+    for (q, p) in &queues {
+        let at = format!("durable.{q}");
+        for (k, want) in [("consumer", "an http process of the app's"), ("dead_letter_queue", "another queue of the app's")] {
+            let Some(to) = p.settings.get(k) else { continue };
+            let is = |x: &Process| if k == "consumer" { x.ty() == "http" } else { x.kind == crate::queue::KIND.name };
+            match to.as_str().filter(|to| to != q).and_then(|to| processes.get_mut(to)).filter(|x| is(x)) {
+                Some(x) if !x.callers.contains(q) => x.callers.push(q.clone()),
+                Some(_) => {}
+                None => errs.push(format!("{at}.{k}: {to}: want {want}")),
+            }
+        }
+    }
     // Nothing declared that nothing can reach.
     for (n, (ty, _)) in &procs {
         if let Some(p) = processes.get(n).filter(|_| *ty != "pool") {
@@ -749,6 +767,15 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
                 errs.push(format!("{ty}.{n}: nothing can reach it (no routes, no callers, and no cron)"));
             }
         }
+    }
+    // The schedules of them all are one object's (`cron.rs`).
+    let cron: Vec<String> = processes.iter().flat_map(|(n, p)| p.cron.iter().map(move |c| format!("{n} {c}"))).collect();
+    if !cron.is_empty() {
+        for p in processes.values_mut().filter(|p| !p.cron.is_empty()) {
+            p.callers.push(crate::cron::PROC.into());
+        }
+        let settings = BTreeMap::from([("durable".into(), Json::Bool(true)), ("socket".into(), Json::Bool(false))]);
+        processes.insert(crate::cron::PROC.into(), Process { kind: crate::cron::KIND.name.into(), settings, routes: vec![], callers: vec![], fetch: vec![], cron });
     }
     for p in processes.values() {
         for r in &p.routes {
