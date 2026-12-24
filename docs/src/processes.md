@@ -69,9 +69,9 @@ wait 400 ms finish in about 400 ms on one instance.
 - The cost: a crash fails every unanswered request on that instance, and
   work after an answer is best effort.
 
-Event cells are an ABI-level feature today. The Rust SDK doesn't wrap
-them. See [Other languages](languages.md#event-cells) and `guest-ev/` in
-the repo.
+In Rust, write an `async` handler with
+[`cell_async!`](rust-sdk.md#async-handlers-task). The calls under it are in
+[Other languages](languages.md#event-cells).
 
 ## Durable objects
 
@@ -143,8 +143,7 @@ once its writes are safe. The object's sockets are kept in its storage.
 When it goes quiet and leaves memory, its sockets stay open, and the next
 message wakes it. Pings never wake it.
 
-The Rust SDK doesn't wrap the WebSocket calls yet. See
-[Other languages](languages.md#the-host-abi).
+In Rust, that's the SDK's [`ws` module](rust-sdk.md#websockets-ws).
 
 ## WebSocket sessions
 

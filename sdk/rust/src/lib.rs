@@ -26,6 +26,9 @@
 
 pub use serde_json::{json, Value};
 
+pub mod task;
+pub mod ws;
+
 /// JSON text, written straight into a buffer: `Value::to_string()` goes
 /// through `Display` (a `fmt` call and an io adapter per piece), several
 /// times slower.
@@ -37,7 +40,8 @@ pub fn to_json(v: &Value) -> String {
 /// `kind` is `api` for a stateless process and `do` for a durable object
 /// (then `path` is what's after the object's id in the route). Events come
 /// the same way, with their own methods: `ALARM` (an alarm fired), `TICK`,
-/// and for WebSockets `WSOPEN`, `WSMSG`, `WSCLOSE`.
+/// and for WebSockets `WSOPEN`, `WSMSG`, `WSBIN`, `WSCLOSE`, which
+/// [`ws::event`] reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Request<'a> {
     pub kind: &'a str,
@@ -160,6 +164,7 @@ mod host {
         pub fn now_ms() -> i64;
         pub fn alarm_set(at_ms: i64);
         pub fn alarm_get() -> i64;
+        pub fn tick_every(ms: u64);
         pub fn call(ptr: *const u8, len: u32) -> u32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn pg_read(ptr: *mut u8, cap: u32) -> u32;
@@ -292,6 +297,15 @@ pub mod alarm {
     pub fn get() -> Option<i64> {
         Some(unsafe { super::host::alarm_get() }).filter(|&t| t >= 0)
     }
+}
+
+/// An object's beat: a request with the method `TICK` every `ms` (10 ms to
+/// 60 s; 0 stops it). It's in memory only: a crash, or a move to another
+/// node, stops it until the object asks again. For work that must happen,
+/// use [`alarm`].
+#[cfg(target_arch = "wasm32")]
+pub fn tick_every(ms: u64) {
+    unsafe { host::tick_every(ms) }
 }
 
 /// The wall clock, in ms since the epoch (as coarse as the host's clock).

@@ -1,0 +1,27 @@
+# The best price for a thing: one request asks three suppliers at once.
+[app]
+name = "quotes"
+# Locally, browsers (and curl) send quotes.localhost to 127.0.0.1.
+domains = ["quotes.localhost"]
+
+[modules.quotes]
+engine = "interpreted"
+
+# An event cell (`cell_async!`): one instance takes up to `max_concurrent`
+# requests at once, and waits for all of them together.
+[http.web]
+module = "quotes"
+routes = ["/api/*"]
+max_concurrent = 100
+
+# Stands in for the slow services a real app would ask. No routes: only
+# `web` reaches it.
+[http.supplier]
+module = "quotes"
+callers = ["web"]
+max_concurrent = 1000
+
+# One object per thing: how often it's been asked for.
+[durable.asked]
+module = "quotes"
+callers = ["web"]

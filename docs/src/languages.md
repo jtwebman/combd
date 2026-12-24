@@ -107,11 +107,13 @@ instance takes many requests at once.
 - `pg_close_async(req, handle)` and `send_async(req, ptr, len)` don't wait.
 
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a
-whole one in Rust.
+whole one in Rust, by hand. The SDK does this for an
+[`async` handler](rust-sdk.md#async-handlers-task).
 
 ## Hand-written modules in the repo
 
-The examples use the ABI directly where the SDK doesn't reach yet:
+These use the ABI directly, from before the SDK had WebSockets, or where it
+doesn't reach yet (`handle_batch`):
 
 - [`examples/million`](https://github.com/jtwebman/combd/tree/main/examples/million),
   a `ws` process with `hibernate = "app"`, `handle_batch`, `tick_every`

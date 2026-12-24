@@ -1,0 +1,194 @@
+//! What combd's tests run of the SDK (combd/src/tests/sdk.rs): `worker`, an
+//! async handler, with a route for each thing it can wait on and each way
+//! that goes wrong; and `object`, a durable object with WebSockets and a
+//! beat. For an app to read, see examples/quotes and examples/chat.
+
+use combd_sdk::{cell_async, json, sql, task, tick_every, ws, Request, Response, Value};
+use std::cell::Cell;
+use std::future::Future;
+use std::task::Poll;
+
+thread_local! {
+    static HITS: Cell<u64> = const { Cell::new(0) };
+    static LATER: Cell<u64> = const { Cell::new(0) };
+    static HERE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Wait until `n` are here in all: only those that wait at once get past.
+async fn meet(n: u64) {
+    HERE.set(HERE.get() + 1);
+    while HERE.get() < n {
+        task::sleep(20).await;
+    }
+}
+
+/// Poll `f` once, which starts it, then drop it.
+async fn start_and_drop<F: Future>(f: F) {
+    let mut f = Box::pin(f);
+    std::future::poll_fn(|cx| {
+        let _ = f.as_mut().poll(cx);
+        Poll::Ready(())
+    })
+    .await
+}
+
+async fn worker(req: Request<'_>) -> Response {
+    let path: Vec<&str> = req.route().trim_matches('/').split('/').collect();
+    let num = |i: usize| path.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let ok = |v: Value| Response::json(200, &v);
+    match (req.method, path[0]) {
+        ("GET", "hits") => {
+            HITS.set(HITS.get() + 1);
+            ok(json!({ "hits": HITS.get() }))
+        }
+        // What the instance holds, this request's own task included.
+        ("GET", "held") => {
+            let (tasks, tickets, reqs) = task::held();
+            ok(json!({ "tasks": tasks, "tickets": tickets, "reqs": reqs, "later": LATER.get() }))
+        }
+        ("GET", "sleep") => {
+            task::sleep(num(1)).await;
+            ok(json!({ "slept": num(1) }))
+        }
+        ("GET", "meet") => {
+            meet(num(1)).await;
+            ok(json!({}))
+        }
+        // `n` waits of `ms` at once, in one request.
+        ("GET", "join") => {
+            let ms = num(2);
+            let got = task::join_all((0..num(1)).map(|i| async move {
+                task::sleep(ms).await;
+                i
+            }))
+            .await;
+            ok(json!({ "sum": got.iter().sum::<u64>() }))
+        }
+        // Answer now, then keep working, until `n` have met.
+        ("GET", "later") => {
+            let n = num(1);
+            task::spawn(async move {
+                meet(n).await;
+                LATER.set(LATER.get() + 1);
+            });
+            ok(json!({}))
+        }
+        // Waits dropped before they end: their tickets come back anyway.
+        ("GET", "drop") => {
+            start_and_drop(task::sleep(num(1))).await;
+            start_and_drop(task::pg::open("main")).await;
+            task::sleep(10).await;
+            ok(json!({}))
+        }
+        ("GET", "panic") => {
+            task::sleep(num(1)).await;
+            panic!("as it was told to");
+        }
+        // What the host would crash the instance for.
+        ("GET", "big") => Response::text(200, &"x".repeat(17 << 20)),
+        ("GET", "big-ask") => ok(task::call(&json!({ "to": "object", "body": "x".repeat(2 << 20) })).await),
+        ("POST", "call") => ok(task::call(&req.json()).await),
+        ("POST", "send") => Response::json(if task::send(&req.json()) { 202 } else { 507 }, &json!({})),
+        ("POST", "pg") => {
+            let v = req.json();
+            let params = v["p"].as_array().cloned().unwrap_or_default();
+            rows(task::pg::query("main", v["q"].as_str().unwrap_or(""), &params).await)
+        }
+        // The body's statements in one transaction; before the last, `n`
+        // of these meet. A failure drops the session, which rolls it back.
+        ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
+        _ => Response::text(404, "not found"),
+    }
+}
+
+type Rows = Result<Vec<Vec<Value>>, String>;
+
+fn rows(r: Rows) -> Response {
+    match r {
+        Ok(rows) => Response::json(200, &json!({ "rows": rows })),
+        Err(e) => Response::json(400, &json!({ "error": e })),
+    }
+}
+
+async fn transaction(n: u64, statements: &Value) -> Rows {
+    let mut pg = task::pg::open("main").await?;
+    pg.query("BEGIN", &[]).await?;
+    let all = statements.as_array().map_or(&[][..], |a| a);
+    let mut last = vec![];
+    for (i, q) in all.iter().enumerate() {
+        if i + 1 == all.len() {
+            meet(n).await;
+        }
+        last = pg.query(q.as_str().unwrap_or(""), &[]).await?;
+    }
+    pg.query("COMMIT", &[]).await?;
+    Ok(last)
+}
+
+fn object(req: Request) -> Response {
+    if let Some(event) = ws::event(&req) {
+        return socket(event);
+    }
+    match (req.method, req.route()) {
+        ("GET", "/kv") => Response::json(200, &json!(sql::run("SELECT k, v FROM kv ORDER BY k", &[]).unwrap_or_default())),
+        ("POST", "/say") => match ws::broadcast(req.body, None) {
+            Ok(n) => Response::json(200, &json!({ "sent": n })),
+            Err(e) => Response::text(500, &e.to_string()),
+        },
+        ("TICK", _) => {
+            let _ = ws::broadcast(&format!("tick {}", req.body), None);
+            if req.body == "3" {
+                tick_every(0);
+            }
+            ws::done()
+        }
+        _ => Response::text(404, "not found"),
+    }
+}
+
+/// Keep `k`, one more each time.
+fn count(k: &str) {
+    sql::run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)", &[]).unwrap();
+    sql::run("INSERT INTO kv VALUES (?, 1) ON CONFLICT (k) DO UPDATE SET v = v + 1", &[json!(k)]).unwrap();
+}
+
+fn socket(event: ws::Event) -> Response {
+    match event {
+        ws::Event::Open { path, .. } if path.starts_with("/no") => return ws::refuse(403, "not here"),
+        ws::Event::Open { socket, path } => {
+            let _ = socket.send(&format!("welcome {socket} at {path}, {} here", ws::list().len()));
+            return ws::accept();
+        }
+        // Everyone but who said it, and how many that was, to them.
+        ws::Event::Text { socket, text } => match text {
+            "tick" => tick_every(20),
+            "leave" => assert!(socket.close(4001)),
+            "crash" => {
+                let _ = ws::broadcast("never sent", None);
+                count("crashes");
+                panic!("in a socket's event");
+            }
+            "flood" => {
+                let big = "x".repeat(1 << 20);
+                let queued = (0..20).take_while(|_| socket.send(&big).is_ok()).count();
+                assert_eq!((queued, socket.send(&big)), (16, Err(ws::SendError::TooBig)));
+                panic!("so that none of it goes out");
+            }
+            _ => {
+                let n = ws::broadcast(&format!("{socket}: {text}"), Some(socket)).unwrap();
+                socket.send(&format!("sent to {n}")).unwrap();
+            }
+        },
+        ws::Event::Binary { mut bytes, .. } => {
+            bytes.reverse();
+            ws::broadcast_binary(&bytes, None).unwrap();
+        }
+        ws::Event::Close { socket, code } => {
+            assert!(!ws::list().contains(&socket) && socket.send("gone") == Err(ws::SendError::Gone));
+            count(&format!("closed {code}"));
+        }
+    }
+    ws::done()
+}
+
+cell_async!(worker, object);

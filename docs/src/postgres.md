@@ -72,8 +72,10 @@ statement uses that connection next. Undo it in the app, or use a session.
 A session leases one connection, so everything session-scoped
 works on it: transactions over many statements, row locks, advisory locks,
 `SET`. The host calls are `pg_open` for a handle, `pg_query` on it, and
-`pg_close`. The Rust SDK doesn't wrap them yet. See
-[Other languages](languages.md#the-host-abi).
+`pg_close` ([Other languages](languages.md#the-host-abi)). In Rust, an
+async handler has them as
+[`task::pg::open`](rust-sdk.md#async-handlers-task). The SDK doesn't wrap
+them for other handlers yet.
 
 - An `http` request's sessions end with the request.
 - A durable object's sessions last across its requests, until it closes
@@ -81,7 +83,8 @@ works on it: transactions over many statements, row locks, advisory locks,
   `session_idle_ms`. A durable object can hold a transaction open across
   many messages.
 - A WebSocket session (`ws`) can't open one. It uses pooled statements.
-- An event cell uses `pg_open_async` and friends.
+- An event cell uses `pg_open_async` and friends, or in Rust,
+  `task::pg::open`.
 
 When a session is closed, crashes, or passes `lease_ms`, its connection
 is reset with a rollback, then what `DISCARD ALL` does. Every lock is

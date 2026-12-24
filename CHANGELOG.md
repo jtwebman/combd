@@ -8,6 +8,18 @@
   isn't text.
 - While a fleet moves from 0.1 to 0.2, a request or answer that isn't text
   and has to cross to a node still on 0.1 gets a 503 to try again.
+- Bodies can be streams: a worker with `stream_mb` reads a request's body as
+  it arrives (chunked ones too) and writes its answer as it goes, holding
+  256 KB each way at most (`body_read`, `answer_start`, `answer_write`).
+- Async handlers in `combd-sdk` (`cell_async!`, `task`): one instance of an
+  HTTP worker takes many requests at once, each going on where the others
+  wait. Timers, pooled Postgres statements, Postgres sessions (closed when
+  dropped), and `call` are awaitable, one after another or joined, and work
+  can go on after the answer. `examples/quotes` asks three slow services at
+  once.
+- WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed
+  events; accept or refuse; send, close, list, and broadcast, to all or all
+  but one. And `tick_every`. `examples/chat` is a chat, one object per room.
 
 ## 0.1.0 (2026-12-23)
 

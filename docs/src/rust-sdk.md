@@ -1,9 +1,10 @@
 # The Rust SDK
 
 `combd-sdk` is a small crate for writing a combd app in Rust: a request
-in, a response out, plus SQLite, Postgres, alarms, the clock,
-env vars, and calls between processes. It lives in the repo at
-`sdk/rust/`. `combd new` puts it in your `Cargo.toml`:
+in, a response out, plus SQLite, Postgres, WebSockets, alarms, the clock,
+env vars, and calls between processes. An HTTP worker can be `async`.
+It lives in the repo at `sdk/rust/`. `combd new` puts it in your
+`Cargo.toml`:
 
 ```toml
 [lib]
@@ -58,7 +59,7 @@ One module can serve many processes. Match on `req.kind`, or read
 | Field or method | What it is |
 |---|---|
 | `kind` | `"api"` (an `http` process) or `"do"` (a durable object or a WebSocket session). |
-| `method` | `"GET"`, `"POST"`, ..., or an event: `"ALARM"`, `"TICK"`, `"WSOPEN"`, `"WSMSG"`, `"WSCLOSE"`, ... |
+| `method` | `"GET"`, `"POST"`, ..., or an event: `"ALARM"`, `"TICK"`, or a WebSocket's, which [`ws::event`](#websockets-ws) reads. |
 | `path` | The path, with its query string, if any. |
 | `body` | The body, as text. |
 | `route()` | The path without its query string. |
@@ -106,6 +107,9 @@ its `callers`. An error starts with its SQLSTATE. Each statement is its
 own transaction, and its connection isn't reset after it. See
 [Postgres pools](postgres.md).
 
+This holds up the cell until the answer is in. In an async handler, use
+[`task::pg`](#async-handlers-task).
+
 ## `alarm`
 
 ```rust
@@ -116,6 +120,17 @@ alarm::clear();
 
 One alarm per object, in ms since the epoch. It commits with the request,
 and fires as an `ALARM` request.
+
+## `tick_every`
+
+```rust
+combd_sdk::tick_every(50);   // a `TICK` request every 50 ms
+combd_sdk::tick_every(0);    // stop
+```
+
+A durable object's beat, from 10 ms to 60 s, for things like a game loop.
+It's in memory only: a crash or a move to another node stops it. Use an
+alarm for work that must happen.
 
 ## `call` and `send`
 
@@ -145,15 +160,153 @@ purpose, to 1 ms.
 
 `json!`, `Value`, and `to_json` come from `serde_json`.
 
+## Async handlers: `task`
+
+An `http` process can take many requests at once in one instance, and go on
+with the others where one waits. Write the handler as an `async fn`, and use
+`cell_async!` in place of `cell!`:
+
+```rust
+use combd_sdk::{cell_async, json, task, Request, Response};
+
+async fn handle(_req: Request<'_>) -> Response {
+    let (user, posts) = task::join(
+        task::call(&json!({ "to": "user", "id": "ann", "method": "GET" })),
+        task::pg::query("main", "SELECT body FROM posts WHERE author = $1", &[json!("ann")]),
+    )
+    .await;
+    match posts {
+        Ok(posts) => Response::json(200, &json!({ "user": user["body"], "posts": posts })),
+        Err(e) => Response::text(500, &e),
+    }
+}
+
+cell_async!(handle);
+```
+
+| | What it does |
+|---|---|
+| `task::sleep(ms).await` | Wait. |
+| `task::call(&msg).await` | Ask another process, as `call`. |
+| `task::send(&msg)` | Tell another process. It goes out now, whatever comes of the request after. |
+| `task::pg::query(pool, q, params).await` | A pooled statement, as `pg::query`. |
+| `task::pg::open(pool).await` | A Postgres session: one connection, yours until it's dropped. |
+| `task::join(a, b).await` | Both at once. |
+| `task::join_all(list).await` | All of them at once, their results in order. |
+| `task::spawn(work)` | Work beside the handler, which may go on after the answer. |
+
+Nothing starts until it's awaited, joined, or spawned, as with any Rust
+future: two `.await`s in a row are one after the other. The futures are
+ordinary ones, so another crate's combinators work on them too.
+
+A transaction is a session. Dropping one closes it, which rolls back what
+isn't committed, so `?` is safe anywhere:
+
+```rust
+async fn pay(from: i64, to: i64) -> Result<(), String> {
+    let mut pg = task::pg::open("main").await?;
+    pg.query("BEGIN", &[]).await?;
+    pg.query("UPDATE accounts SET n = n - 1 WHERE id = $1", &[json!(from)]).await?;
+    pg.query("UPDATE accounts SET n = n + 1 WHERE id = $1", &[json!(to)]).await?;
+    pg.query("COMMIT", &[]).await?;
+    Ok(())
+}
+```
+
+Work after the answer:
+
+```rust
+task::spawn(async move {
+    task::call(&json!({ "to": "log", "id": "today", "path": "/add" })).await;
+});
+Response::text(200, "done")   // sent now
+```
+
+What to know:
+
+- **Only waiting lets others run.** A long computation holds up every
+  request on the instance. So do `pg::query` and `call` from outside
+  `task`.
+- **Use `task::send`, not `send`.** What the plain one queues in an async
+  handler is never sent.
+- **A panic takes the instance**, and every request on it that isn't
+  answered gets a `500`. Return errors. Keep what must not be lost before
+  the answer, or in a durable object: work after it is best effort.
+- **State is shared.** A `thread_local!` is every request's on that
+  instance, and may change while you wait.
+- A request gets 30 s to answer and 60 s in all, spawned work included.
+  After the answer it's kept only while something it asked for is on its
+  way.
+- A wait you drop, like the loser of a race with a `sleep`, still runs its
+  course in the host. The request counts toward `max_concurrent` until
+  then, so keep such a `sleep` short.
+- A statement or a message over 1 MB is an error. So is more than 16 MB of
+  them started in one go.
+
+`cell_async!(worker, object)` takes a second, ordinary handler, for the
+durable objects and WebSocket sessions in the same module.
+[`examples/quotes`](https://github.com/jtwebman/combd/tree/main/examples/quotes)
+is a small app that does.
+
+## WebSockets: `ws`
+
+A durable object can hold many WebSockets, like a chat room. Its handler
+gets what happens on them, one event at a time:
+
+```rust
+use combd_sdk::{cell, ws, Request, Response};
+
+fn handle(req: Request) -> Response {
+    match ws::event(&req) {
+        Some(ws::Event::Open { path, .. }) if path == "/ws" => ws::accept(),
+        Some(ws::Event::Open { .. }) => ws::refuse(404, "no such socket"),
+        Some(ws::Event::Text { socket, text }) => {
+            let _ = ws::broadcast(text, Some(socket));   // everyone but the sender
+            ws::done()
+        }
+        Some(ws::Event::Binary { socket, bytes }) => {
+            let _ = socket.send_binary(&bytes);
+            ws::done()
+        }
+        Some(ws::Event::Close { .. }) => ws::done(),
+        None => Response::text(404, "not found"),
+    }
+}
+
+cell!(handle);
+```
+
+| | What it does |
+|---|---|
+| `ws::event(&req)` | The event this request is, or `None`. Read it once. |
+| `ws::accept()`, `ws::refuse(status, why)` | The answer to `Open`. |
+| `ws::done()` | The answer to the rest. |
+| `socket.send(text)`, `socket.send_binary(bytes)` | Send to one. An error if it's gone, or too big. |
+| `socket.close(code)` | Close it, with 1000, or 3000 to 4999. No `Close` event follows. |
+| `ws::list()` | The object's open sockets. |
+| `ws::broadcast(text, except)`, `ws::broadcast_binary` | Send to all of them, but one if you like. How many it went to. |
+
+- What a request sends goes out only if it succeeds, once its writes are
+  safe.
+- A message is at most 1 MB, and a request sends at most 16 MB in all, each
+  copy of a broadcast counted. A broadcast that runs out is
+  `Err(TooBig)`, and those before it still get theirs, unless you panic.
+- An object with open sockets still leaves memory when it's quiet. Keep
+  what you know of a socket in SQLite, by its id (`socket.0`), not in a
+  `static`. The id doesn't fit a JavaScript number, so send it as text.
+- In `Open`, `list` has the new socket already. In `Close`, it doesn't have
+  the old one.
+
+A `ws` process gets the same events, with its one socket.
+[`examples/chat`](https://github.com/jtwebman/combd/tree/main/examples/chat)
+is a chat with a page, one object per room.
+
 ## Not in the SDK yet
 
 These work at the host ABI level, covered in
-[Other languages](languages.md#the-host-abi), and the repo's examples use
-them directly:
+[Other languages](languages.md#the-host-abi):
 
-- WebSockets: `ws_send`, `ws_send_binary`, `ws_close`, `ws_list`,
-  `ws_msg`
-- `tick_every`
-- Postgres sessions: `pg_open`, `pg_query` with a handle, `pg_close`
-- event cells: `on_request`, `respond`, ...
+- Postgres sessions outside an async handler: `pg_open`, `pg_query` with a
+  handle, `pg_close`
 - `handle_batch`
+- a `ws` process's `HIBERNATE` and `WAKE` state (`ws_msg`)
