@@ -250,7 +250,10 @@ fn a_cell_that_wont_start_says_so_in_a_fleet() {
         eprintln!("skipping: set COMBD_S3 to test fleet mode against a real bucket");
         return;
     };
-    let late = host::now_ms() + 6000;
+    // The clock starts once the bucket is there: a store that has just
+    // started can take seconds to make one.
+    let bucket = ready_bucket(&base);
+    let late = host::now_ms() + 8000;
     let wasm = wat::parse_str(format!(
         r#"(module (import "combd" "now_ms" (func $now (result i64))) (memory (export "memory") 2)
         (func (export "_initialize") (if (i64.gt_s (call $now) (i64.const {late})) (then unreachable)))
@@ -271,7 +274,7 @@ fn a_cell_that_wont_start_says_so_in_a_fleet() {
         node: 0,
         lease_ms: LEASE_MS,
         replicas: 0,
-        s3: s3::S3 { bucket: ready_bucket(&base), ..base },
+        s3: s3::S3 { bucket, ..base },
         peers: HashMap::from([(0, format!("127.0.0.1:{wire_port}"))]),
         wire_port,
         wire_certs: Some(dir.0.join("certs")),
@@ -284,7 +287,7 @@ fn a_cell_that_wont_start_says_so_in_a_fleet() {
         areas: HashMap::new(),
     };
     let (port, ..) = server_app(interp::Interp { max_pages: 16384 }, http::Config { fleet: Some(fc), ..cfg(&dir.0.join("d"), 1) }, move |_| a);
-    assert!(eventually(5000, || http(port, "GET", "/o/a/x", "").0 == 200), "before then, it starts");
+    assert!(eventually(7000, || http(port, "GET", "/o/a/x", "").0 == 200), "before then, it starts");
     std::thread::sleep(Duration::from_millis((late - host::now_ms()).max(0) as u64 + 100));
     for _ in 0..3 {
         let t = Instant::now();
