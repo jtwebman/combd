@@ -163,11 +163,15 @@ struct Target {
     /// `<org>/<app>/<process>`.
     name: String,
     durable: bool,
+    /// Its process's (`Proc::stream_max`).
+    stream_max: u64,
 }
 
 pub enum Hit {
     /// A worker process, and the whole path.
     Cell(usize),
+    /// A worker whose bodies are streams, and the most a request's may be.
+    Stream(usize, u64),
     /// A durable process's object `<org>/<app>/<process>/<id>`, and the path inside it.
     Object(String, String),
 }
@@ -374,12 +378,12 @@ impl App {
         for (t, a) in apps.iter().map(|a| (find(&tenants, a.org, a.app).unwrap(), a)) {
             for (name, p) in a.resolved.processes.iter().filter(|(_, p)| !p.kind.starts_with("combd:")) {
                 let i = procs.iter().position(|x| x.tenant == t && !x.retired && &x.name == name).unwrap();
-                let durable = procs[i].durable;
-                targets.extend(p.routes.iter().map(|r| Target { route: r.clone(), proc: i, tenant: t, name: format!("{}/{name}", tenants[t].key()), durable }));
+                let (durable, stream_max) = (procs[i].durable, procs[i].stream_max);
+                targets.extend(p.routes.iter().map(|r| Target { route: r.clone(), proc: i, tenant: t, name: format!("{}/{name}", tenants[t].key()), durable, stream_max }));
             }
         }
         // ...and those of apps this deploy didn't touch.
-        targets.extend(self.router.routes.iter().filter(|x| !procs[x.proc].retired && !gone.contains(&x.tenant)).map(|x| Target { route: x.route.clone(), proc: x.proc, tenant: x.tenant, name: x.name.clone(), durable: x.durable }));
+        targets.extend(self.router.routes.iter().filter(|x| !procs[x.proc].retired && !gone.contains(&x.tenant)).map(|x| Target { route: x.route.clone(), proc: x.proc, tenant: x.tenant, name: x.name.clone(), durable: x.durable, stream_max: x.stream_max }));
         let domains = tenants.iter().enumerate().map(|(t, x)| if gone.contains(&t) { vec![] } else { x.domains.clone() }).collect();
         let mut router = Router::new(targets, domains);
         router.statics = tenants.iter().enumerate().map(|(t, x)| if gone.contains(&t) { None } else { x.statics.clone() }).collect();
@@ -443,6 +447,11 @@ impl Router {
         Router { routes, domains, legacy: false, statics: vec![] }
     }
 
+    /// Some process takes its bodies as streams.
+    pub fn streams(&self) -> bool {
+        self.routes.iter().any(|t| t.stream_max > 0)
+    }
+
     pub fn legacy() -> Router {
         Router { routes: vec![], domains: vec![], legacy: true, statics: vec![] }
     }
@@ -451,7 +460,7 @@ impl Router {
     /// all one app with no domains.
     #[cfg(test)]
     pub fn from(routes: &[(&str, &str, bool)]) -> Router {
-        let routes = routes.iter().enumerate().map(|(i, (r, n, d))| Target { route: crate::manifest::parse_route(r).unwrap(), proc: i, tenant: 0, name: n.to_string(), durable: *d }).collect();
+        let routes = routes.iter().enumerate().map(|(i, (r, n, d))| Target { route: crate::manifest::parse_route(r).unwrap(), proc: i, tenant: 0, name: n.to_string(), durable: *d, stream_max: 0 }).collect();
         Router::new(routes, vec![vec![]])
     }
 
@@ -505,6 +514,8 @@ impl Router {
             }
             return Some(if t.durable {
                 Hit::Object(format!("{}/{}", t.name, id?), rest.unwrap_or_else(|| "/".into()))
+            } else if t.stream_max > 0 {
+                Hit::Stream(t.proc, t.stream_max)
             } else {
                 Hit::Cell(t.proc)
             });

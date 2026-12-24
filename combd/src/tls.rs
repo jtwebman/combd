@@ -51,7 +51,7 @@ impl Tls {
     /// `Some(false)`: past `limit`, while it may still be sending.
     pub fn read(&mut self, s: &mut impl Read, plain: &mut Vec<u8>, limit: usize) -> Option<bool> {
         let mut buf = [0u8; 16 * 1024];
-        let mut eof = false;
+        let (mut eof, mut over) = (false, false);
         loop {
             match s.read(&mut buf) {
                 Ok(0) => {
@@ -62,8 +62,11 @@ impl Tls {
                     self.incoming.extend_from_slice(&buf[..n]);
                     // Encrypted bytes pile up only while a record is partial:
                     // a record is at most 16 KB and change.
+                    // What's here is still decrypted: a big upload's head
+                    // may be in it.
                     if self.incoming.len() > limit + (32 << 10) {
-                        return Some(false);
+                        over = true;
+                        break;
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -75,7 +78,7 @@ impl Tls {
         if broken || eof || self.peer_closed {
             Some(true)
         } else {
-            (plain.len() > limit).then_some(false)
+            (over || plain.len() > limit).then_some(false)
         }
     }
 

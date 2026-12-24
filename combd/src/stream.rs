@@ -48,6 +48,10 @@ impl Tx {
         n
     }
 
+    pub fn room(&self) -> usize {
+        self.room
+    }
+
     /// The other end read `n` bytes.
     pub fn more(&mut self, n: usize) -> Result<(), Broken> {
         match self.room.checked_add(n).filter(|&r| r <= WINDOW) {

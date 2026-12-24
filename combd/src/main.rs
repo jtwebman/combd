@@ -36,7 +36,6 @@ mod statics;
 mod secrets;
 mod sim;
 mod store;
-#[allow(dead_code)] // the edge and the line use it next
 mod stream;
 mod tls;
 mod wire;
@@ -1453,6 +1452,7 @@ fn main_with(args: &[&str]) {
 
 #[cfg(test)]
 mod tests {
+    mod streams;
     use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;

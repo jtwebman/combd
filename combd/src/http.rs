@@ -65,6 +65,7 @@
 //!   ponytail: every node scans the whole index. At scale each node scans
 //!   only the objects that place onto it.
 
+use crate::stream;
 use crate::msg::{CellReq, Reply};
 use crate::engine::Engine;
 use crate::fleet::{DiskPeers, FleetCfg, Frame};
@@ -657,7 +658,63 @@ struct Conn {
     unsent: bool,
     /// Its request's token, while the cells have it.
     token: Option<u64>,
+    /// Its request's bodies are streams.
+    flow: Option<Box<Flow>>,
+    /// The socket may have more to read, and no event will say so.
+    unread: bool,
+    /// Closing in the middle of a request: what still comes is the rest of
+    /// it, never to be read as another one.
+    deaf: bool,
 }
+
+/// A request whose bodies are streams, at its connection.
+struct Flow {
+    body: BodyIn,
+    /// Room at the cells for more of the request's body.
+    tx: stream::Tx,
+    /// How much of it has come, and the most it may be.
+    came: u64,
+    max: u64,
+    /// The cells were told it's whole.
+    ended: bool,
+    /// The answer has begun; and how its bytes go.
+    started: bool,
+    how: Framing,
+    /// Of the answer's bytes, those the cells haven't been told went out.
+    out: usize,
+    /// When a byte last moved, either way.
+    at: Instant,
+}
+
+enum BodyIn {
+    Left(u64),
+    Chunked(stream::Chunked),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Framing {
+    Chunked,
+    /// To an HTTP/1.0 client: until the connection closes.
+    Close,
+    /// HEAD, 204, 304: there's no body.
+    Nothing,
+}
+
+/// A streamed request's head.
+struct StreamReq {
+    proc: usize,
+    req: CellReq,
+    body: BodyIn,
+    max: u64,
+    /// HTTP/1.0; HEAD; `connection: close`; `expect: 100-continue`.
+    old: bool,
+    head: bool,
+    close: bool,
+    expect: bool,
+}
+
+/// What a streaming connection reads ahead of its cell.
+const READ_AHEAD: usize = 64 << 10;
 
 /// A WebSocket. It belongs to an object, but outlives it: an idle object
 /// leaves memory (hibernates) while its sockets stay open, and the next
@@ -696,6 +753,7 @@ enum Req {
     Session(usize, String, String),
     /// A worker process's request.
     Cell(usize, CellReq),
+    Stream(Box<StreamReq>),
     Object(String, CellReq),
     Stats,
     /// A manifest's routes don't match.
@@ -1951,6 +2009,8 @@ impl Loop<'_> {
                         let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { continue };
                         if c.linger.is_some() {
                             c.peer_done |= drop_reads(&mut c.s);
+                        } else if c.flow.is_some() {
+                            c.unread |= ev.is_some_and(|e| e.is_readable());
                         } else if ev.is_some_and(|e| e.is_readable()) && read_all(c, &self.sh.cfg.limits) {
                             // The peer is done sending (or past a limit): answer
                             // what's buffered, then close.
@@ -1962,6 +2022,7 @@ impl Loop<'_> {
             }
             // Start the next request on every connection that has one ready.
             for &id in &touched {
+                self.flow_in(id);
                 self.start_next(id)?;
                 self.settle(id)?;
             }
@@ -2715,8 +2776,10 @@ impl Loop<'_> {
                 self.idle(names);
                 Ok(())
             }
-            // TODO(0.2 streams): the edge's side.
-            Up::BodyMore { .. } | Up::AnswerStart { .. } | Up::AnswerBytes { .. } | Up::AnswerEnd { .. } => Ok(()),
+            m @ (Up::BodyMore { .. } | Up::AnswerStart { .. } | Up::AnswerBytes { .. } | Up::AnswerEnd { .. }) => match self.flow_up(m) {
+                Ok(r) => r,
+                Err(why) => self.cells_down(Some(why)),
+            },
             Up::Behind(b) => {
                 if b != self.cells_behind {
                     self.cells_behind = b;
@@ -2865,7 +2928,7 @@ impl Loop<'_> {
         });
         self.poll.registry().register(&mut s, Token(id), Interest::READABLE)?;
         self.next_gen += 1;
-        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None });
+        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false });
         Ok(id)
     }
 
@@ -3003,6 +3066,17 @@ impl Loop<'_> {
 
     fn queue_answer(&mut self, who: Who, status: u16, head: &str, body: &[u8]) {
         if let Some(c) = self.conn(who) {
+            if let Some(f) = c.flow.take() {
+                // Answered with its request's body unread: the rest is dropped.
+                if f.started || !f.ended {
+                    hang_up(c);
+                }
+                // Its own answer had begun (its cells died): cut off.
+                if f.started {
+                    c.busy = false;
+                    return;
+                }
+            }
             let _ = write!(c.wbuf, "HTTP/1.1 {status} OK\r\n");
             if !head.lines().any(|h| h.starts_with("content-type:")) {
                 let _ = write!(c.wbuf, "content-type: application/json\r\n");
@@ -3051,11 +3125,20 @@ impl Loop<'_> {
 
     fn check_conns(&mut self) {
         let (lim, now) = (&self.sh.cfg.limits, Instant::now());
-        let mut late = vec![];
+        let (mut late, mut stuck) = (vec![], vec![]);
         for (id, c) in self.conns.iter_mut().enumerate() {
             // Lingering long enough: it goes.
             if c.as_ref().is_some_and(|c| c.linger.is_some_and(|t| now - t >= LINGER)) {
                 late.push(id);
+                continue;
+            }
+            // A stream whose client has stopped: sending what it said it
+            // would, or taking what we send.
+            if let Some((c, f)) = c.as_mut().and_then(|c| c.flow.as_ref().map(|f| (f.at, f.ended, f.tx.room() > 0)).map(|f| (c, f))) {
+                let (at, ended, room) = f;
+                if now - at > lim.read_timeout && (pending(c) || (!ended && room)) {
+                    stuck.push((id, pending(c)));
+                }
                 continue;
             }
             let Some(c) = c.as_mut().filter(|c| c.ws.is_none() && !c.busy && !c.close_after) else { continue };
@@ -3078,16 +3161,253 @@ impl Loop<'_> {
                 late.push(id);
             }
         }
+        for (id, writing) in stuck {
+            if writing {
+                // Its bytes can't go: the next write fails, and it's closed.
+                if let Some(c) = self.conns[id].as_ref() {
+                    let _ = c.s.shutdown(std::net::Shutdown::Both);
+                }
+            } else {
+                self.flow_fail(id, 408);
+            }
+            late.push(id);
+        }
         for id in late {
             let _ = self.settle(id);
         }
+    }
+
+    /// A streamed request begins: its head goes to a cell now.
+    fn flow_start(&mut self, id: usize, r: StreamReq) -> std::io::Result<()> {
+        let full = self.full();
+        let Some(c) = self.conns[id].as_mut() else { return Ok(()) };
+        // Reading past the usual limit isn't a reason to close this one.
+        c.close_after = r.close || c.peer_done;
+        let how = if r.head { Framing::Nothing } else if r.old { Framing::Close } else { Framing::Chunked };
+        c.flow = Some(Box::new(Flow { body: r.body, tx: Default::default(), came: 0, max: r.max, ended: false, started: false, how, out: 0, at: Instant::now() }));
+        let who = (id, c.gen);
+        if full {
+            self.queue_reply(who, Reply::with_head(503, "retry-after: 1", "{\"error\":\"busy: try again, or another node\"}"));
+            return Ok(());
+        }
+        if r.expect && !r.old {
+            c.wbuf.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        self.run_cell(Origin::Local(who), r.proc, r.req)?;
+        self.flow_in(id);
+        Ok(())
+    }
+
+    /// A stream's request body: from the socket to the cells, as far as they
+    /// have room. Past that it isn't read, and TCP slows the client.
+    fn flow_in(&mut self, id: usize) {
+        let mut downs = vec![];
+        let mut fail = None;
+        let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return };
+        let (Some(f), Some(token)) = (c.flow.as_mut(), c.token) else { return };
+        loop {
+            while !f.ended && fail.is_none() {
+                let most = f.tx.room().min(READ_AHEAD);
+                let (used, bytes, whole) = match &mut f.body {
+                    BodyIn::Left(left) => {
+                        let n = c.rbuf.len().min(most).min(usize::try_from(*left).unwrap_or(usize::MAX));
+                        *left -= n as u64;
+                        (n, c.rbuf[..n].to_vec(), *left == 0)
+                    }
+                    BodyIn::Chunked(d) => {
+                        let mut out = vec![];
+                        match d.feed(&c.rbuf, &mut out, most) {
+                            Ok(used) => (used, out, d.done()),
+                            Err(_) => {
+                                fail = Some(400);
+                                break;
+                            }
+                        }
+                    }
+                };
+                c.rbuf.drain(..used);
+                f.came += bytes.len() as u64;
+                if f.came > f.max {
+                    fail = Some(413);
+                    break;
+                }
+                if used > 0 {
+                    f.at = Instant::now();
+                }
+                if !bytes.is_empty() {
+                    f.tx.take(bytes.len());
+                    downs.push(Down::Body { token, bytes });
+                }
+                if whole {
+                    f.ended = true;
+                    f.tx.end();
+                    downs.push(Down::BodyEnd { token, end: stream::End::Whole });
+                } else if used == 0 {
+                    break;
+                }
+            }
+            if fail.is_some() || !c.unread || c.rbuf.len() >= READ_AHEAD {
+                break;
+            }
+            let end = match c.tls.as_mut() {
+                Some(tls) => tls.read(&mut c.s, &mut c.rbuf, READ_AHEAD),
+                None => read_plain(&mut c.s, &mut c.rbuf, READ_AHEAD),
+            };
+            c.unread = end == Some(false);
+            if end == Some(true) {
+                c.peer_done = true;
+                c.close_after = true;
+            }
+        }
+        // It stopped sending before the end it announced.
+        if !f.ended && c.peer_done && c.rbuf.is_empty() && fail.is_none() {
+            fail = Some(400);
+        }
+        for d in downs {
+            self.down(d);
+        }
+        if let Some(code) = fail {
+            self.flow_fail(id, code);
+        }
+    }
+
+    /// A stream's request went wrong at the client's end: its cell hears the
+    /// client is gone, and the client gets `code`, or, with an answer begun,
+    /// a connection that breaks off.
+    fn flow_fail(&mut self, id: usize, code: u16) {
+        let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return };
+        let Some(f) = c.flow.take() else { return };
+        if !f.started {
+            c.wbuf.extend_from_slice(refusal(code));
+        }
+        hang_up(c);
+        c.busy = false;
+        if let Some(t) = c.token.take().filter(|t| self.tokens.remove(t).is_some()) {
+            self.down(Down::Cancel(t));
+        }
+    }
+
+    /// The cells' word on a stream. Its connection may be gone by now, and
+    /// that's nothing; a word the stream's state doesn't allow is theirs to
+    /// answer for (`Err`).
+    fn flow_up(&mut self, m: Up) -> Result<std::io::Result<()>, &'static str> {
+        let (Up::BodyMore { token, .. } | Up::AnswerStart { token, .. } | Up::AnswerBytes { token, .. } | Up::AnswerEnd { token, .. }) = m else { return Ok(Ok(())) };
+        let who = match self.tokens.get(&token) {
+            Some(Origin::Local(who)) => *who,
+            Some(_) => return Err("a stream for a request that isn't one"),
+            None => return Ok(Ok(())),
+        };
+        let id = who.0;
+        let Some(c) = self.conn(who) else { return Ok(Ok(())) };
+        let Some(f) = c.flow.as_mut() else { return Err("a stream for a request that isn't one") };
+        match m {
+            Up::BodyMore { n, .. } => {
+                f.tx.more(n).map_err(|e| e.0)?;
+                f.at = Instant::now();
+                self.flow_in(id);
+            }
+            Up::AnswerStart { reply, .. } => {
+                if f.started {
+                    return Err("a second answer");
+                }
+                f.started = true;
+                f.at = Instant::now();
+                // 1xx isn't an answer.
+                let status = if reply.status < 200 { 500 } else { reply.status };
+                if matches!(status, 204 | 304) {
+                    f.how = Framing::Nothing;
+                }
+                let head = crate::msg::safe_head(&reply.head);
+                let _ = write!(c.wbuf, "HTTP/1.1 {status} OK\r\n");
+                if !head.lines().any(|h| h.starts_with("content-type:")) {
+                    let _ = write!(c.wbuf, "content-type: application/octet-stream\r\n");
+                }
+                for h in head.lines() {
+                    let _ = write!(c.wbuf, "{h}\r\n");
+                }
+                match f.how {
+                    Framing::Chunked => c.wbuf.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n"),
+                    Framing::Close => {
+                        c.wbuf.extend_from_slice(b"connection: close\r\n\r\n");
+                        c.close_after = true;
+                    }
+                    Framing::Nothing => c.wbuf.extend_from_slice(b"\r\n"),
+                }
+            }
+            Up::AnswerBytes { bytes, .. } => {
+                f.out += bytes.len();
+                if !f.started || f.out > stream::WINDOW {
+                    return Err("more of an answer than there's room for");
+                }
+                if c.wpos == c.wbuf.len() {
+                    f.at = Instant::now();
+                }
+                match f.how {
+                    // (An empty chunk would be the end.)
+                    _ if bytes.is_empty() => {}
+                    Framing::Chunked => {
+                        let _ = write!(c.wbuf, "{:x}\r\n", bytes.len());
+                        c.wbuf.extend_from_slice(&bytes);
+                        c.wbuf.extend_from_slice(b"\r\n");
+                    }
+                    Framing::Close => c.wbuf.extend_from_slice(&bytes),
+                    Framing::Nothing => {}
+                }
+            }
+            Up::AnswerEnd { end, .. } => {
+                if !f.started {
+                    return Err("the end of an answer that never began");
+                }
+                let (ended, how) = (f.ended, f.how);
+                c.flow = None;
+                c.token = None;
+                c.busy = false;
+                c.at = Instant::now();
+                if end == stream::End::Whole && how == Framing::Chunked {
+                    c.wbuf.extend_from_slice(b"0\r\n\r\n");
+                }
+                if end == stream::End::Cut || !ended {
+                    hang_up(c);
+                }
+                c.reading = (!c.rbuf.is_empty()).then(Instant::now);
+                self.tokens.remove(&token);
+                if let Err(e) = self.start_next(id) {
+                    return Ok(Err(e));
+                }
+            }
+            _ => {}
+        }
+        Ok(self.settle(id))
     }
 
     /// Flush what's buffered, then close or update write interest.
     fn settle(&mut self, id: usize) -> std::io::Result<()> {
         let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return Ok(()) };
         // A WebSocket is always "busy"; it closes once its last bytes are out.
+        let before = c.wbuf.len() - c.wpos;
         let failed = flush(c);
+        let mut more = None;
+        if let Some(f) = c.flow.as_mut() {
+            let left = c.wbuf.len() - c.wpos;
+            if left < before {
+                f.at = Instant::now();
+            }
+            // What went out makes room, told in halves of the window.
+            let gone = f.out.saturating_sub(left);
+            if gone >= stream::WINDOW / 2 {
+                f.out -= gone;
+                more = c.token.map(|token| Down::AnswerMore { token, n: gone });
+            }
+            // A slow client's buffer never empties: drop what's gone.
+            if c.wpos >= READ_AHEAD {
+                c.wbuf.drain(..c.wpos);
+                c.wpos = 0;
+            }
+        }
+        if let Some(m) = more {
+            self.down(m);
+        }
+        let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return Ok(()) };
         let done = c.close_after && (!c.busy || c.ws.is_some()) && !pending(c);
         // Closing on a peer that may still be sending: all we owe is out, so
         // stop sending (it sees a clean end), and read and drop the rest a
@@ -3135,6 +3455,14 @@ impl Loop<'_> {
         if c.busy {
             return Ok(());
         }
+        if c.deaf {
+            c.rbuf.clear();
+            return Ok(());
+        }
+        // What a stream left in the socket.
+        if c.unread && read_all(c, &self.sh.cfg.limits) {
+            c.close_after = true;
+        }
         if c.redirect {
             if let Some(r) = redirect_to_https(&c.rbuf) {
                 c.wbuf.extend_from_slice(&r);
@@ -3156,9 +3484,8 @@ impl Loop<'_> {
                 if code == 400 {
                     eprintln!("bad request: {:?}", String::from_utf8_lossy(&c.rbuf[..c.rbuf.len().min(200)]));
                 }
-                c.rbuf.clear();
                 c.wbuf.extend_from_slice(refusal(code));
-                c.close_after = true;
+                hang_up(c);
                 return Ok(());
             }
         };
@@ -3203,6 +3530,7 @@ impl Loop<'_> {
             Req::Session(..) => self.queue_reply(who, Reply::new(404, "{\"error\":\"no WebSocket here\"}")),
             Req::Cell(p, _) if self.app.procs[p].socket => self.queue_reply(who, Reply::new(426, "{\"error\":\"a WebSocket route: upgrade\"}")),
             Req::Cell(p, cell_req) => self.run_cell(Origin::Local(who), p, cell_req)?,
+            Req::Stream(r) => self.flow_start(id, *r)?,
             Req::Object(name, cell_req) => self.run_obj(Origin::Local(who), name, cell_req)?,
         }
         Ok(())
@@ -3965,10 +4293,19 @@ pub(crate) fn ws_accepted(answer: &[u8], ws_open: Option<u64>) -> Option<u64> {
     ws_open.filter(|_| crate::msg::status_of(answer) == 101)
 }
 
+/// Close once what's buffered is out, and read no more requests.
+fn hang_up(c: &mut Conn) {
+    c.close_after = true;
+    c.deaf = true;
+    c.rbuf.clear();
+}
+
 /// Take one whole request off the front of the read buffer.
 fn parse(c: &mut Conn, router: &Router, lim: &Limits) -> Result<Option<Req>, u16> {
     parse_buf(&mut c.rbuf, &mut c.close_after, router, lim)
 }
+
+const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// `parse` on just the bytes read so far (and the connection's close flag),
 /// so it can be tested and fuzzed without a socket.
@@ -3984,7 +4321,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
         Err(_) => return Err(400),
     };
     let mut clen: Option<usize> = None;
-    let mut close = false;
+    let (mut close, mut chunked, mut expect) = (false, false, false);
     let (mut upgrade, mut ws_key, mut ws_ok) = (false, None, false);
     let (mut host, mut etags, mut accept) = ("", None, "");
     for h in req.headers.iter() {
@@ -4005,8 +4342,15 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
         // Bodies come only with a length. A Transfer-Encoding (chunked) is
         // refused: read as no body, its chunks would be taken for the next
         // request on the connection (smuggling, RFC 9112 section 6.1).
+        // Only a stream's route takes one (below): `chunked`, once, alone.
         if h.name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(400);
+            if chunked || !h.value.eq_ignore_ascii_case(b"chunked") {
+                return Err(400);
+            }
+            chunked = true;
+        }
+        if h.name.eq_ignore_ascii_case("expect") {
+            expect = h.value.eq_ignore_ascii_case(b"100-continue");
         }
         if h.name.eq_ignore_ascii_case("content-length") {
             // A bad length, or two that disagree, is refused (RFC 9112): read
@@ -4025,6 +4369,33 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
             close = true;
         }
     }
+    let old = req.version == Some(0);
+    let to = if upgrade || router.legacy || !router.streams() {
+        None
+    } else {
+        let path = req.path.unwrap_or("/");
+        match router.route(host, path.split('?').next().unwrap_or("")) {
+            Some(Hit::Stream(p, max)) if !path.starts_with("/_combd/") => Some((p, max)),
+            _ => None,
+        }
+    };
+    if chunked && (to.is_none() || clen.is_some() || old) {
+        return Err(400);
+    }
+    if let Some((proc, max)) = to {
+        let (method, path) = (req.method.unwrap_or("GET"), req.path.unwrap_or("/"));
+        if !METHODS.contains(&method) {
+            return Err(400);
+        }
+        let len = clen.unwrap_or(0) as u64;
+        if len > max {
+            return Err(413);
+        }
+        let body = if chunked { BodyIn::Chunked(Default::default()) } else { BodyIn::Left(len) };
+        let r = StreamReq { proc, req: CellReq::new(format!("api {method} {path}"), b""), body, max, old, head: method == "HEAD", close: close || old, expect };
+        rbuf.drain(..hlen);
+        return Ok(Some(Req::Stream(Box::new(r))));
+    }
     // Checked: a huge length used to wrap `hlen + clen` past usize::MAX, and
     // slicing the body then panicked the event loop (any client could).
     let clen = clen.unwrap_or(0);
@@ -4041,7 +4412,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
     let (method, path) = (req.method.unwrap_or("GET"), req.path.unwrap_or("/"));
     // Only standard methods: `ALARM` is how the host runs an object's alarm,
     // and a client must never be able to fire one.
-    if !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(&method) {
+    if !METHODS.contains(&method) {
         return Err(400);
     }
     let line = |kind: &str, path: &str| CellReq::new(format!("{kind} {method} {path}"), body);
@@ -4082,6 +4453,8 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
                 _ => return Err(400),
             },
             Some(Hit::Cell(p)) => Req::Cell(p, line("api", path)),
+            // Taken above, but for a WebSocket handshake.
+            Some(Hit::Stream(..)) => return Err(400),
             None => match router.statics(host) {
                 Some(st) if method == "GET" || method == "HEAD" => Req::Static(st.clone(), path.split('?').next().unwrap_or("").to_string(), method == "HEAD", etags.map(String::from), accept.to_string()),
                 _ => Req::NotFound,
@@ -4139,6 +4512,7 @@ fn read_all(c: &mut Conn, lim: &Limits) -> bool {
         None => read_plain(&mut c.s, &mut c.rbuf, limit),
     };
     c.peer_done |= end == Some(true);
+    c.unread = end == Some(false);
     let gone = end.is_some();
     // A request starts with its first byte: its read timeout runs from here.
     if was_empty && !c.rbuf.is_empty() && c.ws.is_none() && c.reading.is_none() {
@@ -4411,7 +4785,7 @@ mod tests {
     fn routes_pick_the_most_specific() {
         let r = Router::from(&[("/*", "any", false), ("/room/:id/*", "room", true), ("shop.test/*", "shop", false), ("/room/new", "new", false)]);
         let hit = |host: &str, path: &str| match r.route(host, path) {
-            Some(Hit::Cell(p)) => format!("cell {p}"),
+            Some(Hit::Cell(p) | Hit::Stream(p, _)) => format!("cell {p}"),
             Some(Hit::Object(n, sub)) => format!("{n} {sub}"),
             None => "none".into(),
         };
