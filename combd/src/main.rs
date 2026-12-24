@@ -36,6 +36,8 @@ mod statics;
 mod secrets;
 mod sim;
 mod store;
+#[allow(dead_code)] // the edge and the line use it next
+mod stream;
 mod tls;
 mod wire;
 mod ws;

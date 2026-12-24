@@ -2044,6 +2044,8 @@ Linux VM, with and without load on the other cores; aim for p99.99 under
    languages** (Python, Go) using the same cell interface. Not before the core
    is proven.
 
+(Queues and a shared SQL database are planned since 2026-12-23, in
+Cloudflare's shapes but not its JavaScript: `backlog.md`, 7.)
 Not planned: Node.js, V8, KV, R2, Queues, D1 (the Cloudflare product), Workflows,
 containers. Most can be built later as cells on top of the core.
 

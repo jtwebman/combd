@@ -8,7 +8,11 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
 
 - Publish the draft release `v0.1.0` once its four binaries look right (JT).
 - The launch post (`launch/post.md`, JT): run the race against today's
-  workerd first, and decide whether the X race goes in.
+  workerd first, and decide whether the X race goes in. Check its docs
+  again then (2026-12-23: its cluster is experimental and runs one app, on
+  one thread an instance; a write waits for the bucket; queues and KV don't
+  work in it yet; a crashed instance's objects are gone for about 20 s; and
+  Rust goes through a JavaScript shim).
 - `combd-sdk` on crates.io (JT's account). A trademark search for the name.
 - The TLS certificate renews by itself: it expires 2027-03-23.
   `combd watch` warns before a certificate ends.
@@ -45,6 +49,9 @@ its own.
    - **CPU workers.** A process can say `cpu = true`: its cells run on threads of their own, away from the loops that serve everyone else, one job per thread from start to finish, with a cap on how many at once, a queue with a limit, and a hard time limit. A job is still stoppable, so an endless loop can't hold a core. The trial measures what the yield checks cost in compiled code, and so whether they're worth removing here.
    - Then, if it pays: nodes set aside for CPU workers, so encoding never shares a machine with live traffic.
 7. **Durable jobs.** `call` and `send` between processes exist, but a `send` isn't saved, so a crash can lose it. Add a durable send: saved with the object's writes, retried until the target answers 2xx, to an object or an HTTP worker. `call` stays the one that waits; there is no durable call. For an answer later, the receiver sends a message back: each message says who sent it and carries an ID. A receiving object skips repeats by itself, and the sender is told if a message is given up on. Several timers per object, at-least-once sends with idempotency keys, fan-out with backpressure, retries, and dead letters. Spec and simulator first, then the job-processing example with kill tests.
+   - **Queues**, in the shape Cloudflare and workerd use, so it's familiar: a consumer gets a batch, and each message is acknowledged or retried (with a delay) on its own. The settings keep their names: `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue` (another queue). Each queue is a durable object, split by key when busy, and it works across the fleet.
+   - **Cron:** a schedule in the manifest, run once per time across the fleet, never overlapping itself; after downtime, one missed run, not all of them. Built on alarms.
+   - **A shared SQL database**, like D1: a named SQLite database any worker in the app can query, with batches in one transaction. It's a durable object with a module we ship, so storage, moves, and backups are what objects have. Migrations are applied at deploy, in order, once. Its write speed is one object's, and the docs say so.
 8. **Pub/sub: one way to subscribe to anything.** Every source is its own dedicated durable object, of a new type, `source`. It brings messages in from one broker and passes them to the objects that subscribe, through the same handler whatever the broker.
    - **Why an object:** one owner in the fleet, takeover when a node dies, and its own SQLite for settings, subscribers, and position. All of that exists today.
    - **Pull, call, acknowledge (the default):** the source takes a message, calls the worker or object, and waits. A 2xx answer: acknowledge it to the broker. An error, a timeout, or a dead node: don't, and the broker sends it again. combd stores nothing per message; the broker's own retries and dead-letter queue do the work.
@@ -53,7 +60,7 @@ its own.
    - **Who gets the messages:** the manifest can point a source at one process, like the `api` worker, with no subscribing code; or objects subscribe while running. Deliveries to a worker run in parallel up to a limit, or in order by key.
    - **The contract:** connect, receive, acknowledge, resume, and whether the broker can redeliver.
    - **Always-on:** the fleet keeps the object running with no request needed. Any object can ask for this. Push sources don't need it.
-   - **Built in:** combd topics (no outside service), Redis (`SUBSCRIBE` and Streams), and Postgres (`LISTEN`/`NOTIFY`, plus an outbox table example). The node holds the connection for the object, from the pool, counted in `max`.
+   - **Built in:** combd topics (a queue per subscriber, no outside service), Redis (`SUBSCRIBE` and Streams), and Postgres (`LISTEN`/`NOTIFY`, plus an outbox table example). The node holds the connection for the object, from the pool, counted in `max`.
    - **Write your own, pull:** the source calls the broker over outbound HTTP (2) with long polling. Example: Amazon SQS.
    - **Write your own, push:** the broker calls a combd URL (4), which goes to the source object. It checks the signature, calls the worker, and answers 200 only if the worker did. Example: Amazon SNS, with only listed topics accepted, subscriptions confirmed automatically, and the certificate fetched only from Amazon's hosts.
    - **Sources that can't redeliver** (`SUBSCRIBE`, `LISTEN`): subscribers get a "you may have missed some" event after a gap. As a setting, a second node listens too and keeps recent messages for the source to replay after a crash. For chat-like traffic, a setting skips the save.
@@ -99,5 +106,9 @@ its own.
 - Raw TCP from a cell, and with it sources for RabbitMQ, Kafka, NATS, and
   MQTT.
 - Supervisors, and an environment per pull request.
+- Workflows: steps that keep their results and run once, over durable sends
+  and alarms, as an SDK library. After queues have been used for a while.
+- Not planned: a KV service (the shared SQL database, or Redis), and an
+  object store's API (outbound HTTP to the bucket, with streams).
 - Shipping through npm. ("Shipping through npm")
 - The contract as a spec others can build to. ("The contract")
