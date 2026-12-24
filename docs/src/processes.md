@@ -131,7 +131,9 @@ the connection closes after it.
 About 256 KB each way is held per request, however big the body. A client
 that sends or takes nothing for 30 s is given up on.
 
-Durable objects, event modules, and `call` have whole bodies only. An object
+Durable objects, event modules, and `call` have whole bodies only. In a
+request that came by `call`, these calls say -1 at once: the body is in the
+line, and what `handle` returns is the answer. An object
 runs one request at a time, so a slow phone's upload would hold up everyone
 else's: take it in a worker, and tell the object when it's done.
 
@@ -146,7 +148,6 @@ of its own:
 module = "render"
 routes = ["/render/*"]
 cpu = true
-run_ms = 20000
 queue = 50
 ```
 
@@ -157,17 +158,21 @@ queue = 50
   More wait in line, up to `queue` for each process (default 100). Past it, a
   request gets `503 {"error":"overloaded"}` at once. Organizations take
   turns, so one with a thousand jobs doesn't hold up one with a single job.
-- It's stopped when it has had its thread for `run_ms` (default 60000, at
-  most an hour), waits included, and the request gets a 500. The 100 ms of
-  CPU a compiled module gets elsewhere isn't its limit.
+- A job runs until it's done. There's no time limit, so one stuck in a loop
+  has its thread until its client hangs up, a caller that asked for it
+  (`stop_on_timeout`) runs out of time, or the node restarts. The 100 ms
+  of CPU a compiled module gets elsewhere isn't its limit.
 - It's stopped, or taken out of the line, when its client hangs up. A client
   that closes only its sending side counts as gone too.
+- A `call`, queue, schedule, or source waits for it for `timeout_ms`, 30 s by
+  default and at most 15 minutes. After that the job keeps going, but its
+  answer is dropped, and a queue sends the message again, so the same work
+  can run twice at once. Raise `timeout_ms` for long jobs, and make them safe
+  to repeat. A `call` with `"stop_on_timeout": true` stops the job instead.
 - `fetch`, `call`, the pools, and [streams](#streams) work as in any worker.
   The job keeps its thread while it waits, so do long waits elsewhere. Never
   `call` a CPU worker from a CPU worker: with every thread waiting for
-  another, none moves until `run_ms`.
-- A `call` to one waits `timeout_ms`, 30 s by default. Raise that along with
-  `run_ms`.
+  another, none moves until a `call` runs out of time.
 
 It's for modules with `handle` (`cell!`). A module with `on_request`
 (`cell_async!`) is refused at the deploy.
@@ -390,8 +395,37 @@ it and go on, with `send`. The message is JSON:
 | `body` | Text. |
 | `body_b64` | Bytes, in base64, instead of `body`. |
 | `timeout_ms` | How long to wait, at most the target's own `timeout_ms`. |
+| `stop_on_timeout` | With `true`, the request is [stopped](#stopping-a-call) when that time is up. By default it goes on. |
 | `node` | For a durable object in a fleet, start it on that node, or reach it there. |
 | `ws`, `ids` | For a `ws` process, text straight to sockets. |
+
+### Stopping a call
+
+When a `call` runs out of time, its caller gets `timeout`, and the request
+goes on by itself: a slow job still finishes. With `"stop_on_timeout": true`
+it's stopped then, on whichever node it runs. This works for every kind of
+process. One that hasn't begun never runs. For one at work:
+
+| Its process | What a stop does |
+|---|---|
+| An `http` worker | Its cell goes. The next request gets another. |
+| An async worker | Only that request goes. The others on its instance go on. |
+| A CPU worker | Its job stops, and its thread is free. |
+| A durable object | As in a crash: what the request wrote is undone, the object's memory goes, and its next request starts a fresh cell. |
+| A durable object with `max_concurrent` | Only that request goes, where it waits. What it wrote before that wait stays. |
+| A durable object with `batch` | A batch is one transaction, so it stops only if every request in it is to stop. |
+| A `ws` process | As in a crash: the session ends, and its socket closes with 1011. |
+
+- A stop may come too late: the request may be done, and its answer on its
+  way. So `timeout` never says that nothing happened.
+- A stop doesn't follow the `call`s the stopped request made itself. Give
+  those the option too, if they should end.
+- Code that computes without waiting stops at its next pause. A CPU worker
+  has one about every 10 ms. Other compiled code has one only where it
+  waits, or at its 100 ms limit.
+- A node or link that fails takes the stop with it, and a node still on 0.1
+  doesn't know the option: the request may go on there.
+
 
 `call` gets back `{"status", "body"}`, or `{"error"}` if denied or timed
 out. If the answer isn't text, `body_b64` has its bytes too. A waiting cell is paused and costs no CPU.

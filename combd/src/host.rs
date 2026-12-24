@@ -87,8 +87,7 @@ impl HostState {
 /// When a CPU worker's job must end (`cpu.rs`).
 #[derive(Clone, Debug)]
 pub struct Stop {
-    pub until: std::time::Instant,
-    /// Nobody wants its answer any more.
+    /// Nobody waits for its answer any more.
     pub gone: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -96,9 +95,6 @@ impl Stop {
     pub fn check(&self) -> Result<(), String> {
         if self.gone.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("stopped: nobody waits for it any more".into());
-        }
-        if std::time::Instant::now() >= self.until {
-            return Err("stopped: it ran past run_ms".into());
         }
         Ok(())
     }

@@ -1207,7 +1207,7 @@ fn main_with(args: &[&str]) {
             let seed: u64 = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
             let t = Instant::now();
             let st = fuzz_ipc::run(n.parse().unwrap(), seed, &wasm(), rest.get(1) == Some(&"fleet"));
-            println!("fuzz-ipc seed {seed}: {} messages ({} answers, {} for streams) in {:.1} s, the node's check {:?} at worst", st.sent, st.answered, st.streamed, t.elapsed().as_secs_f64(), st.slowest);
+            println!("fuzz-ipc seed {seed}: {} messages ({} answers, {} for streams, {} stopped) in {:.1} s, the node's check {:?} at worst", st.sent, st.answered, st.streamed, st.stopped, t.elapsed().as_secs_f64(), st.slowest);
             for p in st.problems.iter().take(30) {
                 println!("fuzz-ipc PROBLEM {p}");
             }
@@ -1514,6 +1514,7 @@ mod tests {
     mod sources;
     mod env;
     mod streams;
+    mod stops;
     use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;

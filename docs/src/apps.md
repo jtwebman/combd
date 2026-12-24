@@ -234,7 +234,6 @@ Each type takes these, all optional, checked against these ranges.
 | `fresh` | `false` | With `true`, every request gets a new cell. Nothing one leaves reaches the next, and nothing stays warm. |
 | `stream_mb` | none | Bodies go through as [streams](processes.md#streams), and a request's may be this many MB (1 to 5120). |
 | `cpu` | `false` | With `true`, its requests run on threads of their own: a [CPU worker](processes.md#cpu-workers). |
-| `run_ms` | 60000 (1 to 3600000) | For a CPU worker: the longest a job may run, waits included. |
 | `queue` | 100 (1 to 10000) | For a CPU worker: requests that may wait for a thread, on each node. Past it, 503. |
 | `body_kb` | what the node takes | The most a request's body from the internet may be, in KiB (1 to 65536). Past it, 413 before any is read. It can only lower the node's `COMBD_MAX_BODY` (or `stream_mb`). |
 | `memory_kb` | none (64 to 4194304) | The most memory a cell may grow to. |

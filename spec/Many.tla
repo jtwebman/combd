@@ -9,7 +9,9 @@
 (* Replication is abstract, as in Jobs.tla: the object has a history of   *)
 (* commits, and a crash or a takeover restores any from the last proven   *)
 (* one on. The cell's memory goes with it, and every request part-way. A  *)
-(* trap takes the memory too, but no commit.                              *)
+(* trap takes the memory too, but no commit. A request whose caller gave  *)
+(* up may be stopped where it waits (`stop_on_timeout`): it alone goes,   *)
+(* and what it committed stays.                                            *)
 (*                                                                         *)
 (* The work: a message that may come any number of times (a durable       *)
 (* send), an alarm that's due, and a request that only reads. The claims: *)
@@ -25,7 +27,10 @@
 (*   - what a stretch let out counts only for the activation it ran in;   *)
 (*   - a message is noted, and an alarm cleared, by the stretch that      *)
 (*     answers, not the first;                                             *)
-(*   - a repeat of a message still part-way is turned away.               *)
+(*   - a repeat of a message still part-way is turned away;               *)
+(*   - nothing more runs for a request that was stopped, though what it   *)
+(*     waits for still comes; and a stop settles nothing: the message     *)
+(*     isn't done, and the alarm is still due.                             *)
 (* Not claimed: that the first stretch happens once. A request that's cut *)
 (* off part-way and comes again starts from the top.                      *)
 (***************************************************************************)
@@ -39,16 +44,19 @@ CONSTANTS MaxReqs,   \* requests ever started
           BUG_ANY_ACT,      \* a stretch counts for whichever activation is current
           BUG_NOTE_EARLY,   \* the first stretch notes the message
           BUG_REPEAT_RUNS,  \* a repeat runs while the first is part-way
-          BUG_ALARM_EARLY   \* the first stretch clears the alarm
+          BUG_ALARM_EARLY,  \* the first stretch clears the alarm
+          BUG_STOP_GOES_ON, \* a stopped request goes on once its call is back
+          BUG_STOP_SETTLES  \* a stop notes the message, and clears the alarm
 
 VARIABLES h, p,     \* the commits, and how many are proven
           act,      \* the activation: one more each time it's restored
           reqs,     \* part-way: <<number, work>>
           held,     \* what stretches let out, waiting for the gate
           left,     \* what has left, for good
-          made, crashes
+          made, crashes,
+          stopped   \* requests that were (only the bug looks)
 
-vars == <<h, p, act, reqs, held, left, made, crashes>>
+vars == <<h, p, act, reqs, held, left, made, crashes, stopped>>
 
 Works == {"message", "alarm", "read"}
 
@@ -65,7 +73,7 @@ Init ==
     /\ act = 1
     /\ reqs = {}
     /\ held = {} /\ left = {}
-    /\ made = 0 /\ crashes = 0
+    /\ made = 0 /\ crashes = 0 /\ stopped = {}
 
 \* A stretch of request n: commit if it wrote, and let `kind` out.
 Stretch(n, w, k, writes, kind) ==
@@ -84,24 +92,35 @@ Start(w) ==
     /\ reqs' = reqs \cup {<<made + 1, w>>}
     \* A message's first stretch may write or not; an alarm's says it's at work.
     /\ \E writes \in (IF w = "message" THEN BOOLEAN ELSE {w = "alarm"}) : Stretch(made + 1, w, 1, writes, "call")
-    /\ UNCHANGED <<p, act, left, crashes>>
+    /\ UNCHANGED <<p, act, left, crashes, stopped>>
 
 \* A repeat of one that's done: the host says so, and nothing runs.
 Repeat ==
     /\ made < MaxReqs /\ Noted(h)
     /\ made' = made + 1
     /\ Stretch(made + 1, "message", 0, FALSE, "answer")
-    /\ UNCHANGED <<p, act, reqs, left, crashes>>
+    /\ UNCHANGED <<p, act, reqs, left, crashes, stopped>>
 
 \* Its call is answered, so it went out: the rest of the request.
 Finish ==
-    /\ \E r \in reqs :
+    /\ \E r \in reqs \cup (IF BUG_STOP_GOES_ON THEN stopped ELSE {}) :
         /\ \E o \in left : o.n = r[1] /\ o.kind = "call"
-        /\ reqs' = reqs \ {r}
+        /\ reqs' = reqs \ {r} /\ stopped' = stopped \ {r}
         /\ Stretch(r[1], r[2], 2, r[2] # "read", "answer")
     /\ UNCHANGED <<p, act, left, made, crashes>>
 
-Prove == \E q \in p + 1..Len(h) : p' = q /\ UNCHANGED <<h, act, reqs, held, left, made, crashes>>
+\* Its caller gave up on it, and it goes. (In the middle of a stretch: once
+\* that's over, so it's as if it came then.) An alarm has no caller: but its
+\* time runs out too, and the host ends it the same way.
+Stop ==
+    /\ \E r \in reqs :
+        /\ reqs' = reqs \ {r} /\ stopped' = stopped \cup {r}
+        /\ IF BUG_STOP_SETTLES /\ Len(h) < MaxHist
+           THEN h' = Append(h, [n |-> r[1], work |-> r[2], k |-> 0, note |-> r[2] = "message", clear |-> r[2] = "alarm"])
+           ELSE h' = h
+    /\ UNCHANGED <<p, act, held, left, made, crashes>>
+
+Prove == \E q \in p + 1..Len(h) : p' = q /\ UNCHANGED <<h, act, reqs, held, left, made, crashes, stopped>>
 
 \* The gate.
 Leave ==
@@ -112,22 +131,22 @@ Leave ==
            \/ BUG_READ_EARLY /\ ~o.wrote
         /\ held' = held \ {o}
         /\ left' = left \cup {o}
-    /\ UNCHANGED <<h, p, act, reqs, made, crashes>>
+    /\ UNCHANGED <<h, p, act, reqs, made, crashes, stopped>>
 
 \* A crash or a takeover. What was let out may still be on its way to the gate.
 Crash ==
     /\ crashes < MaxCrash /\ crashes' = crashes + 1
     /\ \E q \in p..Len(h) : h' = SubSeq(h, 1, q) /\ p' = q
     /\ act' = act + 1
-    /\ reqs' = {}
+    /\ reqs' = {} /\ stopped' = {}
     /\ UNCHANGED <<held, left, made>>
 
 \* A stretch traps: it commits nothing, and takes the memory with it.
 Trap ==
-    /\ reqs # {} /\ reqs' = {}
+    /\ reqs # {} /\ reqs' = {} /\ stopped' = {}
     /\ UNCHANGED <<h, p, act, held, left, made, crashes>>
 
-Next == (\E w \in Works : Start(w)) \/ Repeat \/ Finish \/ Prove \/ Leave \/ Crash \/ Trap
+Next == (\E w \in Works : Start(w)) \/ Repeat \/ Finish \/ Stop \/ Prove \/ Leave \/ Crash \/ Trap
 
 Spec == Init /\ [][Next]_vars
 

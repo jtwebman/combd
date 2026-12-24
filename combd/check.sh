@@ -86,15 +86,18 @@ cargo test --release -q --features aot >"$out" 2>&1 || true
 grep -q "test result: ok" "$out" && ! grep -q FAILED "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || true; echo "check: the compiled tier's tests failed"; exit 1; }
 # Compiled modules (slow: they compile): a build loaded the way a node does,
 # a deploy that waits for a builder, and builds' signatures.
-cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled a_module_that_only_fetches fetch_fuzz builtin_fuzz >"$out" 2>&1 || true
+cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled stops_in_any_order_compiled a_module_that_only_fetches fetch_fuzz builtin_fuzz >"$out" 2>&1 || true
 grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || tail -20 "$out"; echo "check: compiled modules or a fuzzer failed"; exit 1; }
 ./spectest.sh | tail -1 | tee /dev/stderr | grep -q " 0 fail" || { echo "check: spec testsuite failed"; exit 1; }
 ./target/release/combd fuzz 3000 | grep -q "no mismatches" || { echo "check: fuzz found a mismatch"; exit 1; }
+# Requests of every kind, stopped, hung up on, crashed and moved in any order
+# (cells/stops.rs): 16,000 runs. It says when the disk is done itself, so none is.
+COMBD_STOPS=800 COMBD_STOPS_FROM=$(date +%s) COMBD_EXPERIMENT_NO_FSYNC=1 cargo test --release -q stops_in_any_order >"$out" 2>&1 || { grep -E "STOPS|panicked" -A3 "$out"; echo "check: stops_in_any_order found a problem"; exit 1; }
 # The host API, with memory the cell keeps rewriting between calls (15 s).
 ./target/release/combd fuzz-host 1000 | tee "$out" | grep -q "no problems" || { cat "$out"; echo "check: fuzz-host found a problem"; exit 1; }
 # The line from the node's side: a hostile cells' process, on a node alone
 # and in a fleet (with the bucket). Its log is the node's, and long.
-for run in "1" "2" "3" ${COMBD_S3:+"1 fleet" "2 fleet"}; do
+for run in "1" "2" "3" ${COMBD_S3:+"1 fleet" "2 fleet" "3 fleet"}; do
     ./target/release/combd fuzz-ipc 20000 $run 2>/dev/null | tee "$out" | grep -q "no problems" || { cat "$out"; echo "check: fuzz-ipc found a problem"; exit 1; }
 done
 echo "check: ok"

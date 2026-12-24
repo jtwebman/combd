@@ -1,5 +1,5 @@
 #!/bin/sh
-# Model-check the specs (the catalog, D2 ownership, D3 replication, the alarm index, durable sends). The correct protocol must pass, and every
+# Model-check the specs (the catalog, D2 ownership, D3 replication, the alarm index, durable sends, stops). The correct protocol must pass, and every
 # known-bad version must fail; if a bad one passes, the checker is blind.
 set -e
 cd "$(dirname "$0")"
@@ -39,6 +39,11 @@ fail() {
         if [ -n "$v" ]; then echo "ok    $bug: $v (as it must be)"; else echo "FAIL  $bug passed: the checker can't see this bug"; exit 1; fi
     done
 }
+# ./check.sh Many Stop: only what's named so (its lines below).
+if [ $# -gt 0 ]; then
+    for m in "$@"; do grep -E "^(pass|fail|sim) $m " "$0" > ".tools/only-$m"; . "./.tools/only-$m"; done
+    exit 0
+fi
 pass MCCatalog MCCatalog
 fail MCCatalog CatAckBeforeWrite CatBlindSlot CatApplyAnyOrder CatUncoveredCheck CatTrimNoGate CatTrimEarly CatReadNoGate
 pass MCAlarms Alarms
@@ -46,7 +51,12 @@ fail MCAlarms AlarmDeleteOnCommit AlarmSealReadsTxn AlarmSealTrustsListed AlarmR
 pass Jobs Jobs
 fail Jobs JobSendEarly JobLowEarly JobAnswerEarly JobNoIds JobForgetLow
 pass Many Many
-fail Many ManyCallEarly ManyReadEarly ManyAnyAct ManyNoteEarly ManyRepeatRuns ManyAlarmEarly
+fail Many ManyCallEarly ManyReadEarly ManyAnyAct ManyNoteEarly ManyRepeatRuns ManyAlarmEarly ManyStopGoesOn ManyStopSettles
+# Bigger than can be finished: more requests, commits and crashes, at random.
+sim Many ManyBig "${SIM_SECS:-60}"
+pass Stop Stop
+pass Stop StopNotAsked
+fail Stop StopNoMark StopMarkStays StopNoChase StopOvertakes
 pass MCOwnership MCOwnership
 fail MCOwnership BugSkipProof BugLoadBeforeCas BugNoManifest BugReuseEpoch
 pass MCReplication MCReplication

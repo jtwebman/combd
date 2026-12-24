@@ -67,8 +67,9 @@ pub enum Down {
     /// A request for object or session `name`. `new`: one the host doesn't
     /// owe it (not an alarm, a beat, or a close), so a full mailbox refuses it.
     Run { origin: Origin, name: String, req: CellReq, new: bool },
-    /// A request for a worker process.
-    Worker { origin: Origin, proc: usize, req: CellReq },
+    /// A request for a worker process. `stream`: its bodies are streams (its
+    /// client's: a `call`'s are whole, whatever the process has).
+    Worker { origin: Origin, proc: usize, req: CellReq, stream: bool },
     /// The node's memory pressure (`http::pressure`: 1, reclaim; 2,
     /// refuse) and whether its disk is nearly full, when either changes.
     Health { pressure: u64, disk_low: bool },
@@ -83,6 +84,10 @@ pub enum Down {
     Back { to: CallTo, back: Back },
     /// The connection a waiting request came on is gone: skip it.
     Cancel(u64),
+    /// The callers of these gave up on them, and asked for this then
+    /// (`stop_on_timeout`): they end, at work or not. By their origin (a
+    /// token, or the fleet core's), and the object's name if it's the core's.
+    Stop(Vec<(Origin, String)>),
     /// Fleet mode: seal `name` for activation `act` (its committed changes
     /// since the last seal), with an image under `image` if asked.
     Seal { name: String, act: Act, image: Option<String> },
@@ -460,11 +465,12 @@ impl Down {
                 w.bytes(&req.0);
                 w.bool(*new);
             }
-            Down::Worker { origin, proc, req } => {
+            Down::Worker { origin, proc, req, stream } => {
                 w.u8(1);
                 w.origin(origin);
                 w.u64(*proc as u64);
                 w.bytes(&req.0);
+                w.bool(*stream);
             }
             Down::Health { pressure, disk_low } => {
                 w.u8(4);
@@ -497,6 +503,13 @@ impl Down {
             Down::Cancel(token) => {
                 w.u8(10);
                 w.u64(*token);
+            }
+            Down::Stop(all) => {
+                w.u8(21);
+                w.list(all, |w, (o, name)| {
+                    w.origin(o);
+                    w.str(name);
+                });
             }
             Down::Seal { name, act, image } => {
                 w.u8(11);
@@ -553,7 +566,7 @@ impl Down {
         let mut r = Rd(b);
         let m = match r.u8()? {
             0 => Down::Run { origin: r.origin()?, name: r.str()?, req: CellReq(r.bytes()?), new: r.bool()? },
-            1 => Down::Worker { origin: r.origin()?, proc: r.usize()?, req: CellReq(r.bytes()?) },
+            1 => Down::Worker { origin: r.origin()?, proc: r.usize()?, req: CellReq(r.bytes()?), stream: r.bool()? },
             4 => Down::Health { pressure: r.u64()?, disk_low: r.bool()? },
             5 => Down::SockOpen(r.u64()?),
             6 => Down::SockGone(r.u64()?),
@@ -571,6 +584,7 @@ impl Down {
             18 => Down::BodyEnd { token: r.u64()?, end: r.end()? },
             19 => Down::AnswerMore { token: r.u64()?, n: r.usize()? },
             20 => Down::Left { name: r.str()?, bytes: r.usize()? },
+            21 => Down::Stop(r.list(|r| Some((r.origin()?, r.str()?)))?),
             _ => return None,
         };
         r.0.is_empty().then_some(m)
@@ -946,7 +960,6 @@ impl W<'_> {
         self.u64(p.max_concurrent as u64);
         self.dur(p.timeout);
         self.opt(&p.cpu, |w, c| {
-            w.dur(c.run);
             w.u64(c.queue as u64);
         });
         self.list(&p.callers, |w, c| w.u64(*c as u64));
@@ -1166,7 +1179,7 @@ impl<'a> Rd<'a> {
             engine: self.kind()?,
             max_concurrent: self.usize()?,
             timeout: self.dur()?,
-            cpu: self.opt(|r| Some(crate::app::CpuCfg { run: r.dur()?, queue: r.usize()? }))?,
+            cpu: self.opt(|r| Some(crate::app::CpuCfg { queue: r.usize()? }))?,
             callers: self.list(Rd::usize)?,
             owns: self.list(Rd::str)?,
         })
@@ -1205,7 +1218,7 @@ mod tests {
             Down::Run { origin: Origin::Alarm { at: -5, tries: 3 }, name: String::new(), req: "do ALARM / 3".into(), new: false },
             Down::Run { origin: Origin::Fleet(u64::MAX), name: "n".into(), req: "r".into(), new: true },
             Down::Run { origin: Origin::Tick, name: "n".into(), req: "do TICK / 1".into(), new: false },
-            Down::Worker { origin: Origin::Discard, proc: 3, req: "api GET /".into() },
+            Down::Worker { origin: Origin::Discard, proc: 3, req: "api GET /".into(), stream: true },
             Down::Health { pressure: 2, disk_low: true },
             Down::SockOpen(1 << 60),
             Down::SockGone(0),
@@ -1215,6 +1228,7 @@ mod tests {
             Down::Back { to: CallTo::Ev(2, 3, 4), back: Back::Handle(77, Duration::from_millis(1500)) },
             Down::Back { to: CallTo::Park(0), back: Back::Failed("no".into()) },
             Down::Cancel(11),
+            Down::Stop(vec![(Origin::Token(5), String::new()), (Origin::Fleet(6), "o".into())]),
             Down::Seal { name: "o".into(), act: 3, image: Some("k".into()) },
             Down::Seal { name: "o".into(), act: 3, image: None },
             Down::Restore { name: "o".into(), act: 4, segs: Ok(vec![vec![], vec![1, 2]]), image: None },
@@ -1254,7 +1268,7 @@ mod tests {
             memory_pages: Some(8),
             engine: Kind::Compiled,
             max_concurrent: 4,
-            cpu: Some(crate::app::CpuCfg { run: Duration::from_secs(9), queue: 7 }),
+            cpu: Some(crate::app::CpuCfg { queue: 7 }),
             timeout: Duration::from_secs(30),
             callers: vec![1],
             owns: vec!["main".into()],

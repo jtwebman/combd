@@ -6,24 +6,31 @@ use std::net::TcpStream;
 
 /// By its path's second letter: `s` computes forever, `t` computes for a
 /// while and answers, `c` calls the process `plain`, `d` calls `cpu` (which
-/// needs the thread this one has), `x` crashes, and
-/// anything else answers at once.
+/// needs the thread this one has), `b` calls `brief`, which computes for a
+/// second (`l`), longer than that call waits, `e` calls it with
+/// `stop_on_timeout` to compute forever, `x` crashes, and anything else
+/// answers at once.
 fn guest() -> Vec<u8> {
     let call = |to| format!(r#"{{"to":"{to}","method":"GET","path":"/hi"}}"#);
-    let (plain, cpu) = (call("plain"), call("cpu"));
-    let (plain_len, cpu_len) = (plain.len(), cpu.len());
-    let (plain, cpu) = (plain.replace('"', "\\22"), cpu.replace('"', "\\22"));
+    let (plain, cpu, brief) = (call("plain"), call("cpu"), call("brief").replace("/hi", "/long"));
+    let halt = call("brief").replace("/hi\"", "/spin\",\"stop_on_timeout\":true");
+    let (plain_len, cpu_len, brief_len, halt_len) = (plain.len(), cpu.len(), brief.len(), halt.len());
+    let [plain, cpu, brief, halt] = [plain, cpu, brief, halt].map(|c| c.replace('"', "\\22"));
     wat::parse_str(format!(
         r#"(module
         (import "combd" "call" (func $call (param i32 i32) (result i32)))
         (import "combd" "pg_read" (func $take (param i32 i32) (result i32)))
+        (import "combd" "now_ms" (func $now (result i64)))
         (memory (export "memory") 2)
         (data (i32.const 0) "200 done")
+        (data (i32.const 4096) "200 ")
         (data (i32.const 100) "{plain}")
         (data (i32.const 300) "{cpu}")
+        (data (i32.const 500) "{brief}")
+        (data (i32.const 700) "{halt}")
         (func (export "alloc") (param i32) (result i32) (i32.const 1024))
         (func (export "handle") (param $p i32) (param $len i32) (result i64)
-          (local $c i32) (local $n i32)
+          (local $c i32) (local $n i32) (local $t i64)
           (block $found (loop $l
             (br_if $found (i32.eq (i32.load8_u (local.get $p)) (i32.const 47)))
             (local.set $p (i32.add (local.get $p) (i32.const 1)))
@@ -34,13 +41,24 @@ fn guest() -> Vec<u8> {
             (loop $l
               (local.set $n (i32.add (local.get $n) (i32.const 1)))
               (br_if $l (i32.lt_u (local.get $n) (i32.const 3000000))))))
+          (if (i32.eq (local.get $c) (i32.const 108)) (then
+            (local.set $t (i64.add (call $now) (i64.const 1000)))
+            (loop $l (br_if $l (i64.lt_s (call $now) (local.get $t))))))
+          (if (i32.eq (local.get $c) (i32.const 98)) (then
+            (local.set $n (call $call (i32.const 500) (i32.const {brief_len})))
+            (drop (call $take (i32.const 4100) (local.get $n)))
+            (return (i64.or (i64.const 0x100000000000) (i64.extend_i32_u (i32.add (local.get $n) (i32.const 4)))))))
+          (if (i32.eq (local.get $c) (i32.const 101)) (then
+            (local.set $n (call $call (i32.const 700) (i32.const {halt_len})))
+            (drop (call $take (i32.const 4100) (local.get $n)))
+            (return (i64.or (i64.const 0x100000000000) (i64.extend_i32_u (i32.add (local.get $n) (i32.const 4)))))))
           (if (i32.eq (local.get $c) (i32.const 120)) (then (unreachable)))
           (if (i32.eq (local.get $c) (i32.const 100)) (then
             (drop (call $call (i32.const 300) (i32.const {cpu_len})))))
           (if (i32.eq (local.get $c) (i32.const 99)) (then
             (local.set $n (call $call (i32.const 100) (i32.const {plain_len})))
-            (drop (call $take (i32.const 4) (local.get $n)))
-            (return (i64.extend_i32_u (i32.add (local.get $n) (i32.const 4))))))
+            (drop (call $take (i32.const 4100) (local.get $n)))
+            (return (i64.or (i64.const 0x100000000000) (i64.extend_i32_u (i32.add (local.get $n) (i32.const 4)))))))
           (i64.const 8)))"#
     ))
     .unwrap()
@@ -54,16 +72,15 @@ module = "c"
 routes = ["/*"]
 cpu = true
 queue = 1
-run_ms = 60000
-callers = ["brief", "cpu"]
+callers = ["cpu"]
 [http.brief]
 module = "c"
-routes = ["/spin/brief", "/deadlock/brief"]
 cpu = true
-run_ms = 200
+timeout_ms = 200
+callers = ["plain"]
 [http.plain]
 module = "c"
-routes = ["/plain"]
+routes = ["/plain", "/brief", "/end"]
 callers = ["cpu"]
 "#;
 
@@ -137,16 +154,18 @@ fn holds(port: u16) {
     drop(spins);
     let r = rest(waits);
     assert!(r.ends_with("done"), "{r:?}");
-    // Past `run_ms`, it's stopped.
-    let r = rest(begin(port, "/spin/brief"));
-    assert!(r.starts_with("HTTP/1.1 500") && r.contains("run_ms"), "{r}");
-    // In a wait too: this one waits for its own thread.
-    let t = Instant::now();
-    let r = rest(begin(port, "/deadlock/brief"));
-    assert!(r.starts_with("HTTP/1.1 500") && r.contains("run_ms"), "{r}");
-    assert!(t.elapsed() < Duration::from_secs(20), "it ended with the call's own time, not its own");
+    // Its caller's time runs out: it goes on, and ends by itself.
+    let done = stat(port, "cpu_jobs");
+    let (_, body) = http(port, "GET", "/brief", "");
+    assert!(body.contains("timeout"), "{body}");
+    assert_eq!((stat(port, "cpu_running"), stat(port, "cpu_jobs")), (1, done), "stopped with its caller's time");
     until(port, 0, 0);
-    // And its client leaves in one.
+    // Unless the call asked for that: this one would never end.
+    let (_, body) = http(port, "GET", "/end", "");
+    assert!(body.contains("timeout"), "{body}");
+    until(port, 0, 0);
+    // Its client leaves while it waits: this one waits for its own thread.
+    let t = Instant::now();
     let waits = begin(port, "/deadlock");
     until(port, 1, 1);
     drop(waits);

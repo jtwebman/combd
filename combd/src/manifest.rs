@@ -204,7 +204,6 @@ fn schema(kind: &str) -> Option<&'static str> {
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
             cpu = { type = "bool", default = false }
-            "run_ms?" = { type = "int", min = 1, max = 3600000 }
             "queue?" = { type = "int", min = 1, max = 10000 }
             "stream_mb?" = { type = "int", min = 1, max = 5120 }
             "body_kb?" = { type = "int", min = 1, max = 65536 }
@@ -249,7 +248,6 @@ fn schema(kind: &str) -> Option<&'static str> {
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
             cpu = { type = "bool", default = false }
-            "run_ms?" = { type = "int", min = 1, max = 3600000 }
             "queue?" = { type = "int", min = 1, max = 10000 }
             "stream_mb?" = { type = "int", min = 1, max = 5120 }
             "body_kb?" = { type = "int", min = 1, max = 65536 }

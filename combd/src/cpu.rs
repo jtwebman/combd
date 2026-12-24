@@ -2,8 +2,9 @@
 //! for a long time, away from the loops that serve everyone else. A job has
 //! its thread from start to finish; what it waits for (`fetch`, a query, a
 //! stream) goes through the loop it came from, which answers it here, so its
-//! cell never leaves the thread. It's stopped when it runs past `run_ms`, or
-//! when its client leaves.
+//! cell never leaves the thread. It runs until it's done, however long
+//! that takes, and is stopped only when its client leaves,
+//! or its caller's time runs out and it asked for that (`stop_on_timeout`).
 
 use crate::app::App;
 use crate::cells::{as_taken, fresh, said, Code};
@@ -160,9 +161,8 @@ fn step_back() {
 type Ran = (Result<Vec<u8>, String>, String, Vec<WsOut>, u64);
 
 fn job<E: Engine>(eng: &E, cpu: &Cpu<E::Program>, a: Ask<E::Program>) -> Ran {
-    let limit = a.app.procs[a.proc].cpu.map(|c| c.run).unwrap_or_default();
     let begun = Instant::now();
-    let stop = Stop { until: begun + limit, gone: a.gone.clone() };
+    let stop = Stop { gone: a.gone.clone() };
     let mut waited = std::time::Duration::ZERO;
     let mut cell = match fresh(eng, &a.app, &a.code, a.proc, &a.environ) {
         Ok(c) => c,
@@ -176,9 +176,8 @@ fn job<E: Engine>(eng: &E, cpu: &Cpu<E::Program>, a: Ask<E::Program>) -> Ran {
         let mut ask = |op| {
             let at = Instant::now();
             cpu.say(a.back, Say::Op { id: a.id, op });
-            // (Its time runs out, or its client leaves, in a wait too.)
-            let left = stop.until.saturating_duration_since(at);
-            let r = a.answers.recv_timeout(left).map_err(|_| stop.check().err().unwrap_or_else(|| "the node is stopping".into()));
+            // (`job_stop` ends a wait too: it drops the other end.)
+            let r = a.answers.recv().map_err(|_| stop.check().err().unwrap_or_else(|| "the node is stopping".into()));
             waited += at.elapsed();
             r
         };

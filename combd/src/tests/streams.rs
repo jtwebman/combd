@@ -440,3 +440,25 @@ fn a_stream_ends_with_the_cells_process() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// `call` has whole bodies only: a stream's calls say -1 there, at once,
+/// and what the module returns is the answer. (They waited for a body that
+/// never came; and an answer begun took down the loop's cells, everyone's.)
+#[test]
+fn a_call_is_no_stream() {
+    let more = "callers = [\"asks\"]\n[http.asks]\nmodule = \"asks\"\nroutes = [\"/call\", \"/hits\"]\n";
+    let app = store::tempdir::Dir::new();
+    std::fs::create_dir(app.0.join("modules")).unwrap();
+    std::fs::write(app.0.join("combd.toml"), format!("[app]\nname = \"s\"\n[http.main]\nmodule = \"s\"\nroutes = [\"/s/*\"]\nstream_mb = 1\n{more}")).unwrap();
+    std::fs::write(manifest::module_path(&app.0, "s"), guest()).unwrap();
+    std::fs::write(manifest::module_path(&app.0, "asks"), cells::tests::built("guest-sdk")).unwrap();
+    let a = http::load_app(&interp(), &app.0).unwrap_or_else(|e| panic!("{e}")).0;
+    let dir = store::tempdir::Dir::new();
+    let (port, ..) = server_app(interp(), cfg(&dir.0.join("d"), 1), move |_| a);
+    for (path, want) in [("/n", "no thanks"), ("/p", "hello"), ("/e", "hello"), ("/c", "hello")] {
+        let ask = serde_json::json!({ "to": "main", "path": path, "body": "hi", "timeout_ms": 3000 });
+        let (st, r) = http(port, "POST", "/call", &ask.to_string());
+        assert!(st == 200 && r.contains("\"status\":200") && (r.contains(want) || path != "/n"), "{path}: {st} {r}");
+    }
+    assert_eq!(http(port, "GET", "/hits", "").1, "{\"hits\":1}", "its cell is still there");
+}

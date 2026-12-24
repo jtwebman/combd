@@ -56,7 +56,7 @@ its own.
 5. **Post-quantum TLS.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fleet.md`). Still to measure, with the other performance work: what a handshake costs, memory a connection, and the binary's size. Left for later: insisting on it for the bucket, Postgres, and Redis.
 6. **CPU trial.** Run AAC, FLAC, and image resizing in the compiled tier against native. The result decides whether codecs run in cells or in a sidecar (10).
    - **CPU workers.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/processes.md`). The trial measures what the yield checks cost in compiled code, and so whether they're worth removing here.
-   - Then, if it pays: nodes set aside for CPU workers, so encoding never shares a machine with live traffic.
+   - Encoding goes to native processes ("After 0.2.0"): the trial measured native at 1.8 to 8.6 times the speed. CPU workers stay for code that isn't trusted. Later, if it pays: nodes set aside for them, so encoding never shares a machine with live traffic.
 7. **Durable jobs.** The durable send is done on the branch `0.2` (`combd/src/jobs.rs`, `spec/Jobs.tla`). So are queues and cron (`docs/src/queues.md`). Several timers per object are messages to itself. Left until it's measured: a queue split by key when one object is too slow (the job example is `examples/jobs`). It is: saved with the object's writes, retried until the target answers 2xx, to an object or an HTTP worker. `call` stays the one that waits; there is no durable call. For an answer later, the receiver sends a message back: each message says who sent it and carries an ID. A receiving object skips repeats by itself, and the sender is told if a message is given up on. Several timers per object, at-least-once sends with idempotency keys, fan-out with backpressure, retries, and dead letters. Spec and simulator first, then the job-processing example with kill tests.
    - **Queues**, in the shape Cloudflare and workerd use, so it's familiar: a consumer gets a batch, and each message is acknowledged or retried (with a delay) on its own. The settings keep their names: `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue` (another queue). Each queue is a durable object, split by key when busy, and it works across the fleet.
    - **Cron:** a schedule in the manifest, run once per time across the fleet, never overlapping itself; after downtime, one missed run, not all of them. Built on alarms.
@@ -80,6 +80,28 @@ its own.
 9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8. Done on the branch `0.2` (`examples/channels`).
 10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, telling a sidecar which app asks, and a private CA. What 2 left for later goes for these too.
 11. **Environments.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/apps.md`). Left for later: a scope for every environment of one app (`acme/shop@*`), environments with `serve-apps`, and a list of an app's environments from the admin API.
+
+## After 0.2.0
+
+1. **Native processes: sidecars as part of combd.** An app ships a program for the machine itself, for work that Wasm is slow at (audio, video, images). combd starts it, restarts it, and stops it.
+
+   ```toml
+   [native.encoder]
+   bin = "encoder"              # one per kind of machine, shipped with the app
+   callers = ["api"]            # who may call it
+   fetch = ["media.acme.com"]   # what it may reach
+   ```
+
+   - **Off unless the node's owner turns it on, app by app.** It's for one owner's own code. The sandbox is always on: there's no way to run one without it on Linux.
+   - **Who calls it:** it has no port. combd starts it with one private connection, every request comes on that, and the node checks `callers`, as for any process.
+   - **What it calls:** it can't open a network connection. It asks the node on the same connection (`call`, `fetch`, queries), and the node checks the manifest, as for a cell.
+   - **What it sees:** its own program, the system libraries it needs, and a scratch folder with a size limit. Not combd's data, keys, other apps, or other processes. Its environment holds only what its manifest gives it.
+   - **How:** the cells' own lockdown (landlock, seccomp: `combd-wall`), a user and namespaces of its own, and a cgroup for memory and CPU. To settle: what a node may set up when it runs in a container, and what happens where it can't (refuse to start it, and say why).
+   - **Stopping:** the process is killed, so `stop_on_timeout` and a client that hangs up work as for a CPU worker.
+   - **Big bodies:** a request and its answer are 10 MB at most today, and a minute of stereo is more. Streams both ways, or files in the scratch folder.
+   - **Mac:** the lockdown is Linux's. Under `combd dev` on a Mac it runs without one, and says so.
+   - **Before the code:** the list of ways out to try (as `combd-wall`'s escape tests), a fuzzer for its line, and a security review.
+   - **Later:** each in a Firecracker VM, so apps that don't trust each other can have them too. It needs KVM on the node. And GPUs, which need a hole in the sandbox made on purpose.
 
 ## Later
 

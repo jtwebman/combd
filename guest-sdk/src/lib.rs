@@ -47,7 +47,13 @@ async fn worker(req: Request<'_>) -> Response {
             ok(json!({ "tasks": tasks, "tickets": tickets, "reqs": reqs, "later": LATER.get() }))
         }
         ("POST", "bytes") => reversed(req),
-        ("GET", "sleep") => {
+        // Waits, then leaves a mark, `/mark/<ms>/<k>`.
+        ("POST", "mark") => {
+            let k = path[2].to_string();
+            task::sleep(num(1)).await;
+            ok(task::call(&json!({ "to": "one", "id": "marks", "method": "POST", "path": format!("/count?as={k}") })).await)
+        }
+        ("GET", "sleep" | "wait") => {
             task::sleep(num(1)).await;
             ok(json!({ "slept": num(1) }))
         }
@@ -314,6 +320,14 @@ fn object(req: Request) -> Response {
         ("POST", "/slow") => {
             combd_sdk::call(&json!({ "to": "worker", "method": "GET", "path": "/sleep/700" }));
             count("slow");
+            Response::text(200, "")
+        }
+        // Writes before its wait, and after.
+        ("POST", "/two") => {
+            let k = req.query("as").unwrap();
+            count(&format!("{k} before"));
+            combd_sdk::call(&json!({ "to": "worker", "method": "GET", "path": format!("/sleep/{}", req.query("ms").unwrap_or("0")) }));
+            count(&format!("{k} after"));
             Response::text(200, "")
         }
         ("JOBDONE", _) => {

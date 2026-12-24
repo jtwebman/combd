@@ -79,7 +79,7 @@ use crate::cells;
 use crate::line::{self, Asked, Back, CallTo, DbAsk, Down, Up};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -537,6 +537,9 @@ const MOVES_IN: u32 = 16;
 const TAKE: &str = "_combd/take";
 /// The name a "claim it now" goes by, once a move is done (`Effect::Handed`).
 const CLAIM: &str = "_combd/claim";
+/// The name a "stop what I sent you" goes by (`Loop::stop`): the frame id
+/// it had, and its object.
+const STOP: &str = "_combd/stop";
 /// A claim counts only for an object this node said yes to taking, this
 /// long ago at most: a peer can't make it claim whatever it names.
 const EXPECT: Duration = Duration::from_secs(300);
@@ -545,7 +548,7 @@ const EXPECT: Duration = Duration::from_secs(300);
 type Who = (usize, u64);
 
 /// Where a request came from, so its answer can go back.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// A connection on this loop.
     Local(Who),
@@ -563,8 +566,9 @@ pub enum Origin {
     Socket(Who, u64, bool),
     /// An event cell's callback (on instance N): its answers go by `respond`.
     Ev,
-    /// A `call` from another process: (the caller's loop, the call's id).
-    Call(usize, u64),
+    /// A `call` from another process: the caller's loop, the call's id, and
+    /// whether it stops when its time is up (`stop_on_timeout`).
+    Call(usize, u64, bool),
     /// A `send`: nobody hears the answer.
     Discard,
     /// An object's beat (`tick_every`): nobody hears the answer either.
@@ -572,6 +576,21 @@ pub enum Origin {
     /// What the cells see of a request from a connection, a socket, another
     /// loop or node, or a `call`: the node keeps where it came from.
     Token(u64),
+}
+
+/// Requests to stop (`Loop::stop`), by where they came from: a `call`'s
+/// loop and id, or a forward's connection and frame id (`true`).
+type Stops = HashSet<(bool, usize, u64)>;
+
+impl Origin {
+    fn among(&self, all: &Stops) -> bool {
+        match *self {
+            Origin::Call(l, id, _) => all.contains(&(false, l, id)),
+            // (Its node may have been learned since: it doesn't count.)
+            Origin::Wire(conn, id, _) => all.contains(&(true, conn, id)),
+            _ => false,
+        }
+    }
 }
 
 /// Who a `call`'s answer is for.
@@ -628,6 +647,8 @@ enum Msg {
     Cells { line: mio::net::UnixStream, inst: u64 },
     /// The answer to a `call` this loop made.
     CallDone { id: u64, reply: Reply },
+    /// End what came from these (`Loop::stop`).
+    Stop(Stops),
     /// A source of this loop's has something to hand on.
     Source(String),
 }
@@ -655,6 +676,8 @@ struct FReq {
     /// The object's last commit when it ran: its answer proves that state
     /// (the alarm index lets older keys go then).
     seq: Option<u64>,
+    /// Its caller wants it stopped: if it hasn't begun, it never does.
+    stopped: bool,
 }
 
 struct Conn {
@@ -1744,8 +1767,9 @@ struct Loop<'a> {
     /// The node's: leased connections, by handle.
     pg_handles: HashMap<u64, crate::pg::Lease>,
     next_handle: u64,
-    /// `call`s out: id -> who waits, and when it gives up.
-    calls: HashMap<u64, (Asker, Instant)>,
+    /// `call`s out: id -> who waits, when it gives up, and whether that
+    /// stops the CPU worker's job it asked for (`stop_on_timeout`).
+    calls: HashMap<u64, (Asker, Instant, bool)>,
     next_call: u64,
     /// The node's: where each request it handed the cells came from.
     tokens: HashMap<u64, Origin>,
@@ -2099,6 +2123,12 @@ impl Loop<'_> {
             if self.core.is_some() {
                 let late: Vec<u64> = self.wire_out.iter().filter(|(_, (_, _, t, limit, _))| t.elapsed() >= *limit).map(|(id, _)| *id).collect();
                 for id in late {
+                    // Its caller hears 503 now, so this is its time up too.
+                    // ponytail: not where it came through a node between
+                    // (`Wire`): that one doesn't know what the caller asked.
+                    if let Some((Origin::Call(l, c, true), ..)) = self.wire_out.get(&id) {
+                        self.stop(&Stops::from([(false, *l, *c)]));
+                    }
                     let (origin, node, _, limit, name) = self.wire_out.remove(&id).unwrap();
                     eprintln!("object {name:?}: forwarded to node {node}, no answer in {limit:?}");
                     self.deliver(origin, Reply::new(503, "{\"error\":\"owner didn't answer\"}"))?;
@@ -2259,7 +2289,7 @@ impl Loop<'_> {
         }
         self.no_cells(Down::Stats);
         // (A source's are the node's own: they're still answered.)
-        self.calls.retain(|_, (to, _)| matches!(to, Asker::Beat(_) | Asker::Source(..)));
+        self.calls.retain(|_, (to, ..)| matches!(to, Asker::Beat(_) | Asker::Source(..)));
         for (_, lease) in self.pg_handles.drain() {
             lease.release();
         }
@@ -2407,6 +2437,7 @@ impl Loop<'_> {
                 Msg::DbDone { to, done, inst } => self.db_back(to, done, inst),
                 Msg::Cells { line, inst } => self.cells_up(line, inst)?,
                 Msg::CallDone { id, reply } => self.call_done(id, reply),
+                Msg::Stop(all) => self.stop(&all),
                 Msg::Source(name) => self.source_pump(&name),
                 Msg::Reply { who, reply } => self.deliver(Origin::Local(who), reply)?,
                 Msg::Bucket { op, res } => self.core_on(own::Event::Reply { op, res }),
@@ -2447,6 +2478,24 @@ impl Loop<'_> {
                         let _ = waker.wake();
                         continue;
                     }
+                    self.deliver(Origin::Wire(conn, id, None), Reply::new(200, "{}"))?;
+                }
+                // Stop one it sent us, on this same connection. (The object's
+                // loop, by its name, as the request went: so behind it.)
+                Msg::WireIn { conn, id, name, req, from } if name == STOP => {
+                    let what = req.after("").and_then(|r| r.split_once(' ')).and_then(|(n, of)| Some((n.parse::<u64>().ok()?, of)));
+                    let Some((sent, of)) = what else {
+                        self.deliver(Origin::Wire(conn, id, None), Reply::new(400, "{}"))?;
+                        continue;
+                    };
+                    let o = owner(of, self.sh.cfg.threads);
+                    if o != self.me {
+                        let (tx, waker) = &self.sh.peers[o];
+                        let _ = tx.send(Msg::WireIn { conn, id, name, req, from });
+                        let _ = waker.wake();
+                        continue;
+                    }
+                    self.stop(&Stops::from([(true, conn, sent)]));
                     self.deliver(Origin::Wire(conn, id, None), Reply::new(200, "{}"))?;
                 }
                 Msg::WireIn { conn, id, name, req, from } => self.submit(Origin::Wire(conn, id, from), name, req),
@@ -2518,11 +2567,11 @@ impl Loop<'_> {
                 #[cfg(not(test))]
                 Ok(())
             }
-            Origin::Call(l, id) if l == self.me => {
+            Origin::Call(l, id, _) if l == self.me => {
                 self.call_done(id, reply);
                 Ok(())
             }
-            Origin::Call(l, id) => {
+            Origin::Call(l, id, _) => {
                 let (tx, waker) = &self.sh.peers[l];
                 let _ = tx.send(Msg::CallDone { id, reply });
                 waker.wake()
@@ -3326,7 +3375,7 @@ impl Loop<'_> {
         if r.expect && !r.old {
             c.wbuf.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
-        self.run_cell(Origin::Local(who), r.proc, r.req)?;
+        self.run_cell(Origin::Local(who), r.proc, r.req, true)?;
         self.flow_in(id);
         Ok(())
     }
@@ -3666,7 +3715,7 @@ impl Loop<'_> {
             Req::Session(p, path, key, head) if self.app.procs[p].socket => self.open_session(id, p, path, key, head),
             Req::Session(..) => self.queue_reply(who, Reply::new(404, "{\"error\":\"no WebSocket here\"}")),
             Req::Cell(p, _) if self.app.procs[p].socket => self.queue_reply(who, Reply::new(426, "{\"error\":\"a WebSocket route: upgrade\"}")),
-            Req::Cell(p, cell_req) => self.run_cell(Origin::Local(who), p, cell_req)?,
+            Req::Cell(p, cell_req) => self.run_cell(Origin::Local(who), p, cell_req, false)?,
             Req::Stream(r) => self.flow_start(id, *r)?,
             Req::Object(name, cell_req) => self.run_obj(Origin::Local(who), name, cell_req)?,
         }
@@ -3674,9 +3723,9 @@ impl Loop<'_> {
     }
 
     /// A request for a worker process, on this loop.
-    fn run_cell(&mut self, origin: Origin, p: usize, req: CellReq) -> std::io::Result<()> {
+    fn run_cell(&mut self, origin: Origin, p: usize, req: CellReq, stream: bool) -> std::io::Result<()> {
         let origin = self.tok(origin);
-        self.down(Down::Worker { origin, proc: p, req });
+        self.down(Down::Worker { origin, proc: p, req, stream });
         Ok(())
     }
 
@@ -3753,11 +3802,12 @@ impl Loop<'_> {
         if v.get("ws").is_some() && (to.is_some() || !proc.socket) {
             return Err("\"ws\" goes straight to a session's socket: send it to a socket process, don't call".into());
         }
+        let stops = v["stop_on_timeout"] == true;
         let origin = match to {
             Some(to) => {
                 self.next_call += 1;
-                self.calls.insert(self.next_call, (to, Instant::now() + timeout));
-                Origin::Call(self.me, self.next_call)
+                self.calls.insert(self.next_call, (to, Instant::now() + timeout, stops));
+                Origin::Call(self.me, self.next_call, stops)
             }
             None => Origin::Discard,
         };
@@ -3802,7 +3852,7 @@ impl Loop<'_> {
                     }
                 },
                 (None, Some(_)) if node != me => {
-                    self.forward(node, FReq { origin, name, cell_req: line("do"), hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
+                    self.forward(node, FReq { origin, name, cell_req: line("do"), hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None, stopped: false });
                     Ok(())
                 }
                 (None, _) => self.run_obj(origin, name, line("do")),
@@ -3817,13 +3867,13 @@ impl Loop<'_> {
             // matchmaker does to put a match near both players.
             match (v["node"].as_u64(), &self.sh.fleet) {
                 (Some(n), Some(f)) if n as u32 != f.cfg.node && f.cfg.peers.contains_key(&(n as u32)) => {
-                    self.forward(n as u32, FReq { origin, name, cell_req: line("do"), hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
+                    self.forward(n as u32, FReq { origin, name, cell_req: line("do"), hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None, stopped: false });
                     Ok(())
                 }
                 _ => self.run_obj(origin, name, line("do")),
             }
         } else {
-            self.run_cell(origin, t, line("api"))
+            self.run_cell(origin, t, line("api"), false)
         };
         r.map_err(|e: std::io::Error| e.to_string())
     }
@@ -3839,7 +3889,7 @@ impl Loop<'_> {
 
     /// A `call` is answered: tell whoever waits (once; a late answer is dropped).
     fn call_done(&mut self, id: u64, r: Reply) {
-        let Some((to, _)) = self.calls.remove(&id) else { return };
+        let Some((to, ..)) = self.calls.remove(&id) else { return };
         let to = match to {
             Asker::Cell(to) => to,
             Asker::Cron(p) => return self.cron_told(p, r.status),
@@ -3886,8 +3936,8 @@ impl Loop<'_> {
             }
             self.crons.insert(p, Some(now + Duration::from_secs(60)));
             self.next_call += 1;
-            self.calls.insert(self.next_call, (Asker::Cron(p), now + Duration::from_secs(30)));
-            let (origin, name) = (Origin::Call(self.me, self.next_call), app.object_name(p, crate::builtin::ID));
+            self.calls.insert(self.next_call, (Asker::Cron(p), now + Duration::from_secs(30), false));
+            let (origin, name) = (Origin::Call(self.me, self.next_call, false), app.object_name(p, crate::builtin::ID));
             if let Err(e) = self.run_obj(origin, name, "do START /".into()) {
                 eprintln!("cron: {e}");
             }
@@ -3930,8 +3980,8 @@ impl Loop<'_> {
                 // (Until it's told: `source_told`.)
                 s.beat = now + 2 * lease;
                 self.next_call += 1;
-                self.calls.insert(self.next_call, (Asker::Beat(name.clone()), now + lease));
-                if let Err(e) = self.run_obj(Origin::Call(self.me, self.next_call), name.clone(), "do BEAT /".into()) {
+                self.calls.insert(self.next_call, (Asker::Beat(name.clone()), now + lease, false));
+                if let Err(e) = self.run_obj(Origin::Call(self.me, self.next_call, false), name.clone(), "do BEAT /".into()) {
                     eprintln!("source {name}: {e}");
                 }
             }
@@ -3980,12 +4030,17 @@ impl Loop<'_> {
         self.crons.insert(p, (status != 200).then(|| Instant::now() + Duration::from_secs(2)));
     }
 
-    /// `call`s past their time get a timeout.
+    /// `call`s past their time get a timeout. What they called goes on,
+    /// unless they said `stop_on_timeout`.
     fn calls_due(&mut self) {
         let now = Instant::now();
-        let late: Vec<u64> = self.calls.iter().filter(|(_, (_, at))| *at <= now).map(|(&id, _)| id).collect();
+        let late: Vec<u64> = self.calls.iter().filter(|(_, (_, at, _))| *at <= now).map(|(&id, _)| id).collect();
+        let mut stops = Stops::new();
         for id in late {
-            let (to, _) = self.calls.remove(&id).unwrap();
+            let (to, _, stop) = self.calls.remove(&id).unwrap();
+            if stop {
+                stops.insert((false, self.me, id));
+            }
             match to {
                 Asker::Cron(p) => self.cron_told(p, 0),
                 Asker::Beat(name) => self.source_told(&name, 0),
@@ -3993,6 +4048,42 @@ impl Loop<'_> {
                 Asker::Job(name, id) => self.job_answered(name, id, 0, "timeout"),
                 Asker::Cell(to) => self.call_reply(to, json_err("timeout")),
             }
+        }
+        self.stop_everywhere(stops);
+    }
+
+    /// These calls' callers gave up on them, and want them to end
+    /// (`stop_on_timeout`). An object's may be on any loop.
+    fn stop_everywhere(&mut self, all: Stops) {
+        if all.is_empty() {
+            return;
+        }
+        for (i, (tx, waker)) in self.sh.peers.iter().enumerate().filter(|(i, _)| *i != self.me) {
+            let _ = (i, tx.send(Msg::Stop(all.clone())), waker.wake());
+        }
+        self.stop(&all);
+    }
+
+    /// Requests here that came from `all` end: the cells hear of theirs, the
+    /// core's that haven't begun never do (`Effect::Run`), and one passed on
+    /// to another node is stopped there. A node that doesn't know the word
+    /// (0.1) says 503 to it, and lets it run.
+    /// ponytail: walks what's in flight, once for all that timed out in a
+    /// turn; an index by caller if that ever shows.
+    fn stop(&mut self, all: &Stops) {
+        let mut gone: Vec<(Origin, String)> = self.tokens.iter().filter(|(_, o)| o.among(all)).map(|(&t, _)| (Origin::Token(t), String::new())).collect();
+        for (&r, fr) in self.freqs.iter_mut().filter(|(_, fr)| fr.origin.among(all)) {
+            fr.stopped = true;
+            if fr.act != 0 && fr.resp.is_none() {
+                gone.push((Origin::Fleet(r), fr.name.clone()));
+            }
+        }
+        if !gone.is_empty() {
+            self.down(Down::Stop(gone));
+        }
+        let Some(f) = &self.sh.fleet else { return };
+        for (id, (_, node, .., name)) in self.wire_out.iter().filter(|(_, (o, ..))| o.among(all)) {
+            f.wire.send(*node, Frame::Forward { id: f.next_id.fetch_add(1, Relaxed), name: STOP.into(), req: format!("{id} {name}").as_str().into() }, self.me);
         }
     }
 
@@ -4096,7 +4187,7 @@ impl Loop<'_> {
                     }
                     if hops == 0 {
                         if let Some(n) = core.place(now, obj, &ok) {
-                            return self.forward(n, FReq { origin, name, cell_req: req, hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
+                            return self.forward(n, FReq { origin, name, cell_req: req, hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None, stopped: false });
                         }
                     } else if !pin.fallback {
                         return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
@@ -4111,7 +4202,7 @@ impl Loop<'_> {
                 let among = crate::fleet::among(&f.regions, f.node, &all, scope);
                 let now = self.core_now();
                 if let Some(n) = self.core.as_ref().unwrap().place(now, own::obj_id(&name), &among) {
-                    return self.forward(n, FReq { origin, name, cell_req: req, hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
+                    return self.forward(n, FReq { origin, name, cell_req: req, hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None, stopped: false });
                 }
             }
             return self.fleet_request(origin, name, req, hops);
@@ -4168,7 +4259,7 @@ impl Loop<'_> {
         let req = self.next_req;
         let obj = own::obj_id(&name);
         self.names.insert(obj, name.clone());
-        self.freqs.insert(req, FReq { origin, name, cell_req, hops, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
+        self.freqs.insert(req, FReq { origin, name, cell_req, hops, act: 0, resp: None, ws: vec![], retries: 0, seq: None, stopped: false });
         // Sent here by another node: it thinks we own it, so read the
         // record, not a hint that may point straight back.
         self.core_on(if hops > 0 { own::Event::Forwarded { obj, req } } else { own::Event::Request { obj, req } });
@@ -4209,6 +4300,8 @@ impl Loop<'_> {
                 let reply = match ans {
                     own::Answer::Done { .. } => fr.resp.unwrap_or(Reply::new(500, "{\"error\":\"no answer\"}")),
                     own::Answer::Failed => Reply::new(503, "{\"error\":\"retry\"}"),
+                    // Nobody waits for it: it goes nowhere else.
+                    _ if fr.stopped => Reply::new(499, "{\"error\":\"stopped\"}"),
                     // It never ran: route it again (the core now knows who
                     // won the object), so nobody sees the race.
                     own::Answer::NotRun if fr.retries < MAX_NOT_RUN => {
@@ -4234,6 +4327,9 @@ impl Loop<'_> {
                 let Some(fr) = self.freqs.get_mut(&req) else { return };
                 fr.act = act;
                 let (name, cell_req) = (fr.name.clone(), fr.cell_req.clone());
+                if fr.stopped {
+                    return self.core_ran(name, req, Reply::new(499, "{\"error\":\"stopped\"}"), None, vec![], vec![]);
+                }
                 // Placement counts what people send, by the node it came in
                 // through: not the host's own alarms and beats.
                 let f = self.sh.fleet.as_ref().unwrap();
@@ -4426,7 +4522,7 @@ impl Loop<'_> {
         self.next_req += 1;
         let req = self.next_req;
         let act = act.unwrap_or_default();
-        self.freqs.insert(req, FReq { origin: Origin::Discard, name: name.clone(), cell_req: "".into(), hops: 0, act, resp: None, ws, retries: 0, seq });
+        self.freqs.insert(req, FReq { origin: Origin::Discard, name: name.clone(), cell_req: "".into(), hops: 0, act, resp: None, ws, retries: 0, seq, stopped: false });
         self.reconcile(&name);
         self.core_on(own::Event::Part { obj: own::obj_id(&name), act, req, changed: wrote.is_some() });
     }

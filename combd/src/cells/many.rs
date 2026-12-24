@@ -63,7 +63,7 @@ pub(super) struct Part {
 
 impl Part {
     pub(super) fn new(origin: Origin, note: Option<Note>, alarm: Option<i64>, unsent: Option<jobs::Row>, sock: Option<u64>) -> Part {
-        let q = EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now() };
+        let q = EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now(), stopped: false };
         Part { q, first: true, answered: false, note, alarm, unsent, tick: false, sock, early: vec![] }
     }
 }
@@ -75,6 +75,11 @@ impl Many {
 
     pub(super) fn part_way(&self) -> bool {
         !self.reqs.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn origins(&self) -> impl Iterator<Item = Origin> + '_ {
+        self.reqs.values().map(|p| p.q.origin)
     }
 
     /// A beat is part-way.
@@ -420,7 +425,8 @@ impl<E: Engine> CellLoop<'_, E> {
         for h in s.closes {
             self.pg_close(h);
         }
-        self.many_reap(name, |p| p.q.responded && p.q.open == 0);
+        // (Or stopped while this ran.)
+        self.many_reap(name, |p| p.q.stopped || p.q.responded && p.q.open == 0);
     }
 
     /// What a request waited for is here.
@@ -447,7 +453,7 @@ impl<E: Engine> CellLoop<'_, E> {
         self.next_waiting(&name);
     }
 
-    /// Requests past their time, as an event cell's (`ev_tick`).
+    /// Requests past their time, or stopped, as an event cell's (`ev_tick`).
     pub(super) fn many_late(&mut self) {
         for name in self.many.values().cloned().collect::<Vec<_>>() {
             let app = self.app.clone();
@@ -456,20 +462,32 @@ impl<E: Engine> CellLoop<'_, E> {
             let Some(p) = app.proc_of(&name) else { continue };
             let (answer_in, lasts) = (p.answer_in(), p.lasts());
             let mut late = vec![];
-            for p in m.reqs.values_mut().filter(|p| !p.q.responded && p.q.start.elapsed() > answer_in) {
+            for p in m.reqs.values_mut().filter(|p| !p.q.responded && (p.q.stopped || p.q.start.elapsed() > answer_in)) {
                 p.q.responded = true;
                 late.push(p.q.origin);
             }
             // (One may be in the middle of a stretch: next time.)
-            let over = !o.busy && m.reqs.values().any(|p| p.q.start.elapsed() > lasts);
+            let over = !o.busy && m.reqs.values().any(|p| p.q.stopped || p.q.start.elapsed() > lasts);
             for origin in late {
                 self.refuse(&name, origin, Reply::new(504, "{\"error\":\"the cell didn't answer in time\"}"));
             }
             if over {
-                self.many_reap(&name, |p| p.q.start.elapsed() > lasts);
+                self.many_reap(&name, |p| p.q.stopped || p.q.start.elapsed() > lasts);
                 self.next_waiting(&name);
             }
         }
+    }
+
+    /// Those in `all` are to stop: `true` if there's one.
+    pub(super) fn many_stop(&mut self, all: &HashSet<Origin>) -> bool {
+        let mut any = false;
+        for name in self.many.values() {
+            let reqs = self.objects.get_mut(name).and_then(|o| o.many.as_mut()).into_iter().flat_map(|m| m.reqs.values_mut());
+            for p in reqs.filter(|p| all.contains(&p.q.origin)) {
+                (p.q.stopped, any) = (true, true);
+            }
+        }
+        any
     }
 
     /// Requests that are `done`: gone, with what they hold.

@@ -19,7 +19,7 @@ use std::sync::mpsc::Receiver;
 use crate::own::{self, Act};
 use crate::store::{self, AlarmIndex, Db};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -287,6 +287,8 @@ struct EvReq {
     open: u32,
     handles: Vec<u64>,
     start: Instant,
+    /// Its caller wants it stopped (`CellLoop::stop`).
+    stopped: bool,
 }
 
 enum EvCall {
@@ -351,6 +353,11 @@ impl<E: Engine> Cell<E> {
 /// An object whose app was taken down, or has no such process any more.
 fn gone_reply() -> Reply {
     Reply::new(404, "{\"error\":\"no such process\"}")
+}
+
+/// The answer to a request nobody waits for any more.
+fn stopped() -> Reply {
+    Reply::new(499, "{\"error\":\"stopped\"}")
 }
 
 /// How soon a due alarm of such an object is looked at again.
@@ -880,7 +887,8 @@ impl<E: Engine> CellLoop<'_, E> {
         let app = self.app.clone();
         for _ in 0..n.min(left) {
             self.round.0 -= 1;
-            let mut t = self.tasks.pop_front().unwrap();
+            // (Some may have been stopped since the round began.)
+            let Some(mut t) = self.tasks.pop_front() else { return Ok(false) };
             if let Some(share) = share {
                 let org = &app.tenants[app.procs[t.cell.proc].tenant].org;
                 let n = match self.round_used.get_mut(org) {
@@ -1019,7 +1027,7 @@ impl<E: Engine> CellLoop<'_, E> {
         let id = self.next_ev_req;
         self.cells.stats.ev_requests.fetch_add(1, Relaxed);
         let inst = self.ev[i].as_mut().unwrap();
-        inst.reqs.insert(id, EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now() });
+        inst.reqs.insert(id, EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now(), stopped: false });
         inst.queue.push_back(EvCall::Request(id, req));
         self.ev_kick(i);
         Ok(())
@@ -1234,7 +1242,7 @@ impl<E: Engine> CellLoop<'_, E> {
         }
     }
 
-    /// Timers that are due, and requests past their time.
+    /// Timers that are due, and requests past their time, or stopped.
     fn ev_tick(&mut self) {
         let now = Instant::now();
         while self.ev_timers.peek().is_some_and(|Reverse((at, ..))| *at <= now) {
@@ -1248,24 +1256,32 @@ impl<E: Engine> CellLoop<'_, E> {
             let mut late = vec![];
             let mut over = vec![];
             for (&id, q) in inst.reqs.iter_mut() {
-                if !q.responded && q.start.elapsed() > answer_in {
+                if !q.responded && (q.stopped || q.start.elapsed() > answer_in) {
                     q.responded = true;
                     late.push(q.origin);
                 }
-                if q.start.elapsed() > lasts {
+                if q.stopped || q.start.elapsed() > lasts {
                     over.push(id);
                 }
             }
             let mut closes = vec![];
+            let any = !over.is_empty();
+            if any {
+                inst.tickets.retain(|_, r| !over.contains(r));
+                // Not begun, or its event is in line: nothing more runs for it.
+                inst.queue.retain(|(EvCall::Request(id, _) | EvCall::Event { req: id, .. })| !over.contains(id));
+            }
             for id in over {
                 closes.extend(inst.reqs.remove(&id).unwrap().handles);
-                inst.tickets.retain(|_, r| *r != id);
             }
             for origin in late {
                 let _ = self.answer(origin, Reply::new(504, "{\"error\":\"the cell didn't answer in time\"}"));
             }
             for h in closes {
                 self.pg_close(h);
+            }
+            if any {
+                self.ev_reap(i); // it may have been its last
             }
         }
     }
@@ -1450,7 +1466,7 @@ impl<E: Engine> CellLoop<'_, E> {
             Some((Origin::Token(k), _, None, _)) => k,
             _ => return self.db_resume(w, GONE, vec![]),
         };
-        // Not a stream's (no `stream_mb`), or called out of order.
+        // Not a stream's (no `stream_mb`, or a `call`), or called out of order.
         let Some(f) = self.flows.get_mut(&token) else { return self.db_resume(w, GONE, vec![]) };
         let want = match op {
             DbOp::BodyRead(cap) if cap > 0 => Want::Read(cap),
@@ -1599,6 +1615,51 @@ impl<E: Engine> CellLoop<'_, E> {
         }
     }
 
+    /// Their callers gave up on these, and asked for them to stop then. One
+    /// that waits its turn never runs. One at work ends as in a crash: its
+    /// cell goes, and what it wrote in its transaction. One of many in a
+    /// cell (`ev`, `many`) goes alone, where it waits: nothing more comes
+    /// for it, and what its earlier stretches committed stays. A batch is
+    /// one transaction, so it goes only if they all do.
+    fn stop(&mut self, all: Vec<(Origin, String)>) {
+        for (origin, name) in &all {
+            if let Origin::Token(t) = origin {
+                // Still waiting for its object or session: skipped there.
+                // (Else its answer takes it off again.)
+                self.cancelled.insert(*t);
+                self.job_stop(*t);
+            } else if let Some(o) = self.objects.get_mut(name) {
+                if let Some(i) = o.waiting.iter().position(|(o, _)| o == origin) {
+                    o.waiting.remove(i);
+                    self.refuse(name, *origin, stopped());
+                }
+            }
+        }
+        let all: HashSet<Origin> = all.into_iter().map(|(o, _)| o).collect();
+        let its = |t: &Task<E>| t.ev.is_none() && std::iter::once(&t.origin).chain(&t.more).all(|o| all.contains(o));
+        let here = |w: &Waiter<E>| matches!(w, Waiter::Here(t, _) if its(t));
+        let (mut gone, kept): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.tasks).into_iter().partition(its);
+        self.tasks = kept;
+        let parked: Vec<u64> = self.parked.iter().filter(|(_, w)| here(w)).map(|(&k, _)| k).collect();
+        gone.extend(parked.into_iter().filter_map(|k| if let Some(Waiter::Here(t, _)) = self.parked.remove(&k) { Some(*t) } else { None }));
+        for t in gone {
+            let (origin, name) = (t.origin, t.obj.clone());
+            if let Some((reply, ws)) = self.finish_task(t, Err("stopped: its caller's time ran out".into())) {
+                let _ = self.release(name.as_deref(), origin, reply, ws);
+            }
+        }
+        let mut any = false;
+        for q in self.ev.iter_mut().flatten().flat_map(|i| i.reqs.values_mut()).filter(|q| all.contains(&q.origin)) {
+            (q.stopped, any) = (true, true);
+        }
+        if any {
+            self.ev_tick();
+        }
+        if self.many_stop(&all) {
+            self.many_late();
+        }
+    }
+
     /// A request committed: its handshake joined the socket list, and the
     /// gone sockets it took off are done with.
     fn sockets_committed(&mut self, name: &str, joined: Option<u64>, dropped: &[u64]) {
@@ -1645,6 +1706,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     Ok(())
                 });
             }
+            Down::Stop(all) => self.stop(all),
             Down::Seal { name, act, image } => self.seal(name, act, image),
             Down::Restore { name, act, segs, image } => self.restore(name, act, segs, image),
             Down::Drop { name } => self.drop_object(&name),
@@ -1677,8 +1739,8 @@ impl<E: Engine> CellLoop<'_, E> {
                 let _ = self.answer(origin, Reply::new(500, "{\"error\":\"not deployed here\"}"));
             }
             Down::Session { proc, .. } if proc >= self.app.procs.len() => {}
-            Down::Worker { origin, proc, req } => {
-                if let Err(e) = self.run_worker(origin, proc, req) {
+            Down::Worker { origin, proc, req, stream } => {
+                if let Err(e) = self.run_worker(origin, proc, req, stream) {
                     eprintln!("can't start a cell: {e}");
                     let _ = self.answer(origin, Reply::new(500, "{\"error\":\"can't start a cell\"}"));
                 }
@@ -1756,6 +1818,10 @@ impl<E: Engine> CellLoop<'_, E> {
                 return;
             }
             let Some((origin, req)) = s.waiting.pop_front() else { return };
+            if matches!(origin, Origin::Token(t) if self.cancelled.contains(&t)) {
+                let _ = self.answer(origin, stopped());
+                continue;
+            }
             let (origin, req, ws_in) = if req.0 == HIBERNATE.as_bytes() {
                 if s.cell.is_none() || !s.waiting.is_empty() {
                     continue; // asleep already, or more to do first
@@ -2419,12 +2485,8 @@ impl<E: Engine> CellLoop<'_, E> {
         if o.many.is_some() && self.many_event(name) {
             return;
         }
+        self.skip_gone(name);
         while let Some((origin, req)) = self.objects.get(name).is_some_and(|o| o.many.is_none() || !self.many_full(o, name)).then(|| self.objects.get_mut(name)?.waiting.pop_front()).flatten() {
-            if let Origin::Token(t) = origin {
-                if self.cancelled.remove(&t) {
-                    continue;
-                }
-            }
             // Waiting requests are a batch, if the object takes them so: one
             // run, one transaction, an answer each.
             let (req, more) = self.batch_after(name, origin, req);
@@ -2438,15 +2500,25 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 Ok(Runs::No) => {
                     self.fleet_skip(name, origin); // a stale alarm: nothing ran
-                    continue;
                 }
-                Ok(Runs::Done) => continue,
+                Ok(Runs::Done) => {}
                 Err(reply) => {
                     for o in std::iter::once(origin).chain(more) {
                         self.refuse(name, o, reply.clone());
                     }
                 }
             }
+            self.skip_gone(name);
+        }
+    }
+
+    /// Those next in line for an object that nobody waits for any more
+    /// (hung up, or stopped) are out of it.
+    fn skip_gone(&mut self, name: &str) {
+        let gone = |c: &Self| c.objects.get(name)?.waiting.front().map(|w| w.0).filter(|o| matches!(o, Origin::Token(t) if c.cancelled.contains(t)));
+        while let Some(origin) = gone(self) {
+            self.objects.get_mut(name).unwrap().waiting.pop_front();
+            let _ = self.answer(origin, stopped());
         }
     }
 
@@ -2457,20 +2529,20 @@ impl<E: Engine> CellLoop<'_, E> {
     fn batch_after(&mut self, name: &str, origin: Origin, first: CellReq) -> (CellReq, Vec<Origin>) {
         let max = self.app.proc_of(name).map_or(1, |p| p.batch);
         let plain = |o: &Origin, r: &CellReq| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.method(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") && jobs::note_of(r).is_none();
+        self.skip_gone(name);
         let Some(o) = self.objects.get_mut(name) else { return (first, vec![]) };
         let takes = max > 1 && o.many.is_none() && plain(&origin, &first) && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) && o.cell.as_mut().is_some_and(|c| c.vm.has_export("handle_batch"));
         if !takes {
             return (first, vec![]);
         }
-        let Some(cell) = o.cell.as_mut() else { return (first, vec![]) };
-        let mut taken = |r: CellReq| as_taken(&mut cell.vm, r);
-        let mut reqs = vec![taken(first)];
-        let mut more = vec![];
-        while reqs.len() < max && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) {
-            let (o, r) = o.waiting.pop_front().unwrap();
+        let (mut reqs, mut more) = (vec![first], vec![]);
+        while let Some((o, r)) = self.objects.get_mut(name).filter(|o| reqs.len() < max && o.waiting.front().is_some_and(|(o, r)| plain(o, r))).and_then(|o| o.waiting.pop_front()) {
             more.push(o);
-            reqs.push(taken(r));
+            reqs.push(r);
+            self.skip_gone(name);
         }
+        let Some(cell) = self.objects.get_mut(name).and_then(|o| o.cell.as_mut()) else { unreachable!("it was just here") };
+        let reqs: Vec<CellReq> = reqs.into_iter().map(|r| as_taken(&mut cell.vm, r)).collect();
         (CellReq(frame(&reqs)), more)
     }
 
@@ -2510,14 +2582,14 @@ impl<E: Engine> CellLoop<'_, E> {
     }
 
     /// The cells' side of `run_cell`.
-    fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq) -> std::io::Result<()> {
+    fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq, stream: bool) -> std::io::Result<()> {
         if self.app.procs[p].stream_max > 0 {
             // ponytail: a waiting cell is parked, so only a plain worker
             // streams; event cells need tickets for it.
             if self.ev_mode[p] {
                 return self.answer(origin, Reply::new(500, "{\"error\":\"stream_mb: an event module can't stream yet\"}"));
             }
-            if let Origin::Token(k) = origin {
+            if let (Origin::Token(k), true) = (origin, stream) {
                 self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, crashed: false, wait: None });
             }
         }
@@ -2568,6 +2640,10 @@ impl<E: Engine> CellLoop<'_, E> {
             }
         }
         self.retire_cells();
+        // An instance with nothing to do goes; one at work, once it's done.
+        for i in 0..self.ev.len() {
+            self.ev_reap(i);
+        }
         self.warm(from)
     }
 
@@ -3078,7 +3154,7 @@ impl<E: Engine> CellLoop<'_, E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3095,27 +3171,42 @@ mod tests {
 
     type L<'a> = CellLoop<'a, crate::interp::Interp>;
 
+    /// The module built in `dir` (check.sh builds them).
+    pub(crate) fn built(dir: &str) -> Vec<u8> {
+        let dir = format!("{}/../{dir}/target/wasm32-unknown-unknown/release", env!("CARGO_MANIFEST_DIR"));
+        let path = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("build {dir} first: {e}")).flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "wasm"));
+        std::fs::read(path.unwrap()).unwrap()
+    }
+
     /// guest-sdk's cells, driven by hand: no node, no line.
     fn driven(node: Option<u32>, more: &str, f: impl FnOnce(&mut L, &str)) {
+        let toml = "[app]\nname = \"x\"\n[http.worker]\nmodule = \"guest\"\nroutes = [\"/sleep/*\"]\ncallers = [\"object\"]\nMORE\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\n".replace("MORE", more);
+        driven_app(&crate::interp::Interp { max_pages: 16384 }, node, &toml, &[("guest", built("guest-sdk"))], |c| {
+            let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
+            let name = c.app.object_name(proc, "o");
+            f(c, &name);
+        });
+    }
+
+    /// An app's cells, driven by hand.
+    pub(super) fn driven_app<E: Engine>(eng: &E, node: Option<u32>, toml: &str, modules: &[(&str, Vec<u8>)], f: impl FnOnce(&mut CellLoop<E>)) {
         let dir = crate::store::tempdir::Dir::new();
-        let built = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-sdk/target/wasm32-unknown-unknown/release")).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "wasm")).unwrap();
         std::fs::create_dir(dir.0.join("modules")).unwrap();
-        std::fs::copy(built, crate::manifest::module_path(&dir.0, "guest")).unwrap();
-        std::fs::write(dir.0.join("combd.toml"), "[app]\nname = \"x\"\n[http.worker]\nmodule = \"guest\"\nroutes = [\"/sleep/*\"]\ncallers = [\"object\"]\nMORE\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\n".replace("MORE", more)).unwrap();
-        let eng = crate::interp::Interp { max_pages: 16384 };
-        let (app, _) = crate::http::load_app(&eng, &dir.0).unwrap();
+        for (name, wasm) in modules {
+            std::fs::write(crate::manifest::module_path(&dir.0, name), wasm).unwrap();
+        }
+        std::fs::write(dir.0.join("combd.toml"), toml).unwrap();
+        let (app, _) = crate::http::load_app(eng, &dir.0).unwrap_or_else(|e| panic!("{e}"));
         let set = Settings { data: dir.0.join("data"), threads: 1, idle: Duration::from_secs(60), max_awake: 100, max_objects: 100, cpu_threads: 0, environ: Default::default(), node };
         std::fs::create_dir(&set.data).unwrap();
         let (cells, progs, cpu) = (Cells::start(&set.data, Duration::ZERO, |_, _| {}), Progs::new(), Cpu::new(0, vec![]));
-        let mut c = CellLoop::new(&eng, &set, &cells, &progs, &cpu, 0);
+        let mut c = CellLoop::new(eng, &set, &cells, &progs, &cpu, 0);
         c.on_down(Down::Deploy(app.for_cells(0)));
-        let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
-        let name = c.app.object_name(proc, "o");
-        f(&mut c, &name);
+        f(&mut c);
     }
 
     /// Run until nothing can go on by itself; what the cells said.
-    fn turn(c: &mut L) -> Vec<Up> {
+    pub(super) fn turn<E: Engine>(c: &mut CellLoop<E>) -> Vec<Up> {
         while c.busy() {
             c.round_begin();
             while c.round_some(64).unwrap() {}
@@ -3193,7 +3284,7 @@ mod tests {
         for (more, at, late) in [("", 29, false), ("", 31, true), ("timeout_ms = 5000", 29, false), ("timeout_ms = 60000", 59, false), ("timeout_ms = 60000", 61, true)] {
             driven(None, more, |c, _| {
                 let proc = c.app.procs.iter().position(|p| p.name == "worker").unwrap();
-                c.on_down(Down::Worker { origin: Origin::Token(7), proc, req: "api GET /sleep/20000".into() });
+                c.on_down(Down::Worker { origin: Origin::Token(7), proc, req: "api GET /sleep/20000".into(), stream: false });
                 let ups = turn(c);
                 assert!(ups.is_empty(), "{ups:?}");
                 let ago = |c: &mut L, s| c.ev[0].as_mut().unwrap().reqs.values_mut().for_each(|q| q.start = Instant::now() - Duration::from_secs(s));
@@ -3273,6 +3364,8 @@ mod tests {
 }
 
 mod many;
+#[cfg(test)]
+mod stops;
 
 /// This build: a hash of the running binary. A child of another build (the
 /// binary changed under a running node) won't run.

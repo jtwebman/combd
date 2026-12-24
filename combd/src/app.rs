@@ -108,8 +108,6 @@ pub struct Proc {
 /// changed (`Auto`), the app hands back its state (`App`), or it stays warm.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CpuCfg {
-    /// `run_ms`: the longest a job may have its thread, waits and all.
-    pub run: Duration,
     /// `queue`: the most that may wait for a thread. Past it, 503.
     pub queue: usize,
 }
@@ -343,10 +341,12 @@ impl App {
 
     /// For `fuzz-ipc`: `single`, but by a manifest's kind of routes: objects at
     /// `/do/:id/*`, and a worker at `/up/*` whose bodies are streams.
+    /// They may call each other.
     pub fn streaming(wasm: &[u8], max: u64) -> App {
         let mut a = App::single(wasm, 4);
         a.procs.push(Proc { name: "up".into(), stream_max: max, ..a.procs[0].clone() });
         a.procs[0].durable = true;
+        a.procs.iter_mut().for_each(|p| p.callers = vec![0, 1]);
         let target = |proc: usize, route: &str, name: &str| Target { route: crate::manifest::parse_route(route).unwrap(), proc, tenant: 0, name: format!("{}/{name}", a.tenants[0].key()), durable: proc == 0, stream_max: if proc == 1 { max } else { 0 }, way: Way::default() };
         let routes = vec![target(0, "/do/:id/*", "main"), target(1, "/up/*", "up")];
         a.router = Router::new(routes, vec![vec![]]);
@@ -483,8 +483,7 @@ impl App {
                     engine: kind,
                     memory_pages: p.settings.get("memory_kb").and_then(serde_json::Value::as_u64).map(|kb| kb.div_ceil(64) as u32),
                     cpu: (p.settings.get("cpu").and_then(serde_json::Value::as_bool) == Some(true)).then(|| {
-                        let or = |k: &str, d: u64| p.settings.get(k).and_then(serde_json::Value::as_u64).unwrap_or(d);
-                        CpuCfg { run: Duration::from_millis(or("run_ms", 60_000)), queue: or("queue", 100) as usize }
+                        CpuCfg { queue: p.settings.get("queue").and_then(serde_json::Value::as_u64).map_or(100, |n| n as usize) }
                     }),
                     max_concurrent: n("max_concurrent").max(1) as usize,
                     timeout: Duration::from_millis(n("timeout_ms")),

@@ -67,8 +67,15 @@
 - CPU workers (`cpu = true` on an `http` process): jobs that compute for a
   long time run on threads of their own (`COMBD_CPU_THREADS`), so the event
   loops keep serving. A line with a limit (`queue`), turns between
-  organizations, a hard time limit (`run_ms`), and a job whose client hangs
-  up is stopped. `examples/render`.
+  organizations, no time limit, and a job whose client hangs up is stopped.
+  `examples/render`.
+- `"stop_on_timeout": true` on a `call`: when its time is up, the request
+  stops, whatever kind of process has it and on whichever node. By default
+  it goes on, as before.
+- Fixed: a request whose client hung up while it waited in line for an
+  object with `batch` could still run, as part of a batch. And an async
+  worker's extra instance could stay for good after its last request ran
+  out of time, or after a deploy.
 - Durable sends: `send_durable` keeps an object's message with its writes and
   sends it until it's answered with a 2xx, across crashes, restarts, and
   moves. A receiving object does each one once. With a delay, retries that

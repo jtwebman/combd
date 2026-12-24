@@ -53,8 +53,8 @@ struct Seen {
     /// The fleet core's requests (`Origin::Fleet`), which `Ran` answers.
     reqs: Vec<u64>,
     procs: Vec<usize>,
-    /// The process whose bodies are streams, if there's one.
-    streams: Option<usize>,
+    /// Requests the node said to stop.
+    stops: u64,
     /// The streams under way: the line each is on, and its token.
     flows: Vec<(usize, u64, Flow)>,
 }
@@ -114,6 +114,7 @@ pub struct Stats {
     pub sent: u64,
     pub answered: u64,
     pub streamed: u64,
+    pub stopped: u64,
     pub slowest: Duration,
     pub problems: Vec<String>,
 }
@@ -146,11 +147,12 @@ fn learn(seen: &Mutex<Seen>, k: usize, m: &Down) {
                 _ => {}
             }
         }
-        Down::Worker { origin, proc, .. } => {
+        Down::Stop(all) => s.stops += all.len() as u64,
+        Down::Worker { origin, proc, stream, .. } => {
             s.procs.push(*proc);
             if let Origin::Token(t) = origin {
                 s.tokens.push(*t);
-                if s.streams == Some(*proc) {
+                if *stream {
                     s.flows.push((k, *t, Flow::default()));
                     let over = s.flows.len().saturating_sub(200);
                     s.flows.drain(..over);
@@ -306,6 +308,12 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
         }
         15 => Up::DbClose(num(r)),
         16 => Up::Stats(Counts { objects_live: num(r), procs: (0..r.below(3)).map(|_| (text(r), num(r), num(r), Kind::Compiled)).collect(), ..Default::default() }),
+        // One that's let through, to a worker or an object: nobody may ever
+        // answer it, and it gives up soon, with a stop or without.
+        18 if r.chance(0.7) => {
+            let msg = serde_json::json!({ "to": if r.chance(0.7) { "main" } else { "up" }, "id": format!("o{}", r.below(7)), "path": "/x", "timeout_ms": r.below(40), "stop_on_timeout": r.chance(0.8) });
+            Up::Call { to: Some(pick(r, &seen.calls, call_to)), from: r.below(2) as usize, msg: msg.to_string().into_bytes() }
+        }
         _ => Up::Call { to: None, from: proc(r), msg: format!("{{\"to\":{:?},\"path\":\"/\"}}", text(r)).into_bytes() },
     }
 }
@@ -358,7 +366,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
         PANICS.lock().unwrap().push(format!("{p}"));
         default_hook(p);
     }));
-    let mut st = Stats { sent: 0, answered: 0, streamed: 0, slowest: Duration::ZERO, problems: vec![] };
+    let mut st = Stats { sent: 0, answered: 0, streamed: 0, stopped: 0, slowest: Duration::ZERO, problems: vec![] };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let data = std::env::temp_dir().join(format!("combd-fuzz-ipc-{}-{seed}", std::process::id()));
     let threads = 2;
@@ -412,7 +420,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     let streams = seed % 4 == 3;
     let app = if seed % 2 == 0 { App::empty() } else { if streams { App::streaming(wasm, 8 << 20) } else { App::single(wasm, 4) } };
     std::thread::spawn(move || http::serve_linked(&http::Live::new(app), port, cfg, None, node_ends));
-    let seen = Arc::new(Mutex::new(Seen { streams: streams.then_some(1), ..Seen::default() }));
+    let seen = Arc::new(Mutex::new(Seen::default()));
     // Each line, once the node has closed it.
     let closed: Vec<Arc<AtomicBool>> = (0..threads).map(|_| Arc::default()).collect();
     for (k, (s, closed)) in ours.iter().zip(&closed).enumerate() {
@@ -484,6 +492,10 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
         }
     }
     std::thread::sleep(Duration::from_millis(200));
+    st.stopped = seen.lock().unwrap().stops;
+    if streams && st.sent > 5000 && st.stopped == 0 {
+        st.problems.push(format!("seed {seed}: no call was ever stopped"));
+    }
     // Last, what doesn't decode: loop 0 closes its line, the others keep
     // theirs, and the node still answers its check.
     let junk: Vec<u8> = (0..64).map(|_| r.next() as u8).collect();
@@ -500,6 +512,11 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     // And a word on a stream that its state doesn't allow (here, room for
     // bytes it was never sent) closes the line it came on.
     if streams {
+        // (Its cells may have said last that they're behind: then it's full,
+        // and takes no streams.)
+        b.clear();
+        Up::Behind(false).encode(&mut b);
+        let _ = ours[1].write_all(&(b.len() as u32).to_le_bytes()).and_then(|()| ours[1].write_all(&b));
         let t = Instant::now();
         while !closed[1].load(Relaxed) && t.elapsed() < PATIENCE {
             let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) else { continue };

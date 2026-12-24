@@ -16,5 +16,4 @@ routes = ["/"]
 module = "render"
 routes = ["/mandelbrot.bmp"]
 cpu = true
-run_ms = 20000
 queue = 20

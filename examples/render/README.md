@@ -2,7 +2,7 @@
 
 `/mandelbrot.bmp` computes a picture, in a CPU worker (`cpu = true`): on a
 thread of its own, so the page keeps answering however many are drawn. A
-picture that takes over 20 s is stopped, and so is one whose client leaves.
+picture takes as long as it takes, and stops if its client leaves.
 
 ```sh
 cd examples/render

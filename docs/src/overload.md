@@ -65,7 +65,7 @@ without Docker").
 A process with `cpu = true` runs on `COMBD_CPU_THREADS` threads, never on an
 event loop, so long work can't hold up short requests. Its line is `queue`
 long, 100 by default, and past it a request gets `503
-{"error":"overloaded"}`. A job ends at `run_ms`. `cpu_waiting` and
+{"error":"overloaded"}`. A job has no time limit. `cpu_waiting` and
 `cpu_running` in the stats show the line and the threads in use
 ([CPU workers](processes.md#cpu-workers)).
 
