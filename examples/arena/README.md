@@ -131,7 +131,7 @@ then, about 70,000 now (`combd/RESULTS.md`, "What a node holds").
    Account: Load Balancing: Monitors and Pools Edit), then `cloud/up.sh`.
 5. `cloud/deploy.sh` deploys again after a change; `cloud/down.sh` takes it
    all down (about $18 a month while it's up, plus the load balancer).
-6. After that, a push to `main` rolls out by itself: CI says a new version
+6. After that, publishing a GitHub release (`v*`) rolls out by itself: CI says a new version
    is coming (no new matches), waits for live ones to end, and deploys the
    game; a change to combd itself also moves each node to the new
    release, one at a time, and only once the new combd's builds of every

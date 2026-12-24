@@ -2,7 +2,7 @@
 # Once (2026-10-21): move running nodes from combd in Docker to combd as its
 # own user under systemd (combd.service), one node at a time, each checked
 # before the next; then Docker goes. New droplets start this way
-# (cloud-init). Needs the `arena` release (CI makes it on every push).
+# (cloud-init). Needs the `arena` release (CI makes it when a v* release is published).
 set -e
 cd "$(dirname "$0")"
 HOST=$(terraform output -raw host)

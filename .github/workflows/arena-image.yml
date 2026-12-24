@@ -1,3 +1,6 @@
+# Prod, and only when a GitHub release (v*) is published: a push to main
+# deploys nothing. (docs.yml and site.yml are the same. To try a failed one
+# again, re-run it from the release.)
 # The arena, built and rolled out: the image (combd and the game module)
 # built on linux/amd64 and pushed to ghcr.io/<owner>/combd-arena (public, so
 # droplets can pull it), then the game deployed through the admin API.
@@ -6,15 +9,14 @@
 # end, up to a limit.
 name: arena image
 on:
-  push:
-    branches: [main]
-    paths: [combd/**, guest/**, guest-ev/**, examples/arena/**, "!examples/arena/cloud/**", "!**/*.md", .github/workflows/arena-image.yml]
-  workflow_dispatch:
+  release:
+    types: [published]
 permissions:
   contents: write
   packages: write
 jobs:
   image:
+    if: startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease
     runs-on: [self-hosted, linux, x64, combd-build]
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +60,7 @@ jobs:
           printf 'source=%s\nsha256=%s\ncommit=%s\n' "$SRC" "$(sha256sum combd-arena-linux-amd64.tar.gz | cut -d' ' -f1)" "$GITHUB_SHA" > combd-arena.txt
           key=$(mktemp) && printf '%s\n' "$RELEASE_KEY" > "$key"
           openssl pkeyutl -sign -inkey "$key" -rawin -in combd-arena.txt -out combd-arena.txt.sig; signed=$?; rm -f "$key"; [ $signed = 0 ]
-          gh release view arena >/dev/null 2>&1 || gh release create arena --prerelease --title "arena: the newest combd for the arena's nodes" --notes "Replaced on every push to main. combd-arena.txt says what's in the tarball."
+          gh release view arena >/dev/null 2>&1 || gh release create arena --prerelease --title "arena: the newest combd for the arena's nodes" --notes "Replaced by each published release (v*). combd-arena.txt says what's in the tarball."
           gh release upload arena combd-arena-linux-amd64.tar.gz --clobber
           gh release upload arena combd-arena.txt.sig combd-arena.txt --clobber
       # The build stage: the toolchain and sources that made this combd, so

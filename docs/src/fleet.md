@@ -379,7 +379,7 @@ answers instead of running out of files.
 ### Signed releases
 
 The arena's nodes fetch combd from a GitHub release that CI replaces on
-every push to `main`. Nothing unsigned runs:
+each published release. Nothing unsigned runs:
 
 1. CI writes a note, `combd-arena.txt`, with the source hash, the
    tarball's SHA-256, and the commit, and signs it with the ed25519

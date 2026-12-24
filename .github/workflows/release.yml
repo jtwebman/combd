@@ -1,5 +1,6 @@
 # combd's binaries, for Linux and macOS. A tag (v0.1.0) builds all four and
-# makes a draft release with them (publish it by hand once it looks right);
+# makes a draft release with them. Publishing it, by hand once it looks
+# right, is what deploys to prod (arena-image.yml, docs.yml, site.yml);
 # run it by hand (Actions, "release", Run workflow) to only build them, as
 # artifacts. The toolchain is rust-toolchain.toml's.
 name: release

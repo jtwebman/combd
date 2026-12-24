@@ -1,17 +1,17 @@
 # docs.combd.dev: the book in docs/src, built (mdbook) into the docs app's
 # static/ folder and deployed to the fleet as the app combd/docs, through
 # any node's admin API with a token for that app alone (DOCS_DEPLOY_TOKEN).
+# When a GitHub release (v*) is published, not on a push to main.
 # combd itself comes from the arena release (the nodes' own).
 name: docs
 on:
-  push:
-    branches: [main]
-    paths: [docs/**, .github/workflows/docs.yml]
-  workflow_dispatch:
+  release:
+    types: [published]
 permissions:
   contents: read
 jobs:
   deploy:
+    if: startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease
     runs-on: ubuntu-latest
     concurrency: docs-deploy
     steps:
