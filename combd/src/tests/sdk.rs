@@ -12,9 +12,10 @@ const GUEST_SDK: &str = r#"
 name = "sdk"
 [secrets]
 PG_URL = { secret = "pg-url", type = "url" }
+REDIS_URL = { secret = "redis-url", type = "url" }
 [http.worker]
 module = "guest"
-routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*", "/fetch/*", "/quit/*"]
+routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*", "/fetch/*", "/quit/*", "/redis", "/claim/*"]
 max_concurrent = 1000
 fetch = ["127.0.0.1"]
 [durable.object]
@@ -27,6 +28,11 @@ module = "combd:postgres"
 url = "$PG_URL"
 max = 5
 callers = ["worker"]
+[pool.cache]
+module = "combd:redis"
+url = "$REDIS_URL"
+max = 5
+callers = ["worker", "object"]
 "#;
 
 /// A server for the crate in `dir` (built), with its manifest, or
@@ -39,7 +45,7 @@ fn app(dir: &str, module: &str, manifest: Option<&str>) -> (u16, store::tempdir:
     std::fs::write(app.0.join("combd.toml"), toml).unwrap();
     let url = std::env::var("COMBD_PG_TEST").unwrap_or("postgres://nobody@127.0.0.1:1/x".into());
     if manifest.is_some() {
-        std::fs::write(app.0.join("combd.dev.toml"), format!("[secrets]\npg-url = {url:?}\n")).unwrap();
+        std::fs::write(app.0.join("combd.dev.toml"), format!("[secrets]\npg-url = {url:?}\nredis-url = {:?}\n", std::env::var("COMBD_REDIS_TEST").unwrap_or("redis://127.0.0.1:1".into()))).unwrap();
     }
     if from.join("static").exists() {
         std::fs::create_dir(app.0.join("static")).unwrap();
@@ -190,6 +196,41 @@ fn fetch_reaches_what_the_manifest_lists() {
     slow["timeout_ms"] = json!(300);
     let r = post(port, "/fetch/1", slow).1;
     assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("Timeout"), Some(true)), "{r}");
+    assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
+}
+
+/// Redis through a pool: from an async worker, from an object, and on a
+/// session of its own.
+#[test]
+fn redis_through_a_pool() {
+    if std::env::var("COMBD_REDIS_TEST").is_err() {
+        eprintln!("skipping: set COMBD_REDIS_TEST to a Redis URL");
+        return;
+    }
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let k = format!("combd-sdk-{}", std::process::id());
+    let k = k.as_str();
+    for path in ["/redis", "/o/a/redis"] {
+        let run = |atomic: bool, cmds: Value| post(port, path, json!({ "cmds": cmds, "atomic": atomic }));
+        let (code, r) = run(false, json!([["DEL", k], ["SET", k, "7"], ["INCR", k], ["LPUSH", k, "x"], ["GET", "no-such"]]));
+        assert_eq!((code, &r[2], &r[4]), (200, &json!("Int(8)"), &json!("Nil")), "{path}: {r}");
+        assert!(r[3].as_str().unwrap().starts_with("Refused(\"WRONGTYPE"), "{r}");
+        assert_eq!(run(true, json!([["INCR", k], ["INCR", k]])).1, json!(["Int(9)", "Int(10)"]));
+        for (cmd, why) in [("WATCH", "of its own"), ("SUBSCRIBE", "isn't allowed"), ("CONFIG", "isn't allowed")] {
+            let (code, r) = run(false, json!([[cmd, k]]));
+            assert!(code == 599 && r["sent"] == false && r["error"].as_str().unwrap().contains(why), "{cmd}: {r}");
+        }
+    }
+    // More at once than there are connections.
+    let all: Vec<_> = (0..40).map(|_| std::thread::spawn({ let k = k.to_string(); move || post(port, "/redis", json!({ "cmds": [["INCR", k]] })).0 })).collect();
+    assert!(all.into_iter().all(|t| t.join().unwrap() == 200));
+    assert_eq!(post(port, "/redis", json!({ "cmds": [["GET", k], ["DEL", k]] })).1[1], "Int(1)");
+    // Four watch the same key, and set it if nobody has: one does.
+    let won: Vec<Value> = (0..4).map(|_| std::thread::spawn({ let p = format!("/claim/{k}/4"); move || get(port, &p).1 })).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(won.iter().filter(|r| **r != json!(null)).collect::<Vec<_>>(), [&json!(["Bytes([79, 75])"])], "{won:?}");
+    // Their connections went back as new.
+    let r = post(port, "/redis", json!({ "atomic": true, "cmds": [["DEL", k]] })).1;
+    assert_eq!(r, json!(["Int(1)"]));
     assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
 }
 

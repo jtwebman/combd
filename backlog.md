@@ -45,10 +45,7 @@ its own.
 
 1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Left for later: an event module (`cell_async!`) can't stream yet.
 2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up). Its fuzzer (`fetch_fuzz`, in the full `check.sh`) has not been run yet.
-3. **Redis pool.** A `combd:redis` module set up like `combd:postgres`: the node holds the connections and password, the cell sleeps, `max` counts for the whole fleet, and the same address rules apply. Single commands, pipelines, `MULTI`, and Lua `EVAL`, with binary values and TLS (`rediss://`). Caps on time and answer size.
-   - Commands that change a shared connection (`SELECT`, `WATCH`, blocking reads) need a leased one, as in a Postgres session. Admin commands are refused.
-   - A command that times out may still have run, so combd never retries a write by itself.
-   - Subscribing is its own piece (8). Redis Cluster is not in the first version.
+3. **Redis pool.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/redis.md`). Subscribing is its own piece (8). Left for later: Redis Cluster, a private CA, and a session from a handler that isn't async.
 4. **Full HTTP at the edge.** Request headers, more response headers, streamed answers, ranges, ETags, and an upload cap per route.
 5. **Post-quantum TLS.** Our TLS library (`ring`) has no X25519MLKEM768, so the edge and outbound calls both move to `aws-lc-rs`, with a setting to require it. Measure handshake cost, memory, and binary size first.
 6. **CPU trial.** Run AAC, FLAC, and image resizing in the compiled tier against native. The result decides whether codecs run in cells or in a sidecar (10).

@@ -135,6 +135,16 @@ own transaction, and its connection isn't reset after it. See
 This holds up the cell until the answer is in. In an async handler, use
 [`task::pg`](#async-handlers-task).
 
+## `redis`
+
+Commands to a [Redis pool](redis.md):
+
+```rust
+let hits = redis::cmd("INCR").arg("hits").send("cache")?.int();
+```
+
+In an async handler, `.wait("cache").await?`.
+
 ## `fetch`
 
 An HTTP request to a host in the process's `fetch` list:

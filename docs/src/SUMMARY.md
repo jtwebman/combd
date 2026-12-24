@@ -13,6 +13,7 @@
 - [Processes](processes.md)
 - [Storage and durability](storage.md)
 - [Postgres pools](postgres.md)
+- [Redis pools](redis.md)
 - [HTTP requests to the outside](fetch.md)
 - [The Rust SDK](rust-sdk.md)
 - [Other languages](languages.md)

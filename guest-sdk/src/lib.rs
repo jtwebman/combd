@@ -3,7 +3,7 @@
 //! that goes wrong; and `object`, a durable object with WebSockets and a
 //! beat. For an app to read, see examples/quotes and examples/chat.
 
-use combd_sdk::{cell_async, fetch, json, sql, task, tick_every, ws, Request, Response, Value};
+use combd_sdk::{cell_async, fetch, json, redis, sql, task, tick_every, ws, Request, Response, Value};
 use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
@@ -87,6 +87,23 @@ async fn worker(req: Request<'_>) -> Response {
             let all = task::join_all((0..num(1)).map(|_| asked(&v).wait())).await;
             told(all.into_iter().last().unwrap())
         }
+        // Commands, as lists of words, together.
+        ("POST", "redis") => said(batch(&req.json()).wait("cache").await),
+        // Watch a key, let `n` others in, then set it if nobody else has.
+        ("GET", "claim") => {
+            let (key, n) = (path[1].to_string(), num(2));
+            let r = async {
+                let mut s = redis::Session::open("cache").await?;
+                s.run(redis::cmd("WATCH").arg(&key)).await?;
+                let had = s.run(redis::cmd("GET").arg(&key)).await?;
+                meet(n).await;
+                if !had.is_nil() {
+                    return Ok(None);
+                }
+                s.run_all(redis::atomic().cmd(redis::cmd("SET").arg(&key).arg("mine").arg("EX").arg(60))).await
+            };
+            said(r.await)
+        }
         // A long wait nobody wants any more.
         ("GET", "quit") => {
             start_and_drop(task::sleep(num(1))).await;
@@ -126,6 +143,22 @@ fn told(r: Result<fetch::Answer, fetch::Error>) -> Response {
     }
 }
 
+/// `{"cmds": [["SET", "k", "v"]], "atomic"?}`
+fn batch(v: &Value) -> redis::Batch {
+    let start = if v["atomic"] == true { redis::atomic() } else { redis::pipe() };
+    v["cmds"].as_array().unwrap().iter().fold(start, |b, c| {
+        let mut words = c.as_array().unwrap().iter().map(|w| w.as_str().unwrap());
+        b.cmd(redis::cmd(words.next().unwrap()).args(words))
+    })
+}
+
+fn said(r: Result<Option<Vec<redis::Reply>>, redis::Error>) -> Response {
+    match r {
+        Ok(all) => Response::json(200, &json!(all.map(|a| a.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>()))),
+        Err(e) => Response::json(599, &json!({ "error": e.message, "sent": e.sent })),
+    }
+}
+
 type Rows = Result<Vec<Vec<Value>>, String>;
 
 fn rows(r: Rows) -> Response {
@@ -161,6 +194,7 @@ fn object(req: Request) -> Response {
         return socket(event);
     }
     match (req.method, req.route()) {
+        ("POST", "/redis") => said(batch(&req.json()).send("cache")),
         ("POST", "/fetch") => {
             // Its writes from before the wait are kept with the rest.
             sql::run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)", &[]).unwrap();

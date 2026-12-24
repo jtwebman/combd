@@ -162,7 +162,7 @@ whatever its type. Names are lowercase letters, digits, `-` and `_`.
 | `http` | request (a warm cell from a pool) | [Processes](processes.md#http-workers) |
 | `durable` | id, with its own SQLite | [Processes](processes.md#durable-objects) |
 | `ws` | WebSocket, in memory | [Processes](processes.md#websocket-sessions) |
-| `pool` | a Postgres pool the host runs | [Postgres pools](postgres.md) |
+| `pool` | a Postgres or Redis pool the host runs | [Postgres pools](postgres.md), [Redis pools](redis.md) |
 
 Every process but a pool runs a module of the app. `module = "shop"` is
 `modules/shop.wasm`. Many processes can share one module, loaded once.
@@ -252,7 +252,8 @@ Each type takes these, all optional, checked against these ranges.
 | `state_kb` | 4 (1 to 1024) | For `hibernate = "app"`, the most state it may keep. |
 | `memory_kb` | none (64 to 4194304) | The most memory a cell may grow to. |
 
-**`pool`** is in [Postgres pools](postgres.md#the-manifest).
+**`pool`** is in [Postgres pools](postgres.md#the-manifest) and
+[Redis pools](redis.md#the-manifest).
 
 ## `[modules.<name>]`
 

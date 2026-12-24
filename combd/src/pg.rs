@@ -1,4 +1,5 @@
-//! Bring your own database: Postgres, through a pool the host runs.
+//! Bring your own database: Postgres, through a pool the host runs. (Or
+//! Redis: the pool is the same, and what its members do is in `redis.rs`.)
 //!
 //! Each pool in the manifest is one for the whole fleet: one **manager**
 //! keeps the books (`pool.rs` decides), so the database never sees more than
@@ -83,7 +84,7 @@ type Item = (Vec<u8>, Reply);
 /// A lease, or why there isn't one.
 pub type LeaseReply = Box<dyn FnOnce(Result<Lease, String>) + Send>;
 
-/// Every Postgres pool in the app's manifest.
+/// Every pool in the app's manifest.
 #[derive(Clone, Default)]
 pub struct PgCfg {
     pub pools: Vec<PoolCfg>,
@@ -94,6 +95,8 @@ pub struct PgCfg {
 #[derive(Clone, PartialEq)]
 pub struct PoolCfg {
     pub name: String,
+    /// `combd:redis`, not `combd:postgres`.
+    pub redis: bool,
     pub url: String,
     pub max: usize,
     pub wait_ms: u64,
@@ -114,12 +117,12 @@ impl PoolCfg {
     /// The manifest's defaults, for tests.
     #[cfg(test)]
     pub fn new(name: &str, url: &str) -> PoolCfg {
-        PoolCfg { name: name.into(), url: url.into(), max: 8, wait_ms: 5000, lease_ms: 60_000, idle_ms: 60_000, session_idle_ms: 60_000, statement_timeout_ms: 5000, connect_timeout_ms: 5000, retries: 3, on_manager_loss_stop: false }
+        PoolCfg { name: name.into(), redis: url.starts_with("redis"), url: url.into(), max: 8, wait_ms: 5000, lease_ms: 60_000, idle_ms: 60_000, session_idle_ms: 60_000, statement_timeout_ms: 5000, connect_timeout_ms: 5000, retries: 3, on_manager_loss_stop: false }
     }
 }
 
 impl PgCfg {
-    /// The Postgres pools of a resolved manifest (`None`: there are none).
+    /// The pools of a resolved manifest (`None`: there are none).
     /// Named `<prefix>/<pool>` (`<org>/<app>`), so no two apps' pools meet.
     pub fn from_manifest(r: &crate::manifest::Resolved, prefix: &str) -> Option<PgCfg> {
         let pools: Vec<PoolCfg> = r
@@ -127,18 +130,20 @@ impl PgCfg {
             .iter()
             .filter_map(|(name, p)| {
                 let member = r.processes.get(p.settings["member"].as_str()?)?;
-                (member.kind == "combd:postgres").then_some(())?;
+                let redis = member.kind == "combd:redis";
+                (redis || member.kind == "combd:postgres").then_some(())?;
                 let (p, m) = (&p.settings, &member.settings);
                 let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
                 Some(PoolCfg {
                     name: format!("{prefix}/{name}"),
+                    redis,
                     url: m["url"].as_str()?.to_string(),
                     max: n(&p["max"]) as usize,
                     wait_ms: n(&p["wait_ms"]),
                     lease_ms: n(&p["lease_ms"]),
                     idle_ms: n(&p["idle_ms"]),
                     session_idle_ms: n(&p["session_idle_ms"]),
-                    statement_timeout_ms: n(&m["statement_timeout_ms"]),
+                    statement_timeout_ms: n(&m[if redis { "timeout_ms" } else { "statement_timeout_ms" }]),
                     connect_timeout_ms: n(&m["connection.timeout_ms"]),
                     retries: n(&m["connection.retries"]) as u32,
                     on_manager_loss_stop: p["on_manager_loss"].as_str() == Some("stop"),
@@ -291,7 +296,7 @@ pub struct PoolFleet {
 }
 
 /// Where a fleet's pools may connect: any public or private network, and
-/// what the operator lists in `COMBD_PG_ALLOW` (say `127.0.0.1/32`, for a
+/// what the operator lists in `COMBD_POOL_ALLOW` (say `127.0.0.1/32`, for a
 /// Postgres on the node itself). A pool's URL is the tenant's, so without
 /// this it could reach the node's own ports (a local Postgres that trusts
 /// local logins, the admin port) or the cloud's metadata service.
@@ -300,7 +305,9 @@ pub struct Egress(Vec<(std::net::IpAddr, u8)>);
 
 impl Egress {
     pub fn from_env() -> Egress {
-        Egress::parse(&std::env::var("COMBD_PG_ALLOW").unwrap_or_default())
+        // (`COMBD_PG_ALLOW` is its name from when all pools were Postgres.)
+        let v = |k: &str| std::env::var(k).unwrap_or_default();
+        Egress::parse(&format!("{},{}", v("COMBD_POOL_ALLOW"), v("COMBD_PG_ALLOW")))
     }
 
     /// A bad entry is left out (so it allows less, never more), with a warning.
@@ -313,7 +320,7 @@ impl Egress {
                     let net = n.split_once('/').and_then(|(ip, bits)| Some((v4(ip.parse().ok()?), bits.parse().ok()?)));
                     let net = net.filter(|&(ip, bits)| bits <= if ip.is_ipv4() { 32 } else { 128 });
                     if net.is_none() {
-                        eprintln!("combd     COMBD_PG_ALLOW: {n} isn't a network (like 127.0.0.1/32), left out");
+                        eprintln!("combd     COMBD_POOL_ALLOW: {n} isn't a network (like 127.0.0.1/32), left out");
                     }
                     net
                 })
@@ -333,7 +340,7 @@ impl Egress {
         use tokio_postgres::config::Host;
         if !pg.get_hostaddrs().is_empty() {
             return match pg.get_hostaddrs().iter().find(|&&ip| !self.allows(ip)) {
-                Some(ip) => Err(format!("{ip} isn't allowed (COMBD_PG_ALLOW)")),
+                Some(ip) => Err(format!("{ip} isn't allowed (COMBD_POOL_ALLOW)")),
                 None => Ok(pg.clone()),
             };
         }
@@ -346,8 +353,8 @@ impl Egress {
             let port = ports.get(i).or(ports.first()).copied().unwrap_or(5432);
             let addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), port)).map_err(|e| format!("{name}: {e}"))?.map(|a| a.ip()).collect();
             let ip = addrs.iter().copied().find(|&ip| self.allows(ip)).ok_or_else(|| match addrs.first() {
-                Some(a) if a.to_string() != *name => format!("{name} is at {a}, which isn't allowed (COMBD_PG_ALLOW)"),
-                Some(_) => format!("{name} isn't allowed (COMBD_PG_ALLOW)"),
+                Some(a) if a.to_string() != *name => format!("{name} is at {a}, which isn't allowed (COMBD_POOL_ALLOW)"),
+                Some(_) => format!("{name} isn't allowed (COMBD_POOL_ALLOW)"),
                 None => format!("{name}: no address"),
             })?;
             out.hostaddr(ip);
@@ -417,26 +424,16 @@ impl Pools {
             if pools.get(&p.name).is_some_and(|(c, ..)| c == p) {
                 continue;
             }
-            let mut pg: Config = match p.url.parse() {
-                Ok(c) => c,
-                Err(_) => {
-                    // Never print the URL: it holds a password.
-                    eprintln!("combd     pools.{}: its url isn't a Postgres URL", p.name);
+            let to = match target(p) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("combd     pools.{}: {e}", p.name);
                     continue;
                 }
             };
-            // Startup options are what RESET (and so DISCARD ALL) goes back
-            // to. A session left in a transaction (its node died) ends on the
-            // server soon after its lease would have.
-            pg.options(&format!("-c statement_timeout={} -c idle_in_transaction_session_timeout={}", p.statement_timeout_ms, p.lease_ms + 5000));
-            pg.connect_timeout(Duration::from_millis(p.connect_timeout_ms));
-            pg.keepalives(true).keepalives_idle(Duration::from_secs(10));
-            if pg.get_application_name().is_none() {
-                pg.application_name("combd");
-            }
             let (tx, rx) = channel();
             let work: Arc<Work<Item>> = Arc::default();
-            let agent = Agent::new(p.clone(), pg, self.fleet.clone(), tx.clone(), self.stop.clone(), self.rtt.clone(), work.clone());
+            let agent = Agent::new(p.clone(), to, self.fleet.clone(), tx.clone(), self.stop.clone(), self.rtt.clone(), work.clone());
             std::thread::Builder::new().name("pg-agent".into()).spawn(move || agent.run(rx)).expect("pg agent thread");
             // The old one's members finish its line (nothing new joins it).
             if let Some((_, old, _)) = pools.insert(p.name.clone(), (p.clone(), tx, work)) {
@@ -482,6 +479,26 @@ impl Pools {
             let _ = tx.send(Msg::Net(env));
         }
     }
+}
+
+/// Where a pool connects, from its settings. The error never has its URL,
+/// which holds a password.
+fn target(p: &PoolCfg) -> Result<Target, String> {
+    if p.redis {
+        let times = crate::redis::Times { connect: Duration::from_millis(p.connect_timeout_ms), request: Duration::from_millis(p.statement_timeout_ms) };
+        return Ok(Target::Redis(crate::redis::Target::parse(&p.url)?, times));
+    }
+    let mut pg: Config = p.url.parse().map_err(|_| "its url isn't a Postgres URL")?;
+    // Startup options are what RESET (and so DISCARD ALL) goes back
+    // to. A session left in a transaction (its node died) ends on the
+    // server soon after its lease would have.
+    pg.options(&format!("-c statement_timeout={} -c idle_in_transaction_session_timeout={}", p.statement_timeout_ms, p.lease_ms + 5000));
+    pg.connect_timeout(Duration::from_millis(p.connect_timeout_ms));
+    pg.keepalives(true).keepalives_idle(Duration::from_secs(10));
+    if pg.get_application_name().is_none() {
+        pg.application_name("combd");
+    }
+    Ok(Target::Pg(Box::new(pg)))
 }
 
 /// The catalog entry naming a pool's manager: `<org>/<app>#pool/<pool>`.
@@ -626,7 +643,7 @@ const AT_MANAGER: usize = 16;
 
 struct Agent {
     cfg: PoolCfg,
-    pg: Config,
+    to: Target,
     fleet: Option<Arc<PoolFleet>>,
     me: u32,
     tx: Sender<Msg>,
@@ -662,11 +679,11 @@ struct Agent {
 }
 
 impl Agent {
-    fn new(cfg: PoolCfg, pg: Config, fleet: Option<Arc<PoolFleet>>, tx: Sender<Msg>, stop: Arc<AtomicBool>, rtt: Arc<Mutex<HashMap<u32, u64>>>, work: Arc<Work<Item>>) -> Agent {
+    fn new(cfg: PoolCfg, to: Target, fleet: Option<Arc<PoolFleet>>, tx: Sender<Msg>, stop: Arc<AtomicBool>, rtt: Arc<Mutex<HashMap<u32, u64>>>, work: Arc<Work<Item>>) -> Agent {
         let me = fleet.as_ref().map_or(0, |f| f.me);
         let mut a = Agent {
             cfg,
-            pg,
+            to,
             fleet,
             me,
             tx,
@@ -860,11 +877,11 @@ impl Agent {
                 let let_go: Arc<AtomicBool> = Arc::default();
                 self.members.insert(key, Mine { tx, busy: true, resetting: false, kept: true, free_since: Instant::now(), recalled: false, let_go: let_go.clone() });
                 self.starting.insert(key, (ask, lease));
-                let (pg, me, lease_ms, retries, work) = (self.pg.clone(), self.tx.clone(), self.cfg.lease_ms, self.cfg.retries, self.work.clone());
+                let (to, me, lease_ms, retries, work) = (self.to.clone(), self.tx.clone(), self.cfg.lease_ms, self.cfg.retries, self.work.clone());
                 let egress = self.fleet.as_ref().map(|f| f.egress.clone());
                 std::thread::Builder::new()
                     .name("pg-conn".into())
-                    .spawn(move || run_member(key, pg, egress, retries, lease, lease_ms, jobs, me, work, let_go))
+                    .spawn(move || run_member(key, to, egress, retries, lease, lease_ms, jobs, me, work, let_go))
                     .expect("pg connection thread");
             }
             Net::Grant { ask, asker, member, lease } => match self.members.get_mut(&(epoch, member)) {
@@ -1188,49 +1205,146 @@ fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<tokio_postgres::
     }
 }
 
+/// What a pool's members connect to: Postgres here, Redis in `redis.rs`.
+#[derive(Clone)]
+enum Target {
+    Pg(Box<Config>),
+    Redis(crate::redis::Target, crate::redis::Times),
+}
+
+/// A member's connection.
+enum Link {
+    Pg(PgLink),
+    Redis(Box<crate::redis::Conn>),
+}
+
+struct PgLink {
+    rt: tokio::runtime::Runtime,
+    client: tokio_postgres::Client,
+    stmts: Stmts,
+    broken: bool,
+}
+
+impl Target {
+    /// `egress`: in a fleet, only where the operator allows. The error: is
+    /// it that the database has all the clients it takes?
+    fn open(&self, egress: Option<Egress>, retries: u32) -> Result<Link, bool> {
+        let mut tries = 0;
+        // A failed connect is tried again, 100 ms then doubling, `retries`
+        // times. "Too many clients" isn't: the pool puts the ask back in line.
+        let mut again = |full: bool, what: &str, why: String| {
+            if !full && tries < retries {
+                std::thread::sleep(Duration::from_millis(100 << tries));
+                tries += 1;
+                return true;
+            }
+            if !full {
+                eprintln!("combd     {what}: can't connect: {why}");
+            }
+            false
+        };
+        match self {
+            Target::Redis(to, times) => loop {
+                match crate::redis::Conn::open(to, egress.clone(), *times) {
+                    Ok(c) => return Ok(Link::Redis(Box::new(c))),
+                    Err(e) => {
+                        if !again(e.full, "redis", e.why) {
+                            return Err(e.full);
+                        }
+                    }
+                }
+            },
+            Target::Pg(pg) => {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| false)?;
+                let pg = egress.map_or(Ok((**pg).clone()), |e| e.pin(pg)).map_err(|e| {
+                    eprintln!("combd     postgres: won't connect: {e}");
+                    false
+                })?;
+                loop {
+                    match connect(&rt, &pg) {
+                        Ok(client) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false })),
+                        Err(e) => {
+                            let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
+                            if !again(full, "postgres", e.to_string()) {
+                                return Err(full);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Link {
+    /// Its session, transaction, and locks are gone.
+    fn broken(&self) -> bool {
+        match self {
+            Link::Pg(p) => p.broken,
+            Link::Redis(c) => c.broken,
+        }
+    }
+
+    /// As new, for the next holder. False: it's broken.
+    fn reset(&mut self) -> bool {
+        match self {
+            Link::Pg(p) => {
+                p.broken |= p.rt.block_on(p.client.batch_execute(RESET)).is_err();
+                !p.broken
+            }
+            Link::Redis(c) => c.reset(),
+        }
+    }
+
+    /// One statement (or a batch of Redis commands): its answer, as the
+    /// caller gets it. `dirty`: the last holder's session is reset first.
+    /// `leased`: the caller has the connection to itself.
+    fn exec(&mut self, req: &[u8], dirty: bool, leased: bool) -> Vec<u8> {
+        let p = match self {
+            Link::Redis(c) => {
+                if dirty {
+                    c.reset();
+                }
+                return c.exec(req, leased);
+            }
+            Link::Pg(p) => p,
+        };
+        let answer = if p.broken {
+            json!({ "error": "the database session was lost" })
+        } else if dirty {
+            // The reset, then the statement, sent back to back: the
+            // server runs them in order, so it starts clean.
+            let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req)));
+            if r.is_err() {
+                p.broken = true;
+                json!({ "error": "the database session was lost" })
+            } else {
+                a
+            }
+        } else {
+            p.rt.block_on(run(&p.client, &mut p.stmts, req))
+        };
+        p.broken |= p.client.is_closed();
+        let bytes = serde_json::to_vec(&answer).unwrap_or_default();
+        if bytes.len() > MAX_ANSWER {
+            return br#"{"error":"result too large"}"#.to_vec();
+        }
+        bytes
+    }
+}
+
 /// One member: a connection on its own thread, leased to one holder at a
 /// time, from its first lease (the ask it started for).
 #[allow(clippy::too_many_arguments)]
-fn run_member(id: Key, pg: Config, egress: Option<Egress>, retries: u32, first: u64, lease_ms: u64, jobs: Receiver<Job>, pool: Sender<Msg>, work: Arc<Work<Item>>, let_go: Arc<AtomicBool>) {
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(_) => return drop(pool.send(Msg::Started(id, Err(false)))),
-    };
-    // In a fleet, only where the operator allows.
-    let pg = match egress.map_or(Ok(pg.clone()), |e| e.pin(&pg)) {
-        Ok(pg) => pg,
-        Err(e) => {
-            eprintln!("combd     postgres: won't connect: {e}");
-            return drop(pool.send(Msg::Started(id, Err(false))));
-        }
-    };
-    // A failed connect is tried again, 100 ms then doubling, `retries`
-    // times. "Too many clients" isn't: the pool puts the ask back in line.
-    let mut tries = 0;
-    let client = loop {
-        match connect(&rt, &pg) {
-            Ok(c) => break c,
-            Err(e) => {
-                let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
-                if !full && tries < retries {
-                    std::thread::sleep(Duration::from_millis(100 << tries));
-                    tries += 1;
-                    continue;
-                }
-                if !full {
-                    eprintln!("combd     postgres: can't connect: {e}");
-                }
-                let _ = pool.send(Msg::Started(id, Err(full)));
-                return;
-            }
-        }
+fn run_member(id: Key, to: Target, egress: Option<Egress>, retries: u32, first: u64, lease_ms: u64, jobs: Receiver<Job>, pool: Sender<Msg>, work: Arc<Work<Item>>, let_go: Arc<AtomicBool>) {
+    // A broken connection serves out its lease with errors, then the member
+    // stops.
+    let mut link = match to.open(egress, retries) {
+        Ok(l) => l,
+        Err(full) => return drop(pool.send(Msg::Started(id, Err(full)))),
     };
     let mut lease = Some((first, Instant::now() + Duration::from_millis(lease_ms)));
-    let mut stmts = Stmts::new();
     let _ = pool.send(Msg::Started(id, Ok(())));
-    // A broken connection (its session, transaction, and locks are gone)
-    // serves out its lease with errors, then the member stops.
-    let mut broken = false;
     // The last holder's session still needs its reset, by this time.
     let mut dirty: Option<Instant> = None;
     // A lease is over: the member is free at once, and its reset waits a
@@ -1248,30 +1362,6 @@ fn run_member(id: Key, pg: Config, egress: Option<Egress>, retries: u32, first: 
         let _ = pool.send(Msg::Free(id));
         true
     };
-    // One statement: its answer, as the caller gets it.
-    let exec = |req: &[u8], stmts: &mut Stmts, dirty: &mut Option<Instant>, broken: &mut bool| -> Vec<u8> {
-        let answer = if *broken {
-            json!({ "error": "the database session was lost" })
-        } else if dirty.take().is_some() {
-            // The reset, then the statement, sent back to back: the
-            // server runs them in order, so it starts clean.
-            let (r, a) = rt.block_on(in_order(client.batch_execute(RESET), run(&client, stmts, req)));
-            if r.is_err() {
-                *broken = true;
-                json!({ "error": "the database session was lost" })
-            } else {
-                a
-            }
-        } else {
-            rt.block_on(run(&client, stmts, req))
-        };
-        *broken |= client.is_closed();
-        let bytes = serde_json::to_vec(&answer).unwrap_or_default();
-        if bytes.len() > MAX_ANSWER {
-            return br#"{"error":"result too large"}"#.to_vec();
-        }
-        bytes
-    };
     loop {
         let wake = [lease.map(|l| l.1), dirty].into_iter().flatten().min();
         let job = match wake {
@@ -1287,13 +1377,13 @@ fn run_member(id: Key, pg: Config, egress: Option<Egress>, retries: u32, first: 
         };
         // No statement came: reset alone.
         if dirty.is_some_and(|t| Instant::now() >= t) {
-            if rt.block_on(client.batch_execute(RESET)).is_err() {
+            if !link.reset() {
                 break;
             }
             dirty = None;
         }
         // Past its time: take it back.
-        if lease.is_some_and(|(_, until)| Instant::now() >= until) && !end_lease(&mut lease, &mut dirty, broken, true) {
+        if lease.is_some_and(|(_, until)| Instant::now() >= until) && !end_lease(&mut lease, &mut dirty, link.broken(), true) {
             break;
         }
         match job {
@@ -1304,8 +1394,8 @@ fn run_member(id: Key, pg: Config, egress: Option<Egress>, retries: u32, first: 
                     reply(json!({ "error": "the database lease ran out or was released" }).to_string().into_bytes());
                     continue;
                 }
-                reply(exec(&req, &mut stmts, &mut dirty, &mut broken));
-                if release && !end_lease(&mut lease, &mut dirty, broken, false) {
+                reply(link.exec(&req, dirty.take().is_some(), !release));
+                if release && !end_lease(&mut lease, &mut dirty, link.broken(), false) {
                     break;
                 }
             }
@@ -1320,25 +1410,25 @@ fn run_member(id: Key, pg: Config, egress: Option<Egress>, retries: u32, first: 
                 }
                 // A session's reset first: waiting on the line, nothing would
                 // send it (its locks would be held as long as it waits).
-                if dirty.take().is_some() && rt.block_on(client.batch_execute(RESET)).is_err() {
-                    broken = true;
+                if dirty.take().is_some() {
+                    link.reset();
                 }
                 // An empty line: it waits for the next (a push wakes it), as
                 // long as a free member is kept here otherwise.
                 loop {
-                    if broken {
+                    if link.broken() {
                         work.stop_pulling();
                         break;
                     }
                     let Some((req, reply)) = work.pull_wait(KEEP, &let_go) else { break };
-                    reply(exec(&req, &mut stmts, &mut dirty, &mut broken));
+                    reply(link.exec(&req, dirty.take().is_some(), false));
                 }
-                if !end_lease(&mut lease, &mut dirty, broken, false) {
+                if !end_lease(&mut lease, &mut dirty, link.broken(), false) {
                     break;
                 }
             }
             Some(Job::Release(l)) => {
-                if lease.map(|x| x.0) == Some(l) && !end_lease(&mut lease, &mut dirty, broken, true) {
+                if lease.map(|x| x.0) == Some(l) && !end_lease(&mut lease, &mut dirty, link.broken(), true) {
                     break;
                 }
             }

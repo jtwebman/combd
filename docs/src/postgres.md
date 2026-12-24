@@ -127,7 +127,7 @@ own ports. The name is looked up once, and the connection goes to the
 address that was checked.
 
 For a Postgres on the same machine as the node, list it in
-`COMBD_PG_ALLOW`, like `127.0.0.1/32`.
+`COMBD_POOL_ALLOW`, like `127.0.0.1/32`.
 
 On one node, with `combd dev` or `serve-apps`, the apps are your own, and
 nothing is checked.

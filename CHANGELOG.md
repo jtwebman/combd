@@ -27,6 +27,13 @@
   (`COMBD_FETCH_ALLOW`), checked after DNS and on every redirect. Capped in
   time, size, number, and rate. In `combd-sdk`: `fetch::Fetch`, and
   `examples/preview`.
+- Redis pools (`module = "combd:redis"`): the host keeps the connections and
+  the password, and `max` is for the whole fleet, as with Postgres. Single
+  commands, batches, `MULTI`, Lua, bytes, TLS, and a connection of your own
+  for `WATCH` and `BLPOP`. Commands that would change a shared connection or
+  the server are refused, and nothing that may have run is sent twice. In
+  `combd-sdk`: `redis`.
+- `COMBD_POOL_ALLOW` is the new name of `COMBD_PG_ALLOW`, which still works.
 - A wait an async handler drops is cancelled (`cancel_async`), where it held
   its request's place until it ran out.
 - WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed

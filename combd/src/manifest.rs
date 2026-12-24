@@ -172,6 +172,14 @@ fn schema(kind: &str) -> Option<&'static str> {
             statement_timeout_ms = { type = "int", min = 1, max = 3600000, default = 5000 }
             "#
         }
+        "combd:redis" => {
+            r#"
+            url = { type = "url" }
+            "connection.timeout_ms" = { type = "int", min = 1, max = 600000, default = 5000 }
+            "connection.retries" = { type = "int", min = 0, max = 10, default = 3 }
+            timeout_ms = { type = "int", min = 1, max = 3600000, default = 5000 }
+            "#
+        }
         // What each type takes, of the app's own processes.
         "combd:http" => {
             r#"
@@ -246,7 +254,7 @@ fn schema(kind: &str) -> Option<&'static str> {
 const TYPES: [&str; 4] = ["http", "ws", "durable", "pool"];
 
 /// Kinds a pool can hand out.
-const POOLABLE: [&str; 1] = ["combd:postgres"];
+const POOLABLE: [&str; 2] = ["combd:postgres", "combd:redis"];
 
 fn settings_of(kind: &str) -> BTreeMap<String, Spec> {
     let t: Json = toml::from_str(schema(kind).unwrap()).unwrap();
@@ -450,7 +458,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         let callers = names_of(&format!("{at}.callers"), callers_v, &mut errs);
         if *ty == "pool" {
             if !POOLABLE.contains(&module.as_str()) {
-                errs.push(format!("{at}.module {module:?}: a pool hands out a built-in kind (so far: combd:postgres)"));
+                errs.push(format!("{at}.module {module:?}: a pool hands out a built-in kind (combd:postgres, combd:redis)"));
                 continue;
             }
             if routes_v.is_some() {

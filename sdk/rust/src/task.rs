@@ -384,6 +384,13 @@ pub(crate) async fn ask_fetch(msg: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(Wait::new(move |req| host::fetch(req, &msg)).await)
 }
 
+/// A request on a pool that isn't SQL (`redis`): pooled, or on `on`'s own
+/// connection.
+pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
+    let handle = on.map_or(0, |s| s.handle());
+    ask(msg, None, move |req, m| host::pg_query(req, handle, m)).await
+}
+
 /// Ask another process, as [`crate::call`] does, letting other requests run
 /// while it answers.
 pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
@@ -510,6 +517,10 @@ pub mod pg {
         pub async fn query(&mut self, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
             let handle = self.handle;
             rows(&ask(statement(None, q, params), None, move |req, m| host::pg_query(req, handle, m)).await?)
+        }
+
+        pub(crate) fn handle(&self) -> u64 {
+            self.handle
         }
 
         /// Done with it, as dropping it is.

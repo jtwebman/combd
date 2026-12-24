@@ -142,14 +142,14 @@ a process it runs never gets them. On Linux it makes itself non-dumpable,
 so another process of the same user can't read its memory or its
 environment.
 
-In a fleet, a Postgres pool can't reach the node's own ports or the
+In a fleet, a Postgres or Redis pool can't reach the node's own ports or the
 cloud's metadata service ([Postgres](postgres.md#where-a-pool-may-connect)).
 
 ## The cells' own process
 
 Cells run in a process of their own, apart from the one that holds the
 keys. The node keeps TLS, routing, the bucket and its keys, the wire to
-other nodes, Postgres passwords, and sockets. The cells' process gets
+other nodes, Postgres and Redis passwords, and sockets. The cells' process gets
 requests and sends answers over Unix sockets, and holds only the
 objects' files. It starts with an empty environment. If a cell ever broke
 out of its sandbox, this is what it would be in.

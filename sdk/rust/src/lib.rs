@@ -27,6 +27,7 @@
 pub use serde_json::{json, Value};
 
 pub mod fetch;
+pub mod redis;
 pub mod stream;
 pub mod task;
 pub mod ws;
@@ -289,7 +290,7 @@ pub mod pg {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn raw(req: &str) -> Vec<u8> {
+    pub(crate) fn raw(req: &str) -> Vec<u8> {
         let n = unsafe { super::host::pg_query(0, req.as_ptr(), req.len() as u32) } as usize;
         let mut out = vec![0u8; n];
         let got = unsafe { super::host::pg_read(out.as_mut_ptr(), n as u32) } as usize;
@@ -298,7 +299,7 @@ pub mod pg {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn raw(_: &str) -> Vec<u8> {
+    pub(crate) fn raw(_: &str) -> Vec<u8> {
         unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
     }
 }
