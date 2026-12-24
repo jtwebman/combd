@@ -22,6 +22,16 @@ On the branch `0.2`, merged to `main` a finished piece at a time (a push to
 example, and a review. The first product to move gets nodes of
 its own.
 
+**How each piece is checked**
+- Before the code, a list of what can go wrong (a crash, a move, a repeat, a
+  reorder, hostile input, a full queue), and a test for each.
+- Proofs: a TLA+ spec for anything with ordering, ownership, or delivery,
+  with known-bad versions it must catch. The simulator runs the real code
+  against the same rules.
+- A fuzzer for every new parser or trust boundary, written with the piece.
+  The full `check.sh` runs them, for a release; `check.sh quick`, on every
+  push, doesn't.
+
 1. **Bytes and streams inside combd.** Bodies are text today, from the edge to the cell. Outbound calls and uploads both need this. Old modules keep working.
 2. **Outbound HTTP.** The node makes the call and the cell sleeps, as with Postgres. The manifest lists allowed hosts; private, loopback, and metadata addresses are refused after DNS and on every redirect. Caps on time, size, concurrency, and rate. `fetch` in the SDK.
    - **Many requests in one cell, in the SDK.** HTTP workers can already do this (event cells: one instance, 32 requests by default, each yielding while it waits), but only through the low-level calls. Wrap it as `async` handlers, with `fetch`, Postgres, Redis, timers, and `call` all awaitable.
