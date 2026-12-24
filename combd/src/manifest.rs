@@ -94,7 +94,8 @@ pub struct Manifest {
 /// A process: its kind, its settings (by dotted key), and who may reach it.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Process {
-    /// `combd:...` for a built-in kind, else the app's module `modules/<kind>.wasm`.
+    /// `combd:...` for a built-in kind (a pool's, or one of `builtin::KINDS`),
+    /// else the app's module `modules/<kind>.wasm`.
     pub kind: String,
     pub settings: BTreeMap<String, Json>,
     /// Who may reach it from the internet.
@@ -109,10 +110,10 @@ impl Process {
     /// Its table: `http`, `ws`, `durable`, or `pool` (a pool's connection).
     pub fn ty(&self) -> &'static str {
         let on = |k: &str| self.settings.get(k) == Some(&Json::Bool(true));
-        if self.kind.starts_with("combd:") {
-            "pool"
-        } else if on("durable") {
+        if on("durable") {
             "durable"
+        } else if self.kind.starts_with("combd:") {
+            "pool"
         } else if on("socket") {
             "ws"
         } else {
@@ -266,8 +267,19 @@ const TYPES: [&str; 4] = ["http", "ws", "durable", "pool"];
 const POOLABLE: [&str; 2] = ["combd:postgres", "combd:redis"];
 
 fn settings_of(kind: &str) -> BTreeMap<String, Spec> {
-    let t: Json = toml::from_str(schema(kind).unwrap()).unwrap();
-    t.as_object().unwrap().iter().map(|(k, v)| spec(Side::Setting, k, v).unwrap()).collect()
+    let read = |text: &str| -> BTreeMap<String, Spec> {
+        let t: Json = toml::from_str(text).unwrap();
+        t.as_object().unwrap().iter().map(|(k, v)| spec(Side::Setting, k, v).unwrap()).collect()
+    };
+    // An object combd ships: a durable object's, but for those about a
+    // module of the app's or requests from the internet, and its own.
+    if let Some(k) = crate::builtin::find(kind) {
+        let mut all = settings_of("combd:durable");
+        all.retain(|s, _| !["batch", "body_kb", "memory_kb"].contains(&s.as_str()));
+        all.extend(read(k.settings));
+        return all;
+    }
+    read(schema(kind).unwrap())
 }
 
 const FORMATS: [&str; 3] = ["toml", "yaml", "json"];
@@ -491,13 +503,22 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             pools.insert(pname.clone(), Pool { settings: theirs, owners: callers });
             continue;
         }
-        if !ident(&module) {
+        let builtin = crate::builtin::find(&module).filter(|_| *ty == "durable").is_some();
+        if builtin {
+            if routes_v.is_some() {
+                errs.push(format!("{at}.routes: {module} is reached by its callers, not routes"));
+            }
+            if fetch_v.is_some() {
+                errs.push(format!("{at}.fetch: {module} makes no HTTP requests"));
+            }
+        } else if !ident(&module) {
             errs.push(format!("{at}.module {module:?}: name one of the app's modules (modules/<module>.wasm)"));
             continue;
         } else if !has_module(&module) {
             errs.push(format!("{at}.module: no module modules/{module}.wasm"));
         }
-        check_settings(&at, &settings_of(&format!("combd:{ty}")), &flat, &names, &mut errs);
+        let takes = if builtin { module.clone() } else { format!("combd:{ty}") };
+        check_settings(&at, &settings_of(&takes), &flat, &names, &mut errs);
         let durable = *ty == "durable";
         if *ty == "ws" && routes_v.is_none() {
             errs.push(format!("{at}.routes: a ws process starts when a socket connects: give it a route"));
@@ -1062,8 +1083,13 @@ impl Manifest {
             .processes
             .iter()
             .map(|(n, p)| {
-                let kind = if p.kind.starts_with("combd:") { p.kind.as_str() } else { "combd:user" };
-                (n.clone(), Process { settings: fill(&format!("{}.{n}", p.ty()), kind, &p.settings, &mut errs), ..p.clone() })
+                let at = format!("{}.{n}", p.ty());
+                // One combd ships runs as the app's own do, with settings of its own too.
+                let mut settings = if p.ty() == "pool" { BTreeMap::new() } else { fill(&at, "combd:user", &p.settings, &mut errs) };
+                if p.kind.starts_with("combd:") {
+                    settings.extend(fill(&at, &p.kind, &p.settings, &mut errs));
+                }
+                (n.clone(), Process { settings, ..p.clone() })
             })
             .collect();
         let pools = self.pools.iter().map(|(n, p)| (n.clone(), Pool { settings: fill(&format!("pool.{n}"), "combd:pool", &p.settings, &mut errs), owners: p.owners.clone() })).collect();

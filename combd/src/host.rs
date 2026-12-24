@@ -57,6 +57,28 @@ pub struct HostState {
     pub stop: Option<Stop>,
 }
 
+/// What an object asks of its host with its request's writes: its cell by an
+/// import, one of combd's own directly (`builtin.rs`; not while it holds
+/// `db`'s lock).
+impl HostState {
+    pub fn set_alarm(&mut self, at: Option<i64>) -> Result<(), String> {
+        let db = self.db.as_ref().ok_or("alarm_set: this cell has no storage")?;
+        db.lock().unwrap().set_alarm(at).map_err(|e| format!("alarm_set: {e}"))?;
+        self.alarm_dirty = true;
+        Ok(())
+    }
+
+    /// Its id. `None`: too many wait.
+    pub fn send_durable(&self, msg: &[u8]) -> Result<Option<u64>, String> {
+        let db = self.db.as_ref().ok_or("send_durable: this cell has no storage: only an object can")?;
+        if msg.len() > crate::jobs::MAX_MSG {
+            return Err("send_durable: over 1 MB".into());
+        }
+        let due = crate::jobs::first_due(msg, now_ms())?;
+        db.lock().unwrap().job_add(msg, due).map_err(|e| format!("send_durable: {e}"))
+    }
+}
+
 /// When a CPU worker's job must end (`cpu.rs`).
 #[derive(Clone, Debug)]
 pub struct Stop {
@@ -243,15 +265,21 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             }
             0
         }
+        // The objects combd ships (`builtin.rs`): `builtin(config, config_len,
+        // req, req_len)` is the answer's length, for `sql_read`.
+        ("combd", "builtin") => {
+            let read = |p: u64, l: u64| mem.read(p as u32, l as u32).ok_or("builtin: bad pointer");
+            let (config, req) = (read(arg(0)?, arg(1)?)?, read(arg(2)?, arg(3)?)?);
+            st.sql_out = crate::builtin::run(st, &config, &req)?;
+            st.sql_out.len() as u64
+        }
         // Wall clock in ms, as coarse as the WASI clock.
         ("combd", "now_ms") => now_ms() as u64,
         // Alarms: `alarm_set(at_ms)` (0 or less clears it), `alarm_get()` (-1: none).
         // They change the object's storage, so they commit with the request.
         ("combd", "alarm_set") => {
-            let db = st.db.as_ref().ok_or("alarm_set: this cell has no storage")?;
             let at = arg(0)? as i64;
-            db.lock().unwrap().set_alarm((at > 0).then_some(at)).map_err(|e| format!("alarm_set: {e}"))?;
-            st.alarm_dirty = true;
+            st.set_alarm((at > 0).then_some(at))?;
             0
         }
         // `tick_every(ms)`: an object's beat, in memory: `TICK / <n>` every
@@ -349,14 +377,12 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // storage with this request's writes, and sent until it's answered
         // with a 2xx (`jobs.rs`). Its id is the result; 0: too many wait.
         ("combd", "send_durable") => {
-            let db = st.db.as_ref().ok_or("send_durable: this cell has no storage: only an object can")?;
             let len = arg(1)?;
             if len > crate::jobs::MAX_MSG as u64 {
                 return Err("send_durable: over 1 MB".into());
             }
             let msg = mem.read(arg(0)? as u32, len as u32).ok_or("send_durable: bad pointer")?;
-            let due = crate::jobs::first_due(&msg, now_ms())?;
-            db.lock().unwrap().job_add(&msg, due).map_err(|e| format!("send_durable: {e}"))?.unwrap_or(0)
+            st.send_durable(&msg)?.unwrap_or(0)
         }
         ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call" | "fetch")) => {
             if !st.can_park {

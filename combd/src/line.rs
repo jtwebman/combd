@@ -1104,8 +1104,9 @@ impl<'a> Rd<'a> {
     }
     fn proc(&mut self) -> Option<Proc> {
         Some(Proc {
-            // Not sent: the node checks it, not the cells.
+            // Not sent: the node checks these, not the cells.
             fetch: vec![],
+            builtin: None,
             name: self.str()?,
             retired: self.bool()?,
             tenant: self.usize()?,
@@ -1217,6 +1218,7 @@ mod tests {
             callers: vec![1],
             owns: vec!["main".into()],
             fetch: vec![],
+            builtin: None,
         };
         ForCells {
             from: 0,

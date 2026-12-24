@@ -2976,6 +2976,7 @@ pub fn check<E: Engine>(eng: &E, progs: &Progs<E::Program>, app: &App) -> Result
         if p.cpu.is_some() && eng.spawn(&code.progs[p.prog])?.has_export("on_request") {
             return Err(format!("{}/{}: cpu = true is for a module with `handle`: this one (`on_request`, combd-sdk's cell_async!) takes many requests at once, on an event loop", app.tenants[p.tenant].key(), p.name));
         }
+        crate::builtin::check(&app.progs[p.prog].wasm).map_err(|e| format!("{}/{}: {e}", app.tenants[p.tenant].key(), p.name))?;
         if let Some(pages) = p.memory_pages {
             let mut vm = eng.spawn(&code.progs[p.prog])?;
             vm.cap_memory(pages).map_err(|e| format!("{}/{}: {e}", app.tenants[p.tenant].key(), p.name))?;
