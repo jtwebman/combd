@@ -391,11 +391,13 @@ pub struct Limits {
     pub rate: u32,
     /// Bytes of bodies held at once, all apps together. One may have half.
     pub bytes: usize,
+    /// HTTPS only by post-quantum key exchange (`COMBD_TLS_PQ=fetch`).
+    pub pq: bool,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { per_app: 64, per_node: 256, rate: 100, bytes: 64 << 20 }
+        Limits { per_app: 64, per_node: 256, rate: 100, bytes: 64 << 20, pq: false }
     }
 }
 
@@ -465,7 +467,7 @@ impl Fetcher {
     pub fn from_env() -> Fetcher {
         let n = |k: &str, or: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
         let d = Limits::default();
-        let limits = Limits { per_app: n("COMBD_FETCH_PER_APP", d.per_app), per_node: n("COMBD_FETCH_MAX", d.per_node), rate: n("COMBD_FETCH_RATE", d.rate as usize) as u32, bytes: n("COMBD_FETCH_MB", d.bytes >> 20) << 20 };
+        let limits = Limits { per_app: n("COMBD_FETCH_PER_APP", d.per_app), per_node: n("COMBD_FETCH_MAX", d.per_node), rate: n("COMBD_FETCH_RATE", d.rate as usize) as u32, bytes: n("COMBD_FETCH_MB", d.bytes >> 20) << 20, pq: crate::tls::pq().fetch };
         Fetcher::new(&std::env::var("COMBD_FETCH_ALLOW").unwrap_or_default(), limits)
     }
 
@@ -484,7 +486,8 @@ impl Fetcher {
                 got
             })
             .collect();
-        Fetcher { owner, limits, used: Mutex::default(), tls: crate::s3::tls_config() }
+        let tls = if limits.pq { Arc::new(crate::tls::client(true).with_root_certificates(crate::s3::roots()).with_no_client_auth()) } else { crate::s3::tls_config() };
+        Fetcher { owner, limits, used: Mutex::default(), tls }
     }
 
     fn slot(self: &Arc<Self>, app: &str) -> Result<Slot, Failed> {

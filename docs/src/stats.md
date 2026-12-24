@@ -65,6 +65,8 @@ curl -s https://n0.arena.combd.dev/_combd/stats
 |---|---|
 | `conns_open` | Connections open now. |
 | `conns_refused` | Connections accepted, then refused for being full or over `COMBD_MAX_CONNS`. |
+| `tls_handshakes` | TLS handshakes done on the main port. |
+| `tls_pq` | Those with [post-quantum key exchange](fleet.md#post-quantum-key-exchange). |
 | `tcp_refusing` | 1 while the node is full and not listening. |
 | `accept_failed` | Connections `accept` failed on, out of files. |
 | `memory_used` | The node's memory, by its own count. With a cgroup, what the cgroup is charged, less file cache it would give back. |

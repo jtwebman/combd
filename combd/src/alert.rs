@@ -214,9 +214,8 @@ fn cert_ends(url: &str, roots: Arc<RootCertStore>, t: Duration) -> Result<Option
         return Ok(None);
     }
     let e = |e: &dyn std::fmt::Display| format!("{url}: {e}");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone()).build().map_err(|x| e(&x))?;
-    let cfg = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|x| e(&x))?.with_root_certificates(roots).with_no_client_auth();
+    let verifier = WebPkiServerVerifier::builder_with_provider(roots.clone(), crate::tls::provider(false)).build().map_err(|x| e(&x))?;
+    let cfg = crate::tls::client(false).with_root_certificates(roots).with_no_client_auth();
     let name = ServerName::try_from(host.to_string()).map_err(|x| e(&x))?;
     let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name.clone()).map_err(|x| e(&x))?;
     while conn.is_handshaking() {
@@ -512,7 +511,7 @@ mod tests {
         let leaf = leaf.signed_by(&key, &mid, &mid_key).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(root.der().clone()).unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let cfg = rustls::ServerConfig::builder_with_provider(crate::tls::provider(false))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

@@ -188,6 +188,8 @@ pub struct Config {
     /// `COMBD_TLS_KEY`, PEM files; reloaded when the certificate's file
     /// changes). `None`: plain HTTP, as behind a proxy.
     pub tls: Option<(PathBuf, PathBuf)>,
+    /// Only clients with post-quantum key exchange (`COMBD_TLS_PQ=edge`).
+    pub tls_pq: bool,
     /// A port that only redirects to HTTPS (`COMBD_REDIRECT_PORT`, 80).
     pub redirect_port: Option<u16>,
     pub limits: Limits,
@@ -345,6 +347,7 @@ impl Config {
             max_conns: num("COMBD_MAX_CONNS", 200_000) as u64,
             max_awake: num("COMBD_MAX_AWAKE", 1000).max(1),
             tls: std::env::var("COMBD_TLS_CERT").ok().zip(std::env::var("COMBD_TLS_KEY").ok()).map(|(c, k)| (PathBuf::from(c), PathBuf::from(k))),
+            tls_pq: crate::tls::pq().edge,
             redirect_port: std::env::var("COMBD_REDIRECT_PORT").ok().and_then(|p| p.parse().ok()),
             builds: None,
             cells_child: !cfg!(test) && std::env::var("COMBD_CELLS").map_or(true, |v| v != "threads"),
@@ -386,6 +389,9 @@ struct Stats {
     /// ones `accept` failed on (out of files).
     conns_open: AtomicU64,
     conns_refused: AtomicU64,
+    /// TLS handshakes done, and those with post-quantum key exchange.
+    tls_handshakes: AtomicU64,
+    tls_pq: AtomicU64,
     accept_failed: AtomicU64,
     /// 1 while the node is full and not listening (refused at TCP).
     tcp_refusing: AtomicU64,
@@ -1486,7 +1492,7 @@ pub(crate) fn serve_linked(live: &Live, port: u16, mut cfg: Config, link: Option
     // This machine itself, always: its checks get in while the node is full.
     let local = listen(LOOPBACK, port).unwrap_or_else(|e| panic!("listen on 127.0.0.1:{port}: {e}"));
     let redirect = cfg.redirect_port.map(|p| listen(ANY, p).unwrap_or_else(|e| panic!("listen on :{p}: {e}")));
-    let tls = cfg.tls.as_ref().map(|(cert, key)| load_tls(cert, key).unwrap_or_else(|e| panic!("TLS: {e}")));
+    let tls = cfg.tls.as_ref().map(|(cert, key)| load_tls(cert, key, cfg.tls_pq).unwrap_or_else(|e| panic!("TLS: {e}")));
     let how = if tls.is_some() { "HTTPS" } else { "HTTP" };
     let also = cfg.redirect_port.map_or(String::new(), |p| format!(" (and :{p}, to HTTPS)"));
     println!("combd     listening on :{port} ({how}){also} with {} event loop(s), data in {}", cfg.threads, cfg.data.display());
@@ -2021,7 +2027,7 @@ impl Loop<'_> {
                             c.peer_done |= drop_reads(&mut c.s);
                         } else if c.flow.is_some() {
                             c.unread |= ev.is_some_and(|e| e.is_readable());
-                        } else if ev.is_some_and(|e| e.is_readable()) && read_all(c, &self.sh.cfg.limits) {
+                        } else if ev.is_some_and(|e| e.is_readable()) && read_all(c, &self.sh.cfg.limits, &self.sh.stats) {
                             // The peer is done sending (or past a limit): answer
                             // what's buffered, then close.
                             c.close_after = true;
@@ -2683,7 +2689,7 @@ impl Loop<'_> {
     fn stats_page(&self, c: &cells::Counts) -> String {
         let s = &self.sh.stats;
         let body = format!(
-            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cells_restarts\":{}}}",
+            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cells_restarts\":{}}}",
             c.objects_live,
             c.objects_opened,
             c.evictions + s.evictions.load(Relaxed),
@@ -2720,6 +2726,8 @@ impl Loop<'_> {
             combd_mem::heap_in_use(),
             s.conns_open.load(Relaxed),
             s.conns_refused.load(Relaxed),
+            s.tls_handshakes.load(Relaxed),
+            s.tls_pq.load(Relaxed),
             s.tcp_refusing.load(Relaxed),
             s.disk_low.load(Relaxed),
             s.accept_failed.load(Relaxed),
@@ -2969,7 +2977,7 @@ impl Loop<'_> {
         if cur.as_ref().is_some_and(|(_, t)| *t == changed) {
             return;
         }
-        match load_tls(cert, key) {
+        match load_tls(cert, key, self.sh.cfg.tls_pq) {
             Ok(t) => {
                 println!("combd     TLS: a new certificate from {}", cert.display());
                 *cur = Some(t);
@@ -3488,7 +3496,7 @@ impl Loop<'_> {
             return Ok(());
         }
         // What a stream left in the socket.
-        if c.unread && read_all(c, &self.sh.cfg.limits) {
+        if c.unread && read_all(c, &self.sh.cfg.limits, &self.sh.stats) {
             c.close_after = true;
         }
         if c.redirect {
@@ -4570,13 +4578,17 @@ fn parse_from(rbuf: &mut Vec<u8>, close_after: &mut bool, asked: &mut edge::Aske
 }
 
 /// Read until the socket would block. Returns true if the peer closed.
-fn read_all(c: &mut Conn, lim: &Limits) -> bool {
+fn read_all(c: &mut Conn, lim: &Limits, stats: &Stats) -> bool {
     let limit = if c.ws.is_some() { 4 * lim.max_ws_message } else { lim.max_header_bytes + lim.max_body };
     let was_empty = c.rbuf.is_empty();
     let end = match c.tls.as_mut() {
         Some(tls) => tls.read(&mut c.s, &mut c.rbuf, limit),
         None => read_plain(&mut c.s, &mut c.rbuf, limit),
     };
+    if let Some(pq) = c.tls.as_mut().and_then(|t| t.shook()) {
+        stats.tls_handshakes.fetch_add(1, Relaxed);
+        stats.tls_pq.fetch_add(pq as u64, Relaxed);
+    }
     c.peer_done |= end == Some(true);
     c.unread = end == Some(false);
     let gone = end.is_some();
@@ -4692,13 +4704,11 @@ fn listen(ip: [u8; 4], port: u16) -> std::io::Result<std::net::TcpListener> {
 
 /// The certificate chain and key, as a TLS server for HTTP/1.1, and when
 /// the certificate's file last changed.
-fn load_tls(cert: &std::path::Path, key: &std::path::Path) -> Result<(Arc<rustls::ServerConfig>, std::time::SystemTime), String> {
+fn load_tls(cert: &std::path::Path, key: &std::path::Path, pq: bool) -> Result<(Arc<rustls::ServerConfig>, std::time::SystemTime), String> {
     use rustls::pki_types::pem::PemObject;
     let chain: Vec<rustls::pki_types::CertificateDer> = rustls::pki_types::CertificateDer::pem_file_iter(cert).and_then(|i| i.collect()).map_err(|e| format!("{}: {e}", cert.display()))?;
     let k = rustls::pki_types::PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
-    let mut c = rustls::ServerConfig::builder_with_provider(crate::wire::provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
+    let mut c = crate::tls::server(pq)
         .with_no_client_auth()
         .with_single_cert(chain, k)
         .map_err(|e| format!("{}: {e}", cert.display()))?;

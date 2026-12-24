@@ -122,7 +122,9 @@ match the SHA-256 in that note
 The wire is mutual TLS. Each node has a certificate for `node<N>.combd`
 from the fleet's CA. A node takes a connection only from a client with a
 certificate from that CA, and checks the node it dials against its exact
-name. Without certificates, a node refuses to join a fleet, unless
+name. TLS keys are agreed with post-quantum key exchange wherever the other end
+has it ([how to insist](fleet.md#post-quantum-key-exchange)).
+Without certificates, a node refuses to join a fleet, unless
 `COMBD_WIRE_INSECURE=1` asks for plain TCP.
 
 A peer's catalog push is only news. A node reads the bucket for the

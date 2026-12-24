@@ -46,16 +46,18 @@ rusqlite = { version = "0.42", features = ["bundled", "hooks", "limits"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 # The wire between nodes: mTLS, and certificates for a fleet.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs has X25519MLKEM768 (post-quantum), and is the one crypto library
+# in the tree: with a second (ring), rustls couldn't tell which to use.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The bucket client: SigV4 signing, and Mozilla's root certificates for
 # HTTPS buckets (S3, R2).
 sha2 = "0.10"
 webpki-roots = "1"
 hmac = "0.12"
-# Secrets: AES-256-GCM (rustls already brings it).
-ring = "0.17"
+# Secrets: AES-256-GCM, and builders' signatures (rustls already brings it).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 wasmtime = { version = ">=40, <51", optional = true, default-features = false, features = ["cranelift", "runtime", "async", "std", "pooling-allocator"] }
 # Random valid Wasm modules for differential fuzzing, the same wasm-tools
 # release as wasmparser.
@@ -68,7 +70,7 @@ postgres = { version = "0.19", features = ["with-serde_json-1"] }
 # out with the next statement, one round trip (the versions postgres uses).
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 # `sslmode=require`: the pool's connections over TLS (rustls, as the rest).
-tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
 # An app's manifest: combd.toml, combd.yaml, or combd.json.
 toml = "1"

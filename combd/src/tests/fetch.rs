@@ -347,7 +347,7 @@ fn a_slow_server_is_cut_off() {
 /// Each cap says so, is one app's where it should be, and is given back.
 #[test]
 fn one_app_cant_use_it_all_up() {
-    let f = Arc::new(Fetcher::new("", Limits { per_app: 2, per_node: 3, rate: 0, bytes: 1000 }));
+    let f = Arc::new(Fetcher::new("", Limits { per_app: 2, per_node: 3, rate: 0, bytes: 1000, pq: false }));
     let (a, b) = (f.slot("a").unwrap(), f.slot("a").unwrap());
     assert_eq!(f.slot("a").err().unwrap().kind, "busy");
     let c = f.slot("b").unwrap();
@@ -371,8 +371,8 @@ fn one_app_cant_use_it_all_up() {
 fn tls_is_checked() {
     let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::try_from(made.key_pair.serialize_der()).unwrap();
-    let ring = || Arc::new(rustls::crypto::ring::default_provider());
-    let conf = Arc::new(rustls::ServerConfig::builder_with_provider(ring()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap());
+    let lib = || crate::tls::provider(false);
+    let conf = Arc::new(rustls::ServerConfig::builder_with_provider(lib()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap());
     let serve = |bye: bool| {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -394,7 +394,7 @@ fn tls_is_checked() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(made.cert.der().clone()).unwrap();
     let mut f = Fetcher::new("127.0.0.0/8", Limits::default());
-    f.tls = Arc::new(rustls::ClientConfig::builder_with_provider(ring()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth());
+    f.tls = Arc::new(rustls::ClientConfig::builder_with_provider(lib()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth());
     let f = Arc::new(f);
     let (r, body) = send(&f, LOCAL, json!({ "url": serve(true) }), b"");
     assert_eq!((&r["status"], &body[..]), (&json!(200), &b"half"[..]), "{r}");

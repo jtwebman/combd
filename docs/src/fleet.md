@@ -266,6 +266,28 @@ then the certificate. With a public certificate on the node,
 `combd deploy` needs only a token
 ([Deploying](deploying.md#reaching-the-node)).
 
+### Post-quantum key exchange
+
+Traffic recorded today could be read later by a quantum computer, if its
+keys were agreed the old way. So combd asks for X25519MLKEM768 first
+everywhere it uses TLS: for clients, between nodes, and for the bucket,
+Postgres, Redis, and apps' own HTTP requests. Current browsers have it. The
+other end that doesn't still gets X25519.
+
+To refuse those, name where in `COMBD_TLS_PQ`:
+
+| | Refused |
+|---|---|
+| `edge` | Clients of the main port without it, and all of TLS 1.2. |
+| `wire` | Nodes without it. Set it once every node runs 0.2. |
+| `fetch` | Servers without it, when an app's HTTP request goes there. |
+
+`COMBD_TLS_PQ=edge,wire` sets two. Before `edge`, compare `tls_pq` with
+`tls_handshakes` in [the stats](stats.md): the difference is who would be
+refused. A node won't start with a name it doesn't know. Certificates are
+still signed the old way, since no public authority signs any other: that
+can't be broken after the fact, only from the day such a computer exists.
+
 ## Placement
 
 In a fleet, each durable process says where its objects live, with
@@ -408,6 +430,7 @@ otherwise.
 | `COMBD_MAX_WS_MESSAGE` | 1 MiB | A WebSocket message. Past it, close 1009. |
 | `COMBD_READ_TIMEOUT_MS` | 30000 | A request must arrive within this, and a new connection start one. Past it, 408. |
 | `COMBD_KEEPALIVE_MS` | 75000 | A kept connection with nothing to do. |
+| `COMBD_TLS_PQ` | none | Where [post-quantum key exchange](#post-quantum-key-exchange) is a must: `edge`, `wire`, `fetch`. |
 | `COMBD_TLS_HANDSHAKE_MS` | 10000 | A TLS handshake. |
 | `COMBD_CPU_LIMIT_TICKS` | 100000000 | Loop iterations one call of a compiled cell may run before it's killed, about 100 ms of tight loop. |
 | `COMBD_EV_MAX` | 32 | Requests per event-cell instance, for a node with no manifest. With a manifest, `max_concurrent` sets it. |

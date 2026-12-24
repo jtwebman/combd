@@ -69,7 +69,7 @@ impl Static {
         let mut files = HashMap::new();
         for n in names {
             let body = all.remove(&n).unwrap();
-            let hash = ring::digest::digest(&ring::digest::SHA256, &body).as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
+            let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body).as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect();
             let (br, gz) = (all.remove(&format!("{n}.br")), all.remove(&format!("{n}.gz")));
             files.insert(n.clone(), File { body, br, gz, hash, ctype: ctype(&n) });
         }

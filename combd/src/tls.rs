@@ -22,6 +22,66 @@ const OUT_MAX: usize = 64 << 10;
 /// Plaintext encrypted at a time (a TLS record holds 16 KB).
 const CHUNK: usize = 16 << 10;
 
+/// Which connections must have a key exchange that a quantum computer can't
+/// undo later (X25519MLKEM768, in TLS 1.3): `COMBD_TLS_PQ`, a list of `edge`,
+/// `wire`, and `fetch`. Everywhere else it's asked for first, and one that
+/// can't still gets X25519.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Pq {
+    pub edge: bool,
+    pub wire: bool,
+    pub fetch: bool,
+}
+
+impl Pq {
+    fn parse(s: &str) -> Result<Pq, String> {
+        let mut p = Pq::default();
+        for at in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            match at {
+                "edge" => p.edge = true,
+                "wire" => p.wire = true,
+                "fetch" => p.fetch = true,
+                _ => return Err(format!("COMBD_TLS_PQ: {at:?}: want edge, wire, or fetch, with commas between")),
+            }
+        }
+        Ok(p)
+    }
+}
+
+/// As the environment says. One it can't read stops the node: it must never
+/// take less than was asked for.
+pub fn pq() -> Pq {
+    static P: std::sync::OnceLock<Pq> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        Pq::parse(&std::env::var("COMBD_TLS_PQ").unwrap_or_default()).unwrap_or_else(|e| {
+            eprintln!("combd     {e}");
+            std::process::exit(1)
+        })
+    })
+}
+
+pub fn provider(pq: bool) -> Arc<rustls::crypto::CryptoProvider> {
+    let mut p = rustls::crypto::aws_lc_rs::default_provider();
+    if pq {
+        p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    }
+    Arc::new(p)
+}
+
+fn versions(pq: bool) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    // (1.2 has no such exchange.)
+    static ONLY_13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+    if pq { &ONLY_13 } else { rustls::DEFAULT_VERSIONS }
+}
+
+pub fn server(pq: bool) -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(provider(pq)).with_protocol_versions(versions(pq)).expect("TLS versions")
+}
+
+pub fn client(pq: bool) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(provider(pq)).with_protocol_versions(versions(pq)).expect("TLS versions")
+}
+
 pub struct Tls {
     conn: UnbufferedServerConnection,
     /// Encrypted bytes from the socket, not processed yet.
@@ -30,15 +90,26 @@ pub struct Tls {
     outgoing: Vec<u8>,
     /// The client sent close_notify: it's done sending.
     peer_closed: bool,
+    /// Its handshake has been told of (`shook`).
+    told: bool,
 }
 
 impl Tls {
     pub fn new(cfg: Arc<rustls::ServerConfig>) -> Result<Tls, rustls::Error> {
-        Ok(Tls { conn: UnbufferedServerConnection::new(cfg)?, incoming: Vec::new(), outgoing: Vec::new(), peer_closed: false })
+        Ok(Tls { conn: UnbufferedServerConnection::new(cfg)?, incoming: Vec::new(), outgoing: Vec::new(), peer_closed: false, told: false })
     }
 
     pub fn is_handshaking(&self) -> bool {
         self.conn.is_handshaking()
+    }
+
+    /// Once, when its handshake is over: was the key exchange post-quantum?
+    pub fn shook(&mut self) -> Option<bool> {
+        if self.told || self.conn.is_handshaking() {
+            return None;
+        }
+        self.told = true;
+        Some(self.conn.negotiated_key_exchange_group().is_some_and(|g| g.name() == rustls::NamedGroup::X25519MLKEM768))
     }
 
     /// Encrypted bytes still to go out (the handshake writes before any answer).
@@ -191,5 +262,21 @@ impl Tls {
             self.incoming = Vec::new();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setting_it_cant_read_is_an_error() {
+        let p = |edge, wire, fetch| Ok(Pq { edge, wire, fetch });
+        assert_eq!(Pq::parse(""), p(false, false, false));
+        assert_eq!(Pq::parse("edge"), p(true, false, false));
+        assert_eq!(Pq::parse(" fetch, wire,"), p(false, true, true));
+        for bad in ["1", "Edge", "edge wire", "edge,wires", "require"] {
+            assert!(Pq::parse(bad).is_err(), "{bad}");
+        }
     }
 }

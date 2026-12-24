@@ -13,8 +13,8 @@
 //! bucket and every node's copy on disk only ever hold these.
 
 use crate::catalog::State;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -134,6 +134,17 @@ pub fn open_all(master: Option<&Key>, state: &State, org: &str, app: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A secret sealed by 0.1 (with `ring`).
+    #[test]
+    fn secrets_from_before_still_open() {
+        let c = "54e0e5f8db94e103d942b951888d8a9495705ee08a0607dfef10cb687762";
+        let c: Vec<u8> = (0..c.len()).step_by(2).map(|i| u8::from_str_radix(&c[i..i + 2], 16).unwrap()).collect();
+        let sealed = [vec![9; NONCE_LEN], c].concat();
+        let k = Key::new(&[7; 32]);
+        assert_eq!(k.open(&sealed, "acme/app#secret/A").as_deref(), Some(&b"sealed by ring"[..]));
+        assert_eq!(k.open(&sealed, "acme/app#secret/B"), None);
+    }
 
     #[test]
     fn sealed_secrets_open_only_where_they_belong() {

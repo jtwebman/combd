@@ -60,7 +60,7 @@ pub struct Tls {
 }
 
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider(false)
 }
 
 pub fn server_name(n: Node) -> String {
@@ -69,6 +69,11 @@ pub fn server_name(n: Node) -> String {
 
 /// This node's TLS setup, from `dir`: `ca.pem`, `node<N>.pem`, `node<N>.key`.
 pub fn load_tls(dir: &Path, node: Node) -> Result<Tls, String> {
+    load_tls_with(dir, node, crate::tls::pq().wire)
+}
+
+/// `pq`: only post-quantum key exchange (`tls::Pq`).
+fn load_tls_with(dir: &Path, node: Node, pq: bool) -> Result<Tls, String> {
     let e = |what: &str, x: &dyn std::fmt::Display| format!("{what}: {x}");
     let ca: Vec<CertificateDer> = CertificateDer::pem_file_iter(dir.join("ca.pem")).map_err(|x| e("ca.pem", &x))?.collect::<Result<_, _>>().map_err(|x| e("ca.pem", &x))?;
     let mut roots = rustls::RootCertStore::empty();
@@ -80,15 +85,11 @@ pub fn load_tls(dir: &Path, node: Node) -> Result<Tls, String> {
     let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(&cert_file).map_err(|x| e("node cert", &x))?.collect::<Result<_, _>>().map_err(|x| e("node cert", &x))?;
     let key = || PrivateKeyDer::from_pem_file(dir.join(format!("node{node}.key"))).map_err(|x| e("node key", &x));
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider()).build().map_err(|x| e("client verifier", &x))?;
-    let server = rustls::ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|x| e("tls", &x))?
+    let server = crate::tls::server(pq)
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs.clone(), key()?)
         .map_err(|x| e("server cert", &x))?;
-    let client = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|x| e("tls", &x))?
+    let client = crate::tls::client(pq)
         .with_root_certificates(roots)
         .with_client_auth_cert(certs, key()?)
         .map_err(|x| e("client cert", &x))?;
@@ -661,6 +662,29 @@ mod tests {
         assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap(), (12, Reply::new(200, format!("room:{big}"))));
         a.send(1, Frame::Peer { id: 10, call: PeerCall::Fence { obj: 1, epoch: 2 } }, 0);
         assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap(), (10, Reply::new(200, "peer")));
+
+        {
+            // The other end can't do post-quantum, and this one insists: nothing
+            // gets through. Two that insist talk.
+            let port = crate::tests::free_ports(4);
+            for (at, plain, status) in [(0, true, 503), (2, false, 200)] {
+                let peers: HashMap<Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", port[at + n as usize]))).collect();
+                let mut other = load_tls_with(&dir.0.join("fleet"), 1, true).unwrap();
+                if plain {
+                    let mut c = (*load_tls_with(&dir.0.join("fleet"), 1, false).unwrap().server).clone();
+                    let mut p = (**c.crypto_provider()).clone();
+                    p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+                    // (A config's provider can't be changed once it's made.)
+                    let (certs, key) = (CertificateDer::pem_file_iter(dir.0.join("fleet/node1.pem")).unwrap().map(Result::unwrap).collect(), PrivateKeyDer::from_pem_file(dir.0.join("fleet/node1.key")).unwrap());
+                    c = rustls::ServerConfig::builder_with_provider(Arc::new(p)).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap();
+                    other.server = Arc::new(c);
+                }
+                let (a, ra) = hub(port[at], &peers, Some(load_tls_with(&dir.0.join("fleet"), 0, true).unwrap()));
+                let (_b, _rb) = hub(port[at + 1], &peers, Some(other));
+                a.send(1, Frame::Forward { id: 9, name: "room".into(), req: "do GET /".into() }, 0);
+                assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap().1.status, status, "plain: {plain}");
+            }
+        }
 
         // A node with a certificate from another CA gets nothing through.
         let (x, rx) = hub(port[2], &peers, Some(load_tls(&dir.0.join("other"), 0).unwrap()));

@@ -156,3 +156,51 @@ fn a_route_caps_its_bodies() {
     let big = "x".repeat(5000);
     assert_eq!(ask(&mut dial(port), "POST /takes HTTP/1.1\r\ncontent-length: 5000", &big).0, 200, "the others take what the node does");
 }
+
+/// Post-quantum key exchange with clients that have it, and X25519 or TLS 1.2
+/// for those that don't, unless the node insists. (A hello with it is two
+/// packets long.)
+#[test]
+fn post_quantum_first_and_only_if_it_must() {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519;
+    use rustls::pki_types::pem::PemObject;
+    let certs = store::tempdir::Dir::new();
+    wire::make_certs(&certs.0, 1).unwrap();
+    for must in [false, true] {
+        let eng = interp::Interp { max_pages: 16384 };
+        let a = app::App::single(&guest(true), 4);
+        let dir = store::tempdir::Dir::new();
+        let tls = Some((certs.0.join("node0.pem"), certs.0.join("node0.key")));
+        let (port, _x, _y) = server_app(eng, http::Config { tls, tls_pq: must, ..cfg(&dir.0, 1) }, move |_| a);
+        let ask = |groups: Option<Vec<&'static dyn rustls::crypto::SupportedKxGroup>>, v: &[&'static rustls::SupportedProtocolVersion]| {
+            let mut p = (*tls::provider(false)).clone();
+            p.kx_groups = groups.unwrap_or(p.kx_groups);
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(rustls::pki_types::CertificateDer::from_pem_file(certs.0.join("ca.pem")).unwrap()).unwrap();
+            let c = rustls::ClientConfig::builder_with_provider(Arc::new(p)).with_protocol_versions(v).unwrap().with_root_certificates(roots).with_no_client_auth();
+            let mut s = rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(c), "node0.combd".try_into().unwrap()).unwrap(), dial(port));
+            s.write_all(b"GET /x HTTP/1.1\r\nhost: x\r\n\r\n").ok()?;
+            let mut got = [0; 12];
+            s.read_exact(&mut got).ok()?;
+            assert_eq!(&got, b"HTTP/1.1 200");
+            Some(s.conn.negotiated_key_exchange_group().unwrap().name())
+        };
+        use rustls::version::{TLS12, TLS13};
+        use rustls::NamedGroup;
+        assert_eq!(ask(None, &[&TLS13]), Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(ask(None, &[&TLS12, &TLS13]), Some(NamedGroup::X25519MLKEM768));
+        let old = (!must).then_some(NamedGroup::X25519);
+        assert_eq!(ask(Some(vec![X25519]), &[&TLS13]), old, "must: {must}");
+        assert_eq!(ask(None, &[&TLS12]), old, "must: {must}");
+        let stats: serde_json::Value = {
+            // (Plain HTTP isn't spoken here: over TLS again.)
+            let ca = wire::admin_client(&certs.0.join("ca.pem")).unwrap();
+            let mut s = rustls::StreamOwned::new(rustls::ClientConnection::new(ca, "node0.combd".try_into().unwrap()).unwrap(), dial(port));
+            s.write_all(b"GET /_combd/stats HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        assert_eq!((stats["tls_handshakes"].as_u64(), stats["tls_pq"].as_u64()), if must { (Some(3), Some(3)) } else { (Some(5), Some(3)) });
+    }
+}

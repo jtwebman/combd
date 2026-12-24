@@ -33,7 +33,7 @@
 //! module, its pin, and its CPU: one can't be passed off as another.
 
 use crate::s3::{Cond, S3};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -54,7 +54,7 @@ pub fn pin_id(pin: &str) -> String {
 /// get its build. (`combd_aot::hash`, 64-bit FNV, only checks a build is of
 /// the module it was asked for, after the signature.)
 pub fn module_id(wasm: &[u8]) -> String {
-    hex(&ring::digest::digest(&ring::digest::SHA256, wasm).as_ref()[..16])
+    hex(&aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, wasm).as_ref()[..16])
 }
 
 /// This machine's CPU, as a build is made for: x86-64 at a feature level,
@@ -107,7 +107,7 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 /// A new builder key into `file` (PKCS#8): its public half, for the
 /// cluster's `COMBD_BUILDER_KEYS`.
 pub fn new_key(file: &Path) -> Result<String, String> {
-    let rng = ring::rand::SystemRandom::new();
+    let rng = aws_lc_rs::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| "no key")?;
     let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).map_err(|_| "bad key")?;
     std::fs::write(file, pkcs8.as_ref()).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -594,6 +594,20 @@ pub fn load_key(file: &Path) -> Result<Ed25519KeyPair, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys and signatures made by 0.1 (with `ring`). A test's key, nobody's.
+    #[test]
+    fn keys_from_before_still_sign_and_verify() {
+        let hx = |s: &str| unhex(s).unwrap();
+        let k = Ed25519KeyPair::from_pkcs8(&hx("3051020101300506032b657004220420dcd2474a3fd960cba8d7f6e083b60887fbdb74143ccdfc0bf1440c88e6dc1669812100945a2b9301d716ba4c9f52984cbbafb54986814ca492cbc308068a81678402f8")).unwrap();
+        let sig = hx("de8efad5c815a3b02344a2fd6b2d2f373eadb519ea023278a77a3623776235dfc3c33f148c96304fd4131efc88da3a9759cd85fce63d16a197a5bd536a10620f");
+        assert_eq!(hex(k.public_key().as_ref()), "945a2b9301d716ba4c9f52984cbbafb54986814ca492cbc308068a81678402f8");
+        assert_eq!(k.sign(b"made by ring").as_ref(), sig, "the same signature (0.1 nodes check it)");
+        UnparsedPublicKey::new(&ED25519, k.public_key().as_ref()).verify(b"made by ring", &sig).unwrap();
+        // And a new key is in the form 0.1 reads: PKCS#8, version 2.
+        let new = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
+        assert_eq!((new.as_ref().len(), &new.as_ref()[..16]), (83, &hx("3051020101300506032b657004220420dcd2474a3fd960cba8d7f6e083b60887fbdb74143ccdfc0bf1440c88e6dc1669812100945a2b9301d716ba4c9f52984cbbafb54986814ca492cbc308068a81678402f8")[..16]));
+    }
 
     /// A signature covers the build, its module, pin, and CPU: change any
     /// and it no longer verifies.

@@ -55,7 +55,7 @@ const IO: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
 pub fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
     static C: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let c = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("TLS versions").with_root_certificates(roots()).with_no_client_auth();
+        let c = crate::tls::client(false).with_root_certificates(roots()).with_no_client_auth();
         std::sync::Arc::new(c)
     })
     .clone()

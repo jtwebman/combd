@@ -2635,6 +2635,7 @@ mod tests {
             memory_budget: None,
             max_conns: u64::MAX,
             tls: None,
+            tls_pq: false,
             redirect_port: None,
             limits: http::Limits::default(),
             builds: None,
@@ -3693,7 +3694,7 @@ mod tests {
             dir.0.join("stranger.key")
         })
         .unwrap();
-        let ask = |k: &ring::signature::Ed25519KeyPair, path: &str, body: &[u8]| admin::request_as(&url, None, &builds::sign_request(k, "POST", path, body), "POST", path, body).unwrap().0;
+        let ask = |k: &aws_lc_rs::signature::Ed25519KeyPair, path: &str, body: &[u8]| admin::request_as(&url, None, &builds::sign_request(k, "POST", path, body), "POST", path, body).unwrap().0;
         assert_eq!(ask(&stranger, "/v1/builds/next", br#"{"id":"x","pin":"p"}"#), 401);
         assert_eq!(api("POST", "/v1/builds/next", br#"{"id":"x","pin":"p"}"#).0, 401, "an admin token isn't a builder's key");
         let mine = builds::load_key(&dir.0.join("builder.key")).unwrap();

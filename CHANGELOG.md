@@ -44,6 +44,11 @@
   kept connection took for the next answer.
 - Fixed: a request combd couldn't read was logged with its headers, cookies
   and keys among them. Only its first line is now, without the query.
+- TLS asks for post-quantum key exchange first (X25519MLKEM768): from
+  clients, between nodes, and to the bucket, Postgres, Redis, and the hosts
+  apps `fetch` from. `COMBD_TLS_PQ` refuses whoever lacks it, and `tls_pq` in
+  the stats counts who has it. The crypto library is `aws-lc-rs` now, not
+  `ring`; keys and secrets made before still work.
 - `COMBD_POOL_ALLOW` is the new name of `COMBD_PG_ALLOW`, which still works.
 - A wait an async handler drops is cancelled (`cancel_async`), where it held
   its request's place until it ran out.
