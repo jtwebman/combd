@@ -86,7 +86,7 @@ fi
 [ "$1" = quick ] && { echo "check: ok (quick)"; exit 0; }
 # Compiled modules (slow: they compile): a build loaded the way a node does,
 # a deploy that waits for a builder, and builds' signatures.
-cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled a_module_that_only_fetches fetch_fuzz 2>&1 | grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" || { echo "check: compiled modules failed"; exit 1; }
+cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled a_module_that_only_fetches fetch_fuzz builtin_fuzz 2>&1 | grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" || { echo "check: compiled modules failed"; exit 1; }
 ./spectest.sh | tail -1 | tee /dev/stderr | grep -q " 0 fail" || { echo "check: spec testsuite failed"; exit 1; }
 ./target/release/combd fuzz 3000 | grep -q "no mismatches" || { echo "check: fuzz found a mismatch"; exit 1; }
 # The host API, with memory the cell keeps rewriting between calls (15 s).
