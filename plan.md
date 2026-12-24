@@ -142,8 +142,8 @@ and the rest of the plan is updated to match.
      and back up by Forward Email, Slack, PagerDuty, or a webhook). Live
      on the arena's nodes (2026-11-12): `/etc/combd/alerts` and the cron
      line, copied by hand. More to alert on later, through the same
-     `alert::tell`: a disk nearly full, a certificate about to expire, a
-     cells' process that keeps dying.
+     `alert::tell`: a disk nearly full, a cells' process
+     that keeps dying. (A certificate near its end: done, 2026-12-23.)
    - Phoenix keeps the shorter p99 at 100 connections (23 ms to 29 to 37).
    - Show the agent's ceiling gone on a big machine (here Postgres runs out
      first): a many-core box, combd and Postgres apart.

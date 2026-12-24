@@ -159,10 +159,10 @@ pub fn get_json(url: &str) -> Result<Json, String> {
     serde_json::from_str(&body).map_err(|_| format!("{url}: not JSON"))
 }
 
-/// One request to `url` (http or https, Mozilla's roots): its status and
-/// body. `headers` are whole lines, each ending `\r\n`; `t` is how long to
-/// wait to connect, and for each read and write.
-pub fn fetch(method: &str, url: &str, headers: &str, body: &[u8], t: std::time::Duration) -> Result<(u16, String), String> {
+/// A connection to `url`'s host: it, whether the URL is https, the host,
+/// and the path. `t` is how long to wait to connect, and for each read and
+/// write.
+pub fn dial(url: &str, t: std::time::Duration) -> Result<(std::net::TcpStream, bool, &str, String), String> {
     let (tls, rest) = match url.split_once("://") {
         Some(("https", r)) => (true, r),
         Some(("http", r)) => (false, r),
@@ -175,6 +175,14 @@ pub fn fetch(method: &str, url: &str, headers: &str, body: &[u8], t: std::time::
     let s = std::net::TcpStream::connect_timeout(&a, t).map_err(|e| format!("{addr}: {e}"))?;
     let _ = s.set_read_timeout(Some(t));
     let _ = s.set_write_timeout(Some(t));
+    Ok((s, tls, host, path))
+}
+
+/// One request to `url` (http or https, Mozilla's roots): its status and
+/// body. `headers` are whole lines, each ending `\r\n`; `t` is how long to
+/// wait to connect, and for each read and write.
+pub fn fetch(method: &str, url: &str, headers: &str, body: &[u8], t: std::time::Duration) -> Result<(u16, String), String> {
+    let (s, tls, host, path) = dial(url, t)?;
     let head = format!("{method} {path} HTTP/1.1\r\nhost: {host}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n", body.len());
     let mut out = vec![];
     let go = |s: &mut dyn ReadWrite, out: &mut Vec<u8>| s.write_all(head.as_bytes()).and_then(|()| s.write_all(body)).and_then(|()| s.read_to_end(out)).map(|_| ());

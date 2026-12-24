@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- `combd watch` warns when the TLS certificate a node serves is near its
+  end: 21 days before, then daily, urgently from 7 days, and once when a
+  new one is there. A webhook's alert has a `severity` now.
+
 ## 0.1.0 (2026-12-23)
 
 The first release: Durable Objects on your own machines, as one binary.
