@@ -103,6 +103,9 @@ pub struct Process {
     pub callers: Vec<String>,
     /// The hosts it may reach over HTTP (`fetch`): none, unless it says.
     pub fetch: Vec<crate::fetch::Rule>,
+    /// When it's run on its own (`cron`, `cron.rs`): `minute hour day month
+    /// weekday`, in UTC. Each is checked, and there once.
+    pub cron: Vec<String>,
 }
 
 impl Process {
@@ -279,6 +282,8 @@ const MAX_ENVIRON: usize = 256 * 1024;
 const MAX_NAMES: usize = 512;
 const MAX_FILE: u64 = 1 << 20;
 const MAX_PATTERN: usize = 1024;
+/// Schedules of one process.
+const MAX_CRON: usize = 20;
 
 /// The one file named `stem.{toml,yaml,json}` in `dir`, read into a tree.
 fn read_one(dir: &Path, stem: &str) -> Result<Option<(String, Json)>, String> {
@@ -463,7 +468,10 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         let mut flat = BTreeMap::new();
         flatten("", p, &mut flat);
         let module = flat.remove("module").and_then(|k| k.as_str().map(String::from)).unwrap_or_default();
-        let (routes_v, callers_v, fetch_v) = (flat.remove("routes"), flat.remove("callers"), flat.remove("fetch"));
+        let (routes_v, callers_v, fetch_v, cron_v) = (flat.remove("routes"), flat.remove("callers"), flat.remove("fetch"), flat.remove("cron"));
+        if cron_v.is_some() && *ty != "http" {
+            errs.push(format!("{at}.cron: only an http process runs on a schedule (an object has its alarm)"));
+        }
         let callers = names_of(&format!("{at}.callers"), callers_v, &mut errs);
         if *ty == "pool" {
             if !POOLABLE.contains(&module.as_str()) {
@@ -487,7 +495,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             check_settings(&at, &both, &flat, &names, &mut errs);
             let (mine, mut theirs): (BTreeMap<_, _>, BTreeMap<_, _>) = flat.into_iter().partition(|(k, _)| conn.contains_key(k));
             theirs.insert("member".into(), Json::String(pname.clone()));
-            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![] });
+            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![], cron: vec![] });
             pools.insert(pname.clone(), Pool { settings: theirs, owners: callers });
             continue;
         }
@@ -540,16 +548,33 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
                 }
             }
         }
+        let mut cron: Vec<String> = vec![];
+        match cron_v.as_ref().map(|v| v.as_array().and_then(|a| a.iter().map(Json::as_str).collect::<Option<Vec<_>>>())) {
+            None => {}
+            Some(None) => errs.push(format!("{at}.cron: want a list of schedules, like [\"0 3 * * *\"]")),
+            Some(Some(list)) if list.len() > MAX_CRON => errs.push(format!("{at}.cron: {} schedules: at most {MAX_CRON}", list.len())),
+            Some(Some(list)) => {
+                for c in list {
+                    // One spelling, so the same schedule is the same one.
+                    let c = c.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+                    match crate::cron::Schedule::parse(&c) {
+                        Err(e) => errs.push(format!("{at}.cron: {e}")),
+                        Ok(_) if cron.contains(&c) => errs.push(format!("{at}.cron: {c:?} twice")),
+                        Ok(_) => cron.push(c),
+                    }
+                }
+            }
+        }
         // How it runs, as the host reads it.
         flat.insert("durable".into(), Json::Bool(durable));
         flat.insert("socket".into(), Json::Bool(*ty == "ws"));
-        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch });
+        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, cron });
     }
     // Nothing declared that nothing can reach.
     for (n, (ty, _)) in &procs {
         if let Some(p) = processes.get(n).filter(|_| *ty != "pool") {
-            if p.routes.is_empty() && p.callers.is_empty() {
-                errs.push(format!("{ty}.{n}: nothing can reach it (no routes, and no callers)"));
+            if p.routes.is_empty() && p.callers.is_empty() && p.cron.is_empty() {
+                errs.push(format!("{ty}.{n}: nothing can reach it (no routes, no callers, and no cron)"));
             }
         }
     }
@@ -1319,6 +1344,29 @@ module = "mysql"
         // `$$` is a literal dollar.
         let m = load(&dir(&[("combd.toml", &format!("{base}[pool.p]\nmodule = \"combd:postgres\"\nurl = \"$$x://y\"\ncallers = [\"api\"]\n"))]).0).unwrap_err();
         assert!(m.contains("\"$x://y\": want a URL"), "{m}");
+    }
+
+    #[test]
+    fn schedules() {
+        let app = |cron: &str| format!("[app]\nname = \"a\"\n[http.api]\nmodule = \"api\"\ncron = {cron}\n");
+        // A schedule is a way in, like a route. Spaces don't matter.
+        let m = load(&dir(&[("combd.toml", &app("[\"0  3 * * *\", \"*/5 * * * mon-fri\"]"))]).0).unwrap().unwrap();
+        assert_eq!(m.processes["api"].cron, ["0 3 * * *", "*/5 * * * mon-fri"]);
+        assert_eq!(m.resolve(&EnvValues::default()).unwrap().processes["api"].cron.len(), 2);
+        for (bad, want) in [
+            ("\"0 3 * * *\"", "want a list of schedules"),
+            ("[5]", "want a list of schedules"),
+            ("[]", "nothing can reach it"),
+            ("[\"0 3 * *\"]", "want five fields"),
+            ("[\"0 25 * * *\"]", "want 0 to 23"),
+            ("[\"0 3 * * *\", \"0 3 *  * *\"]", "twice"),
+        ] {
+            let e = errors(&app(bad));
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+        let many: Vec<String> = (0..21).map(|m| format!("\"{m} 3 * * *\"")).collect();
+        assert!(errors(&app(&format!("[{}]", many.join(",")))).contains("at most 20"));
+        assert!(errors("[app]\nname = \"a\"\n[durable.x]\nmodule = \"api\"\nroutes = [\"/x/:id\"]\ncron = [\"0 3 * * *\"]\n").contains("only an http process"));
     }
 
     #[test]

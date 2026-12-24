@@ -25,6 +25,7 @@ mod cells;
 mod click;
 mod catnode;
 mod catsim;
+mod cron;
 mod cpu;
 mod deploy;
 mod dev;
