@@ -11,6 +11,7 @@
 - [Apps and the manifest](apps.md)
   - [Static files](static-files.md)
 - [Processes](processes.md)
+- [Which way to send a message](messages.md)
 - [Queues and cron](queues.md)
 - [Topics (pub/sub)](topics.md)
 - [Sources](sources.md)
