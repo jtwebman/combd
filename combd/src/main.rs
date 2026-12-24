@@ -49,6 +49,7 @@ mod msg;
 mod pg;
 mod policy;
 mod pool;
+mod queue;
 mod redis;
 mod work;
 #[cfg(test)]
