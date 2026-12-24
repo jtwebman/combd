@@ -46,7 +46,7 @@ use std::task::{Context, Poll, Wake, Waker};
 /// came (30 s to answer, or the process's `timeout_ms` if that's longer, and
 /// 30 s more): nothing more arrives for it, so its tasks go too.
 fn request_ms() -> u64 {
-    thread_local!(static MS: u64 = crate::env("COMBD_TIMEOUT_MS").and_then(|ms| ms.parse().ok()).unwrap_or(0).max(30_000) + 30_000);
+    thread_local!(static MS: u64 = host::timeout().and_then(|ms| ms.parse().ok()).unwrap_or(0).max(30_000) + 30_000);
     MS.with(|ms| *ms)
 }
 
@@ -649,6 +649,9 @@ mod host {
         fn clock_time_get(clock: u32, precision: u64, ns: *mut u64) -> u32;
     }
 
+    pub fn timeout() -> Option<String> {
+        crate::env("COMBD_TIMEOUT_MS")
+    }
     pub fn respond(req: u64, answer: &[u8]) {
         unsafe { respond_(req, answer.as_ptr(), answer.len() as u32) };
     }
@@ -695,6 +698,9 @@ mod host {
 mod host {
     fn none() -> ! {
         unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
+    }
+    pub fn timeout() -> Option<String> {
+        none()
     }
     pub fn respond(_: u64, _: &[u8]) {
         none()
@@ -744,10 +750,16 @@ mod host {
         /// Requests it no longer knows.
         pub gone: Vec<u64>,
         pub now: u64,
+        /// `COMBD_TIMEOUT_MS`.
+        pub timeout: Option<String>,
         pub data: Vec<u8>,
     }
 
     thread_local!(pub static FAKE: RefCell<Fake> = RefCell::default());
+
+    pub fn timeout() -> Option<String> {
+        FAKE.with(|f| f.borrow().timeout.clone())
+    }
 
     fn note(req: u64, what: String) -> bool {
         FAKE.with(|f| {
@@ -830,6 +842,23 @@ mod tests {
             Poll::Ready(())
         })
         .await
+    }
+
+    /// (Each test is a thread, so an instance of its own.)
+    #[test]
+    fn a_request_lasts_as_long_as_its_process_says() {
+        FAKE.with(|f| f.borrow_mut().timeout = Some("120000".into()));
+        on_request(1, async {
+            sleep(1).await;
+            "200"
+        });
+        let at = |now| {
+            FAKE.with(|f| f.borrow_mut().now = now);
+            on_request(now, async { "200" });
+            held()
+        };
+        assert_eq!(at(150_000), (1, 1, 1));
+        assert_eq!(at(150_001).2, 0);
     }
 
     #[test]
