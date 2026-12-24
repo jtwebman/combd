@@ -53,6 +53,8 @@ pub struct HostState {
     pub ev_bytes: usize,
     pub ev_payload: Vec<u8>,
     pub next_ticket: u64,
+    /// A shared database's (`db.rs`): whether it had its migrations.
+    pub db_ready: Option<crate::db::Ready>,
     /// A CPU worker's: when to stop it.
     pub stop: Option<Stop>,
 }

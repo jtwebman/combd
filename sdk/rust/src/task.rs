@@ -467,6 +467,22 @@ fn poll_into<F: Future>(out: &mut Option<F::Output>, f: Pin<&mut F>, cx: &mut Co
     }
 }
 
+/// A shared database, letting other requests run meanwhile.
+pub mod db {
+    use crate::db::{ask, read, Error, Rows};
+    use crate::Value;
+
+    /// One statement on shared database `db`, as [`crate::db::query`].
+    pub async fn query(db: &str, q: &str, params: &[Value]) -> Result<Rows, Error> {
+        Ok(batch(db, &[(q, params)]).await?.remove(0))
+    }
+
+    /// Several, all or none, as [`crate::db::batch`].
+    pub async fn batch(db: &str, all: &[(&str, &[Value])]) -> Result<Vec<Rows>, Error> {
+        read(&super::call(&ask(db, all)?).await, all.len())
+    }
+}
+
 /// Postgres, as [`crate::pg`], letting other requests run while it works.
 pub mod pg {
     use super::{ask, current, host};

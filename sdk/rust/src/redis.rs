@@ -260,7 +260,7 @@ fn unpack(answer: &[u8]) -> Result<Option<Vec<Reply>>, Error> {
 
 const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64(b: &[u8]) -> String {
+pub(crate) fn base64(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
     for c in b.chunks(3) {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
@@ -271,7 +271,7 @@ fn base64(b: &[u8]) -> String {
     out
 }
 
-fn unbase64(s: &str) -> Vec<u8> {
+pub(crate) fn unbase64(s: &str) -> Vec<u8> {
     let (mut out, mut n, mut bits) = (vec![], 0u32, 0);
     for v in s.bytes().filter_map(|c| ABC.iter().position(|&a| a == c)) {
         n = n << 6 | v as u32;

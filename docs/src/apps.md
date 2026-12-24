@@ -8,6 +8,7 @@ hello/
 ├── combd.dev.toml   # your machine's vars and secrets (never in git)
 ├── modules/
 │   └── hello.wasm   # one file per module
+├── migrations/      # optional: its shared databases' tables
 └── static/          # optional: files served as they are
 ```
 
@@ -165,7 +166,9 @@ whatever its type. Names are lowercase letters, digits, `-` and `_`.
 | `pool` | a Postgres or Redis pool the host runs | [Postgres pools](postgres.md), [Redis pools](redis.md) |
 
 Every process but a pool runs a module of the app. `module = "shop"` is
-`modules/shop.wasm`. Many processes can share one module, loaded once.
+`modules/shop.wasm`. (A `durable` one can also be one combd ships:
+`module = "combd:sql"` is a [shared SQL database](sql.md), one object, which
+only `callers` reach.) Many processes can share one module, loaded once.
 
 Each process needs `routes` from the internet, `callers` from other
 processes of the app, or both. One with neither is a mistake.

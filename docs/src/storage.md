@@ -24,6 +24,7 @@ SQLite runs in the host, so a cell's SQL is fenced in:
 - No `ATTACH`, no `PRAGMA`, and no `BEGIN`, `COMMIT`, or `SAVEPOINT` of
   its own. The host owns the transaction.
 - No tables named `_combd...`. Those are the host's own, like the alarm.
+- Bytes are `{"b64": "..."}`, as a parameter and in a row.
 - A string or blob value is at most 2 MB. An object's database is at most
   1 GB, and a statement or its answer at most 16 MB.
 - One statement runs at most 100 ms, or about 10 million SQLite steps.

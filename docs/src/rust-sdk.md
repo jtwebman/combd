@@ -124,6 +124,20 @@ let rows = sql::run("SELECT title FROM posts WHERE id = ?", &[json!(7)]); // Res
 rows (`Vec<Vec<Value>>`) or the error. Only durable objects have storage.
 See [Storage and durability](storage.md).
 
+A blob goes in as `sql::blob(&bytes)` and comes back as a value
+`sql::bytes` reads.
+
+## `db`
+
+A [shared SQL database](sql.md), which any process in its `callers` can query:
+
+```rust
+let rows = db::query("main", "SELECT name FROM users WHERE id = ?", &[json!(7)])?;
+let both = db::batch("main", &[("DELETE FROM a", &[]), ("DELETE FROM b", &[])])?; // or neither
+```
+
+In an async handler, use `task::db`, with `.await`.
+
 ## `pg`
 
 A statement on a pooled Postgres connection, with `$1`, `$2`... for
@@ -256,6 +270,7 @@ cell_async!(handle);
 | `task::sleep(ms).await` | Wait. |
 | `task::call(&msg).await` | Ask another process, as `call`. |
 | `task::send(&msg)` | Tell another process. It goes out now, whatever comes of the request after. |
+| `task::db::query(db, q, params).await`, `task::db::batch(db, statements).await` | A shared database, as `db`. |
 | `task::pg::query(pool, q, params).await` | A pooled statement, as `pg::query`. |
 | `task::pg::open(pool).await` | A Postgres session: one connection, yours until it's dropped. |
 | `task::join(a, b).await` | Both at once. |

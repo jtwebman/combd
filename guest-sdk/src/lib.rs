@@ -3,7 +3,7 @@
 //! that goes wrong; and `object`, a durable object with WebSockets and a
 //! beat. For an app to read, see examples/quotes and examples/chat.
 
-use combd_sdk::{cell_async, fetch, json, redis, sql, task, tick_every, ws, Request, Response, Value};
+use combd_sdk::{cell_async, db, fetch, json, redis, sql, task, tick_every, ws, Request, Response, Value};
 use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
@@ -122,6 +122,11 @@ async fn worker(req: Request<'_>) -> Response {
             task::call(&json!({ "to": "object", "id": "told", "method": "POST", "path": format!("/count?as={:?}", req.message_id().map(|m| m.1)) })).await;
             Response::text(if req.header("combd-message-try") == Some("1") { 500 } else { 200 }, "")
         }
+        // `{"db", "batch": [["SELECT ?", 1]]}`, on a shared database.
+        ("POST", "db") => {
+            let v = req.json();
+            told_rows(task::db::batch(v["db"].as_str().unwrap(), &statements(&v)).await)
+        }
         ("POST", "send") => Response::json(if task::send(&req.json()) { 202 } else { 507 }, &json!({})),
         ("POST", "pg") => {
             let v = req.json();
@@ -206,11 +211,26 @@ fn reversed(req: Request) -> Response {
     Response::bytes(200, kind, req.bytes.iter().rev().copied().collect::<Vec<u8>>())
 }
 
+fn statements(v: &Value) -> Vec<(&str, &[Value])> {
+    v["batch"].as_array().unwrap().iter().map(|s| s.as_array().unwrap()).map(|s| (s[0].as_str().unwrap(), &s[1..])).collect()
+}
+
+fn told_rows(r: Result<Vec<db::Rows>, db::Error>) -> Response {
+    match r {
+        Ok(all) => Response::json(200, &json!(all)),
+        Err(e) => Response::json(599, &json!({ "error": e.message, "sent": e.sent })),
+    }
+}
+
 fn object(req: Request) -> Response {
     if let Some(event) = ws::event(&req) {
         return socket(event);
     }
     match (req.method, req.route()) {
+        ("POST", "/db") => {
+            let v = req.json();
+            told_rows(db::batch(v["db"].as_str().unwrap(), &statements(&v)))
+        }
         ("POST", "/redis") => said(batch(&req.json()).send("cache")),
         ("POST", "/fetch") => {
             // Its writes from before the wait are kept with the rest.

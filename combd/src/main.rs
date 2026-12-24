@@ -27,6 +27,7 @@ mod click;
 mod catnode;
 mod catsim;
 mod cpu;
+mod db;
 mod deploy;
 mod dev;
 mod edge;
@@ -1461,6 +1462,7 @@ mod tests {
     pub mod builtin;
     mod events;
     mod cpu;
+    mod db;
     mod edge;
     mod jobs;
     mod streams;

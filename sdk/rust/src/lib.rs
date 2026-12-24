@@ -26,6 +26,7 @@
 
 pub use serde_json::{json, Value};
 
+pub mod db;
 pub mod fetch;
 pub mod redis;
 pub mod stream;
@@ -280,6 +281,16 @@ pub mod sql {
     /// Run one statement, `?` for each of `params`; the rows it returns.
     pub fn run(q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
         rows(&raw(&statement(None, q, params)))
+    }
+
+    /// Bytes, as a parameter: kept as a blob.
+    pub fn blob(b: &[u8]) -> Value {
+        super::json!({ "b64": crate::redis::base64(b) })
+    }
+
+    /// A blob from a row. `None`: it's something else.
+    pub fn bytes(v: &Value) -> Option<Vec<u8>> {
+        v["b64"].as_str().map(crate::redis::unbase64)
     }
 
     /// An answer's rows, or its error (with its SQLSTATE first, if it has

@@ -19,8 +19,9 @@ pub const MAX_BUNDLE: usize = 64 << 20;
 const MAX_FILES: usize = 4096;
 
 /// The files of an app's folder that make a version: its manifest (one of
-/// three names), `modules/*.wasm`, and `static/` (`statics.rs`). Nothing
-/// else, so nothing private (the dev environment's file) can ride along.
+/// three names), `modules/*.wasm`, its databases' `migrations/`, and
+/// `static/` (`statics.rs`). Nothing else, so nothing private (the dev
+/// environment's file) can ride along.
 pub fn bundle(dir: &Path) -> Result<Vec<u8>, String> {
     let mut files: Vec<(String, Vec<u8>)> = vec![];
     for n in ["combd.toml", "combd.yaml", "combd.json"] {
@@ -36,6 +37,14 @@ pub fn bundle(dir: &Path) -> Result<Vec<u8>, String> {
     for p in mods {
         let name = format!("modules/{}", p.file_name().unwrap().to_string_lossy());
         files.push((name, std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?));
+    }
+    // Its databases' migrations (`db.rs`), and no other file of that folder:
+    // an app may keep its Postgres's there. (A manifest that won't read is
+    // refused where it's deployed, and says why.)
+    if let Ok(Some(m)) = crate::manifest::load(dir) {
+        for (name, _) in m.processes.iter().filter(|(_, p)| p.kind == crate::db::KIND.name) {
+            files.extend(crate::db::files(dir, name)?.into_iter().map(|(path, sql)| (path, sql.into_bytes())));
+        }
     }
     if dir.join("static").is_dir() {
         for (rel, b) in crate::statics::walk(&dir.join("static"))? {
@@ -69,7 +78,7 @@ fn encode(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
 }
 
 /// A bundle's files. It comes from a client, so every name is checked: a
-/// manifest, `modules/<name>.wasm` with a plain name, or a static file under
+/// manifest, `modules/<name>.wasm` with a plain name, a migration, or a static file under
 /// `static/` (no `..`, nothing hidden).
 pub fn decode(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let bad = || "not a combd bundle".to_string();
@@ -96,8 +105,8 @@ pub fn decode(b: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let dl = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
         let data = take(dl)?.to_vec();
         let module_ok = name.strip_prefix("modules/").and_then(|m| m.strip_suffix(".wasm")).is_some_and(|m| !m.is_empty() && m.len() <= 63 && m.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_'));
-        if !module_ok && !crate::statics::name_ok(&name) && !["combd.toml", "combd.yaml", "combd.json"].contains(&name.as_str()) {
-            return Err(format!("{name:?}: a bundle holds a manifest, modules/<name>.wasm, and static/ only"));
+        if !module_ok && !crate::statics::name_ok(&name) && !crate::db::name_ok(&name) && !["combd.toml", "combd.yaml", "combd.json"].contains(&name.as_str()) {
+            return Err(format!("{name:?}: a bundle holds a manifest, modules/<name>.wasm, migrations/<database>/<number>_<name>.sql, and static/ only"));
         }
         if files.iter().any(|(n, _): &(String, Vec<u8>)| *n == name) {
             return Err(format!("{name} twice"));
