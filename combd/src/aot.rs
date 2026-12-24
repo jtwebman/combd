@@ -58,6 +58,8 @@ struct AotHost {
 struct Mail {
     pending: Option<DbOp>,
     answer: Option<(u64, Vec<u8>)>,
+    /// The cell is being dropped: its call ends here (`AotVm::drop`).
+    over: bool,
 }
 
 impl Host for AotHost {
@@ -76,13 +78,20 @@ impl Host for AotHost {
                     self.mail.lock().unwrap().pending = None;
                     return Err(format!("{}: a database call needs a pausable cell", imp.name));
                 }
-                if let Some((v, out)) = self.mail.lock().unwrap().answer.take() {
+                let mut mail = self.mail.lock().unwrap();
+                if mail.over {
+                    return Err(format!("{}: the cell is over", imp.name));
+                }
+                if let Some((v, out)) = mail.answer.take() {
                     self.st.pg_out = out;
                     return Ok(v);
                 }
             }
         }
         Ok(r.first().copied().unwrap_or(0))
+    }
+    fn stop(&mut self) -> bool {
+        self.st.stop.as_ref().is_some_and(|s| s.check().is_err()) || self.mail.lock().unwrap().over
     }
     fn boxed_clone(&self) -> Box<dyn Host> {
         Box::new(AotHost { imports: self.imports.clone(), st: self.st.clone(), mail: Default::default() })
@@ -106,6 +115,25 @@ pub struct AotVm {
     parks: bool,
     fiber: Option<fiber::Fiber<Ran>>,
     spare: Option<combd_load::fiber::DefaultStack>,
+}
+
+/// A cell dropped in the middle of a call (paused on its fiber) returns from
+/// it first, as from a trap. Dropping the fiber would unwind its stack, and
+/// through a loaded build's frames that aborts the process: a build has a
+/// standard library of its own, and one can't catch the other's unwinding.
+impl Drop for AotVm {
+    fn drop(&mut self) {
+        let Some(mut f) = self.fiber.take() else { return };
+        self.mail.lock().unwrap().over = true;
+        for _ in 0..3 {
+            if let (fiber::Step::Done(_), _) = f.resume() {
+                return;
+            }
+        }
+        // Never seen: a stack lost is better than a node lost.
+        eprintln!("combd     a paused cell wouldn't end: its stack is leaked");
+        std::mem::forget(f);
+    }
 }
 
 type CallResult = Option<Result<Vec<u64>, combd_aot::rt::Trap>>;
@@ -140,6 +168,10 @@ fn no_yield() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("COMBD_NO_YIELD").is_some())
 }
+
+/// A CPU worker's slice: about 10 ms of tight loop between looks at its
+/// `Stop`, which is what ends it, not a count.
+const OWN_SLICE: i64 = 10_000_000;
 
 /// The lite build has no slices: its cells don't pause for time.
 fn slice_for(reductions: u32) -> i64 {
@@ -208,15 +240,17 @@ impl CellVm for AotVm {
     }
 
     fn run(&mut self, reductions: u32) -> Outcome {
-        let slice = slice_for(reductions);
+        // On a thread of its own (`cpu.rs`)?
+        let own = reductions != u32::MAX && self.host_state().is_some_and(|h| h.stop.is_some());
+        let (slice, budget) = if own { (OWN_SLICE, i64::MAX) } else { (slice_for(reductions), cpu_limit()) };
         // A call that can't pause needs no fiber: run it right here.
-        let pausable = slice != i64::MAX || (self.parks && reductions != u32::MAX);
+        let pausable = (slice != i64::MAX && cfg!(feature = "aot-guard")) || (self.parks && reductions != u32::MAX);
         if self.fiber.is_none() && !pausable {
             let Some((f, args)) = self.pending.take() else { return Outcome::Trap("cell is not running".into()) };
             let Some((c, mem)) = self.state.as_mut() else { return Outcome::Trap("cell is busy".into()) };
-            c.slice = i64::MAX;
-            c.budget = cpu_limit();
-            c.fuel = c.budget;
+            c.slice = slice;
+            c.budget = budget;
+            c.fuel = c.slice.min(c.budget);
             let call = self.m.call;
             let r = guarded(mem, |mem| call(c, mem, f, &args));
             return outcome(c, r);
@@ -225,7 +259,7 @@ impl CellVm for AotVm {
             let Some((f, args)) = self.pending.take() else { return Outcome::Trap("cell is not running".into()) };
             let Some((mut c, mut mem)) = self.state.take() else { return Outcome::Trap("cell is busy".into()) };
             c.slice = slice;
-            c.budget = cpu_limit();
+            c.budget = budget;
             c.fuel = c.slice.min(c.budget);
             let call = self.m.call;
             self.fiber = Some(fiber::Fiber::start(self.spare.take(), move || {
@@ -233,14 +267,18 @@ impl CellVm for AotVm {
                 (c, mem, r)
             }));
         }
-        let (step, stack) = self.fiber.as_mut().unwrap().resume();
+        // (Out of `self` while it runs: if it panics, there's nothing to resume.)
+        let mut fiber = self.fiber.take().unwrap();
+        let (step, stack) = fiber.resume();
         if stack.is_some() {
             self.spare = stack;
         }
         match step {
-            fiber::Step::Paused => Outcome::Yield,
+            fiber::Step::Paused => {
+                self.fiber = Some(fiber);
+                Outcome::Yield
+            }
             fiber::Step::Done((mut c, mem, r)) => {
-                self.fiber = None;
                 let out = outcome(&mut c, r);
                 self.state = Some((c, mem));
                 out

@@ -135,6 +135,45 @@ Durable objects, event modules, and `call` have whole bodies only. An object
 runs one request at a time, so a slow phone's upload would hold up everyone
 else's: take it in a worker, and tell the object when it's done.
 
+### CPU workers
+
+An event loop serves many requests by never staying long with one. Work that
+computes for seconds, such as encoding, resizing, or rendering, gets threads
+of its own:
+
+```toml
+[http.render]
+module = "render"
+routes = ["/render/*"]
+cpu = true
+run_ms = 20000
+queue = 50
+```
+
+- A job has its thread from start to finish, in a fresh cell. The loops
+  serve everyone else meanwhile, and on Linux they go first when there isn't
+  enough CPU for both.
+- A node runs `COMBD_CPU_THREADS` jobs at once, half its cores by default.
+  More wait in line, up to `queue` for each process (default 100). Past it, a
+  request gets `503 {"error":"overloaded"}` at once. Organizations take
+  turns, so one with a thousand jobs doesn't hold up one with a single job.
+- It's stopped when it has had its thread for `run_ms` (default 60000, at
+  most an hour), waits included, and the request gets a 500. The 100 ms of
+  CPU a compiled module gets elsewhere isn't its limit.
+- It's stopped, or taken out of the line, when its client hangs up. A client
+  that closes only its sending side counts as gone too.
+- `fetch`, `call`, the pools, and [streams](#streams) work as in any worker.
+  The job keeps its thread while it waits, so do long waits elsewhere. Never
+  `call` a CPU worker from a CPU worker: with every thread waiting for
+  another, none moves until `run_ms`.
+- A `call` to one waits `timeout_ms`, 30 s by default. Raise that along with
+  `run_ms`.
+
+It's for modules with `handle` (`cell!`). A module with `on_request`
+(`cell_async!`) is refused at the deploy.
+[`examples/render`](https://github.com/jtwebman/combd/tree/main/examples/render)
+draws a picture in one.
+
 ### Event cells
 
 An `http` process whose module exports `on_request` is an event cell. One

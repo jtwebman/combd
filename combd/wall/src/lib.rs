@@ -233,6 +233,8 @@ pub mod seccomp {
         Lacks(u32, u32),
         /// Allowed only if argument `0` (its low 32 bits) is one of these.
         OneOf(u32, Vec<u32>),
+        /// Allowed only if each of these arguments (its low 32 bits) is this.
+        Are(Vec<(u32, u32)>),
     }
 
     impl Rule {
@@ -248,6 +250,14 @@ pub mod seccomp {
                         b.extend([op(JEQ, *v, 0, 1), op(RET, ALLOW, 0, 0)]);
                     }
                     b.push(op(RET, KILL, 0, 0));
+                    b
+                }
+                Rule::Are(all) => {
+                    let mut b = vec![];
+                    for (a, v) in all {
+                        b.extend([op(LD, arg(*a), 0, 0), op(JEQ, *v, 1, 0), op(RET, KILL, 0, 0)]);
+                    }
+                    b.push(op(RET, ALLOW, 0, 0));
                     b
                 }
             }
@@ -289,6 +299,8 @@ pub mod seccomp {
             (SYS_getpid, Allow),
             (SYS_sched_yield, Allow),
             (SYS_sched_getaffinity, Allow),
+            // A CPU worker's thread, itself only, to go behind the others.
+            (SYS_setpriority, Are(vec![(0, PRIO_PROCESS as u32), (1, 0), (2, super::NICE as u32)])),
             (SYS_exit, Allow),
             (SYS_exit_group, Allow),
             (SYS_prctl, OneOf(0, vec![PR_SET_NAME as u32, PR_GET_NAME as u32, PR_SET_VMA as u32])),
@@ -382,5 +394,19 @@ pub mod seccomp {
             r if r > 0 => Err(io::Error::other(format!("thread {r} couldn't take the filter"))),
             _ => Err(io::Error::last_os_error()),
         }
+    }
+}
+
+/// How far a CPU worker's thread steps back (`nice`; 19 is the furthest).
+pub const NICE: i32 = 10;
+
+/// This thread alone, behind the process's others when there isn't enough
+/// CPU for all. (On Linux a priority is a thread's own.)
+#[cfg(target_os = "linux")]
+pub fn nice_thread() -> io::Result<()> {
+    // Safe: numbers only, and 0 is the calling thread.
+    match unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }

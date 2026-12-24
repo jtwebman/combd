@@ -9,7 +9,7 @@ use std::net::TcpStream;
 /// counts what it reads, `n` answers and reads nothing, `x` crashes after
 /// five bytes of answer, `p` pours until the client's gone, and `l` says
 /// how many times a call told it the client was gone.
-fn guest() -> Vec<u8> {
+pub(super) fn guest() -> Vec<u8> {
     wat::parse_str(
         r#"(module
         (import "combd" "body_read" (func $read (param i32) (result i32)))
@@ -79,7 +79,7 @@ where
 
 /// The same, with `more` in its manifest, and its settings changed by `set`
 /// (given a folder of its own).
-fn node_with<E: Engine + Sync + Send + 'static>(eng: E, mb: u32, more: &str, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
+pub(super) fn node_with<E: Engine + Sync + Send + 'static>(eng: E, mb: u32, more: &str, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
 where
     E::Program: Sync + Send,
 {
@@ -95,7 +95,7 @@ where
     (port, (dir, app, x, y))
 }
 
-fn interp() -> interp::Interp {
+pub(super) fn interp() -> interp::Interp {
     interp::Interp { max_pages: 16384 }
 }
 
@@ -172,7 +172,7 @@ fn hears(port: u16, held: &mut usize, was: u32) {
     }
 }
 
-fn carries(port: u16) {
+pub(super) fn carries(port: u16) {
     let mut s = dial(port);
     // One connection for all of it: each answer ends where it says.
     for n in [0, 1, 5, 65_535, stream::WINDOW - 1, stream::WINDOW, stream::WINDOW + 1, 6 << 20] {
@@ -215,8 +215,13 @@ fn streams_carry_bodies_compiled() {
     let eng = both::Both { builds: Some(dir.0.clone()), ..both() };
     let (port, _keep) = node_with(eng, 16, "[modules.s]\nengine = \"compiled\"\n", |c, _| c);
     carries(port);
-    let stats: serde_json::Value = serde_json::from_str(&http(port, "GET", "/_combd/stats", "").1).unwrap();
-    assert_eq!(stats["procs"]["local/s/main"]["engine"], "compiled", "{stats}");
+    // (A loop shows its processes' times every 250 ms.)
+    let engine = || serde_json::from_str::<serde_json::Value>(&http(port, "GET", "/_combd/stats", "").1).unwrap()["procs"]["local/s/main"]["engine"].clone();
+    let t = Instant::now();
+    while engine().is_null() && t.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(engine(), "compiled");
 }
 
 #[test]

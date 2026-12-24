@@ -60,6 +60,15 @@ were awake at once. With it, the node held about 30,000, refused the
 rest, and lost 0.5% of their clicks (`combd/RESULTS.md`, "Overload,
 without Docker").
 
+## CPU workers
+
+A process with `cpu = true` runs on `COMBD_CPU_THREADS` threads, never on an
+event loop, so long work can't hold up short requests. Its line is `queue`
+long, 100 by default, and past it a request gets `503
+{"error":"overloaded"}`. A job ends at `run_ms`. `cpu_waiting` and
+`cpu_running` in the stats show the line and the threads in use
+([CPU workers](processes.md#cpu-workers)).
+
 ## Mailboxes and batches
 
 A durable object takes one request at a time. The ones behind it wait in

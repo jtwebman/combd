@@ -43,7 +43,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../examples/quotes ../examples/chat ../examples/files ../examples/preview; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../examples/quotes ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1 || { echo "check: $ex/build.sh failed (run it to see why)"; exit 1; }; done
 out=$(mktemp) && trap 's=$?; rm -f "$out"; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT
 cargo test --release -q >"$out" 2>&1 || true
@@ -85,7 +85,7 @@ fi
 [ "$1" = quick ] && { echo "check: ok (quick)"; exit 0; }
 # Compiled modules (slow: they compile): a build loaded the way a node does,
 # a deploy that waits for a builder, and builds' signatures.
-cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_module_that_only_fetches fetch_fuzz 2>&1 | grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" || { echo "check: compiled modules failed"; exit 1; }
+cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled a_module_that_only_fetches fetch_fuzz 2>&1 | grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" || { echo "check: compiled modules failed"; exit 1; }
 ./spectest.sh | tail -1 | tee /dev/stderr | grep -q " 0 fail" || { echo "check: spec testsuite failed"; exit 1; }
 ./target/release/combd fuzz 3000 | grep -q "no mismatches" || { echo "check: fuzz found a mismatch"; exit 1; }
 # The host API, with memory the cell keeps rewriting between calls (15 s).

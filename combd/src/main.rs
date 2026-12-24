@@ -25,6 +25,7 @@ mod cells;
 mod click;
 mod catnode;
 mod catsim;
+mod cpu;
 mod deploy;
 mod dev;
 mod edge;
@@ -1456,6 +1457,7 @@ fn main_with(args: &[&str]) {
 #[cfg(test)]
 mod tests {
     mod events;
+    mod cpu;
     mod edge;
     mod streams;
     use super::*;
@@ -1770,7 +1772,11 @@ mod tests {
             };
             eprintln!("{lang}: fib 27 yielded {yields} times");
             assert!(yields > 10, "{lang}: only {yields} yields");
-            assert_eq!(response(&vm, &r), "196418", "{lang}");
+            assert_eq!(response(&vm, &r), b"196418", "{lang}");
+            // One dropped where it paused ends its call first (`AotVm::drop`).
+            start(&mut vm, "fib 27", &mut st).unwrap();
+            assert!(matches!(vm.run(100), Outcome::Yield));
+            drop(vm);
         }
     }
 
@@ -2593,12 +2599,13 @@ mod tests {
     /// Ports for test servers, below the range the OS hands out for
     /// outgoing connections (32768 and up on Linux, 49152 on macOS): a port
     /// picked there could be taken, between picking and listening, as some
-    /// test client's local port. Each test binary starts at its own place.
+    /// test client's local port. Each test binary starts at its own place,
+    /// far from its neighbor's: two started together have ids side by side.
     pub(crate) fn free_ports(n: usize) -> Vec<u16> {
         static NEXT: std::sync::Mutex<u16> = std::sync::Mutex::new(0);
         let mut next = NEXT.lock().unwrap();
         if *next == 0 {
-            *next = 20_000 + (std::process::id() % 1000) as u16 * 12;
+            *next = 20_000 + (std::process::id() % 1000 * 379 % 1000) as u16 * 12;
         }
         let mut out = vec![];
         while out.len() < n {
@@ -2616,6 +2623,7 @@ mod tests {
             // The tests' servers are on this machine.
             fetch: Arc::new(fetch::Fetcher::new("127.0.0.0/8", fetch::Limits::default())),
             threads,
+            cpu_threads: 1,
             data: data.to_path_buf(),
             idle: Duration::from_secs(60),
             max_objects: 10_000,

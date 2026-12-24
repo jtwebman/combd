@@ -64,6 +64,11 @@
 - `combd watch` warns when the TLS certificate a node serves is near its
   end: 21 days before, then daily, urgently from 7 days, and once when a
   new one is there. A webhook's alert has a `severity` now.
+- CPU workers (`cpu = true` on an `http` process): jobs that compute for a
+  long time run on threads of their own (`COMBD_CPU_THREADS`), so the event
+  loops keep serving. A line with a limit (`queue`), turns between
+  organizations, a hard time limit (`run_ms`), and a job whose client hangs
+  up is stopped. `examples/render`.
 
 ## 0.1.0 (2026-12-23)
 

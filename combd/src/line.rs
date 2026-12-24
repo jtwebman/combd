@@ -361,6 +361,7 @@ impl Start {
         w.dur(s.idle);
         w.u64(s.max_awake as u64);
         w.u64(s.max_objects as u64);
+        w.u64(s.cpu_threads as u64);
         w.list(&s.environ, |w, v| w.bytes(v));
         w.opt(&s.node, |w, n| w.u32(*n));
         w.dur(self.sync_delay);
@@ -381,6 +382,7 @@ impl Start {
                 idle: r.dur()?,
                 max_awake: r.usize()?,
                 max_objects: r.usize()?,
+                cpu_threads: r.usize()?,
                 environ: std::sync::Arc::new(r.list(Rd::bytes)?),
                 node: r.opt(Rd::u32)?,
             },
@@ -949,6 +951,10 @@ impl W<'_> {
         self.kind(p.engine);
         self.u64(p.max_concurrent as u64);
         self.dur(p.timeout);
+        self.opt(&p.cpu, |w, c| {
+            w.dur(c.run);
+            w.u64(c.queue as u64);
+        });
         self.list(&p.callers, |w, c| w.u64(*c as u64));
         self.list(&p.owns, |w, o| w.str(o));
     }
@@ -1124,6 +1130,7 @@ impl<'a> Rd<'a> {
             engine: self.kind()?,
             max_concurrent: self.usize()?,
             timeout: self.dur()?,
+            cpu: self.opt(|r| Some(crate::app::CpuCfg { run: r.dur()?, queue: r.usize()? }))?,
             callers: self.list(Rd::usize)?,
             owns: self.list(Rd::str)?,
         })
@@ -1197,6 +1204,7 @@ mod tests {
             memory_pages: Some(8),
             engine: Kind::Compiled,
             max_concurrent: 4,
+            cpu: Some(crate::app::CpuCfg { run: Duration::from_secs(9), queue: 7 }),
             timeout: Duration::from_secs(30),
             callers: vec![1],
             owns: vec!["main".into()],
@@ -1333,7 +1341,7 @@ mod tests {
             build: "abc".into(),
             engine: "both:16384:/var/lib/combd/builds".into(),
             aot_dir: Some("/aot".into()),
-            set: crate::cells::Settings { data: "/data".into(), threads: 2, idle: Duration::from_secs(60), max_awake: 1000, max_objects: 10_000, environ: std::sync::Arc::new(vec![b"A=1".to_vec()]), node: Some(3) },
+            set: crate::cells::Settings { data: "/data".into(), threads: 2, idle: Duration::from_secs(60), max_awake: 1000, max_objects: 10_000, cpu_threads: 2, environ: std::sync::Arc::new(vec![b"A=1".to_vec()]), node: Some(3) },
             sync_delay: Duration::ZERO,
             lock: true,
         };

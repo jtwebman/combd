@@ -81,6 +81,7 @@ curl -s https://n0.arena.combd.dev/_combd/stats
 | Field | What it is |
 |---|---|
 | `ev_instances`, `ev_requests` | Event-cell instances started, and the requests they took. |
+| `cpu_waiting`, `cpu_running`, `cpu_jobs` | [CPU workers'](processes.md#cpu-workers) jobs in line and running now, and how many have ended. |
 | `cells_restarts` | Times the cells' process died and the node started another ([Security](security.md#the-cells-own-process)). The cells' own counts, such as `objects_live`, `commits`, and the sessions', start over then. |
 | `procs` | Per `org/app/process`: `cpu_us`, its cells' run time with host calls, `slices`, and `engine`, `compiled` or `interpreted`. |
 | `node` | This node's number in a fleet, `null` on one node. |

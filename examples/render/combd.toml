@@ -1,0 +1,20 @@
+# A picture that takes seconds of CPU, beside a page that always answers.
+[app]
+name = "render"
+# Locally, browsers (and curl) send render.localhost to 127.0.0.1.
+domains = ["render.localhost"]
+
+[modules.render]
+engine = "interpreted"
+
+[http.web]
+module = "render"
+routes = ["/"]
+
+# On threads of its own: `web` answers however many of these run.
+[http.draw]
+module = "render"
+routes = ["/mandelbrot.bmp"]
+cpu = true
+run_ms = 20000
+queue = 20

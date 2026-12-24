@@ -56,6 +56,11 @@ mod linux {
         ("ptrace", false, Killed),
         ("read_memory_by_pid", false, Killed),
         ("signal_parent", false, Killed),
+        // A CPU worker's thread goes behind the others, and that's all.
+        ("nice_thread", false, Ok),
+        ("nice_further", false, Killed),
+        ("nice_parent", false, Killed),
+        ("nice_user", false, Killed),
         ("exec_memory", false, Killed),
         ("exec_memory_later", false, Killed),
         ("exec_memory", true, Ok),
@@ -217,6 +222,11 @@ mod linux {
                 errno(unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) })
             }
             "signal_parent" => errno(unsafe { libc::kill(ppid as i32, 0) }),
+            "nice_thread" => std::thread::spawn(combd_wall::nice_thread).join().unwrap(),
+            // (Further back, which needs no rights: it's the wall that says no.)
+            "nice_further" => errno(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, combd_wall::NICE + 1) }),
+            "nice_parent" => errno(unsafe { libc::setpriority(libc::PRIO_PROCESS, ppid as libc::id_t, combd_wall::NICE) }),
+            "nice_user" => errno(unsafe { libc::setpriority(libc::PRIO_USER, 0, combd_wall::NICE) }),
             "exec_memory" => map(libc::PROT_READ | libc::PROT_EXEC).map(drop),
             "exec_memory_later" => {
                 let p = map(libc::PROT_READ | libc::PROT_WRITE)?;

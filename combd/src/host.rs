@@ -53,6 +53,28 @@ pub struct HostState {
     pub ev_bytes: usize,
     pub ev_payload: Vec<u8>,
     pub next_ticket: u64,
+    /// A CPU worker's: when to stop it.
+    pub stop: Option<Stop>,
+}
+
+/// When a CPU worker's job must end (`cpu.rs`).
+#[derive(Clone, Debug)]
+pub struct Stop {
+    pub until: std::time::Instant,
+    /// Nobody wants its answer any more.
+    pub gone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Stop {
+    pub fn check(&self) -> Result<(), String> {
+        if self.gone.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("stopped: nobody waits for it any more".into());
+        }
+        if std::time::Instant::now() >= self.until {
+            return Err("stopped: it ran past run_ms".into());
+        }
+        Ok(())
+    }
 }
 
 /// What an event cell's callback asked for.

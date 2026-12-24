@@ -7,6 +7,7 @@
 
 use crate::stream;
 use crate::app::{App, ForCells, Sleep};
+use crate::cpu::{self, Cpu};
 use crate::engine::{CellVm, Engine, Outcome};
 use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
 use crate::msg::{frame, unframe, CellReq, Reply};
@@ -67,7 +68,7 @@ macro_rules! counts {
     };
 }
 
-counts!(objects_live, objects_opened, evictions, alarms_fired, alarms_failed, commits, fsyncs, checkpoints, fsyncs_slow, fsync_max_us, sessions_live, sessions_hibernated, sessions_woken, sessions_ready, sessions_waited, mailbox_refused, batched, ev_instances, ev_requests);
+counts!(objects_live, objects_opened, evictions, alarms_fired, alarms_failed, commits, fsyncs, checkpoints, fsyncs_slow, fsync_max_us, sessions_live, sessions_hibernated, sessions_woken, sessions_ready, sessions_waited, mailbox_refused, batched, ev_instances, ev_requests, cpu_waiting, cpu_running, cpu_jobs);
 
 /// Make an object's commits up to `gen` durable, then tell loop `back`.
 pub struct SyncJob {
@@ -129,6 +130,10 @@ pub struct Stats {
     /// Event cells: instances started, and requests they took.
     pub ev_instances: AtomicU64,
     pub ev_requests: AtomicU64,
+    /// CPU workers' jobs: waiting for a thread, running, and done.
+    pub cpu_waiting: AtomicU64,
+    pub cpu_running: AtomicU64,
+    pub cpu_jobs: AtomicU64,
     /// Per process (`org/app/proc`): the time its cells ran, in us, host
     /// calls included, and the slices they ran in. Each loop adds its own
     /// every 250 ms.
@@ -188,6 +193,8 @@ pub struct Settings {
     pub idle: Duration,
     pub max_awake: usize,
     pub max_objects: usize,
+    /// Threads for CPU workers (`cpu.rs`).
+    pub cpu_threads: usize,
     /// With no manifest: the node's own env vars, for its one program.
     pub environ: Arc<Vec<Vec<u8>>>,
     /// Fleet mode: this node's id.
@@ -246,7 +253,7 @@ impl<P> Progs<P> {
 
 /// What a cell wrote (stdout, stderr) in the request that trapped, for the
 /// log: a panic's message, from a guest that prints one (combd-sdk does).
-fn said<E: Engine>(cell: &mut Cell<E>) -> String {
+pub(crate) fn said<E: Engine>(cell: &mut Cell<E>) -> String {
     let out = &cell.host().out;
     if out.is_empty() {
         return String::new();
@@ -293,25 +300,37 @@ const EV_ANSWER: Duration = Duration::from_secs(30);
 const EV_TOTAL: Duration = Duration::from_secs(60);
 
 /// A warm cell, reused across requests like a Worker instance.
-struct Cell<E: Engine> {
-    vm: E::Vm,
-    st: HostState,
+pub(crate) struct Cell<E: Engine> {
+    pub vm: E::Vm,
+    pub st: HostState,
     /// Its process (`App::procs`).
     proc: usize,
 }
 
 impl<E: Engine> Cell<E> {
     /// The host state host calls see: the engine's own, if it keeps one.
-    fn host(&mut self) -> &mut HostState {
+    pub fn host(&mut self) -> &mut HostState {
         if self.vm.host_state().is_some() {
             self.vm.host_state().unwrap()
         } else {
             &mut self.st
         }
     }
+
+    /// What it waited for: the host call's result, and what `pg_read` gets.
+    /// `interp`: as `park`'s.
+    pub fn answer(&mut self, interp: bool, value: u64, out: Vec<u8>) {
+        if interp {
+            self.st.pg_out = out;
+            let r: &[u64] = if self.st.pending_results == 0 { &[] } else { &[value] };
+            self.vm.resume(r);
+        } else {
+            self.vm.db_done(value, out);
+        }
+    }
 }
 
-fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc: usize, environ: &Arc<Vec<Vec<u8>>>) -> std::io::Result<Cell<E>> {
+pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc: usize, environ: &Arc<Vec<Vec<u8>>>) -> std::io::Result<Cell<E>> {
     let mut vm = eng.spawn(&code.progs[app.procs[proc].prog]).map_err(std::io::Error::other)?;
     if let Some(pages) = app.procs[proc].memory_pages {
         vm.cap_memory(pages).map_err(std::io::Error::other)?;
@@ -357,6 +376,24 @@ struct Task<E: Engine> {
     more: Vec<Origin>,
 }
 
+/// Who waits for an answer from the node.
+enum Waiter<E: Engine> {
+    /// A cell of this loop's, and how it's paused (`park`'s `interp`).
+    Here(Box<Task<E>>, bool),
+    /// A CPU worker's job, on its own thread (`CellLoop::jobs`).
+    Job(u64),
+}
+
+/// A CPU worker's job, at the loop its request came to.
+struct Job {
+    origin: Origin,
+    proc: usize,
+    /// Postgres handles it opened (they close with it).
+    pg: Vec<u64>,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    answers: Sender<(u64, Vec<u8>)>,
+}
+
 /// A worker's request whose bodies are streams (`stream_mb`).
 struct Flow<E: Engine> {
     /// The request's body, from the node; the answer's, to it.
@@ -367,8 +404,8 @@ struct Flow<E: Engine> {
     /// The client is gone.
     gone: bool,
     crashed: bool,
-    /// Its cell, waiting (and as `park`'s `interp`).
-    wait: Option<(Task<E>, bool, Want)>,
+    /// Its cell, waiting.
+    wait: Option<(Waiter<E>, Want)>,
 }
 
 /// What a stream's cell waits to do.
@@ -459,7 +496,7 @@ const HIBERNATE: &str = "do HIBERNATE /";
 const BYTES: &str = "combd_bytes";
 
 /// `req` as this module takes it.
-fn as_taken<V: CellVm>(vm: &mut V, req: CellReq) -> CellReq {
+pub(crate) fn as_taken<V: CellVm>(vm: &mut V, req: CellReq) -> CellReq {
     let req = if vm.has_export(crate::app::HEADERS) { req } else { req.without_head() };
     if vm.has_export(BYTES) { req } else { req.into_text() }
 }
@@ -528,8 +565,12 @@ pub(crate) struct CellLoop<'a, E: Engine> {
     ws_lost: std::collections::HashSet<u64>,
     /// Cells waiting on the database, by park number; and the Postgres
     /// handles cells on this loop hold.
-    parked: HashMap<u64, (Task<E>, bool)>,
+    parked: HashMap<u64, Waiter<E>>,
     next_park: u64,
+    /// CPU workers' threads, and this loop's jobs there.
+    cpu: &'a Cpu<E::Program>,
+    jobs: HashMap<u64, Job>,
+    next_job: u64,
     /// Requests whose bodies are streams, by token.
     flows: HashMap<u64, Flow<E>>,
     /// The cells': each handle's object (it outlives requests), or `None`
@@ -554,7 +595,7 @@ pub(crate) struct CellLoop<'a, E: Engine> {
 
 impl<'a, E: Engine> CellLoop<'a, E> {
     /// A loop's cells, with nothing deployed yet (`Down::Deploy`).
-    pub(crate) fn new(eng: &'a E, set: &'a Settings, cells: &'a Cells, progs: &'a Progs<E::Program>, me: usize) -> CellLoop<'a, E> {
+    pub(crate) fn new(eng: &'a E, set: &'a Settings, cells: &'a Cells, progs: &'a Progs<E::Program>, cpu: &'a Cpu<E::Program>, me: usize) -> CellLoop<'a, E> {
         CellLoop {
             round: (0, None),
             round_used: HashMap::new(),
@@ -583,6 +624,9 @@ impl<'a, E: Engine> CellLoop<'a, E> {
             ws_lost: Default::default(),
             parked: HashMap::new(),
             next_park: 0,
+            cpu,
+            jobs: HashMap::new(),
+            next_job: 0,
             flows: HashMap::new(),
             pg_of: HashMap::new(),
             ev_mode: vec![],
@@ -609,7 +653,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// The cells' own loop: the node's messages in from `line`, fsyncs done
     /// from `fsyncs` (`waker`'s token), their turn, their messages out. It
     /// ends when the node closes its end.
-    pub(crate) fn run(&mut self, mut line: End, mut poll: Poll, fsyncs: Receiver<Done>) -> std::io::Result<()> {
+    pub(crate) fn run(&mut self, mut line: End, mut poll: Poll, fsyncs: Receiver<Done>, cpu: Receiver<cpu::Say>) -> std::io::Result<()> {
         poll.registry().register(&mut line.s, LINE, Interest::READABLE)?;
         let mut events = Events::with_capacity(64);
         let mut writable = false;
@@ -622,6 +666,9 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             while let Ok(done) = fsyncs.try_recv() {
                 self.fsynced(done);
+            }
+            while let Ok(say) = cpu.try_recv() {
+                self.job_said(say)?;
             }
             if events.iter().any(|e| e.token() == LINE && (e.is_readable() || e.is_read_closed())) {
                 if !line.fill(events.iter().any(|e| e.token() == LINE && e.is_read_closed()))? {
@@ -1176,36 +1223,48 @@ impl<E: Engine> CellLoop<'_, E> {
     /// cell (paused, no CPU) until the answer is back. `interp`: it paused at
     /// a host call (the interpreter); else on its fiber (compiled).
     fn park(&mut self, t: Task<E>, op: crate::host::DbOp, interp: bool) {
+        self.wait_for(Waiter::Here(Box::new(t), interp), op)
+    }
+
+    /// A waiter's request, process, and object, if it's still there.
+    fn of<'t>(&'t self, w: &'t Waiter<E>) -> Option<(Origin, usize, Option<&'t String>, &'t Vec<u64>)> {
+        match w {
+            Waiter::Here(t, _) => Some((t.origin, t.cell.proc, t.obj.as_ref(), &t.pg)),
+            Waiter::Job(id) => self.jobs.get(id).map(|j| (j.origin, j.proc, None, &j.pg)),
+        }
+    }
+
+    fn wait_for(&mut self, w: Waiter<E>, op: crate::host::DbOp) {
         use crate::host::DbOp;
         if matches!(op, DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_)) {
-            return self.flow_op(t, op, interp);
+            return self.flow_op(w, op);
         }
+        let Some((_, proc, obj, pg)) = self.of(&w) else { return };
         // A call to another process: nothing to do with the database.
         if let DbOp::Call(msg) = op {
             self.next_park += 1;
             let park = self.next_park;
-            let from = t.cell.proc;
-            self.parked.insert(park, (t, interp));
-            let _ = self.up(Up::Call { to: Some(CallTo::Park(park)), from, msg });
+            self.parked.insert(park, w);
+            let _ = self.up(Up::Call { to: Some(CallTo::Park(park)), from: proc, msg });
             return;
         }
         let fail = |m: String| json_err(&m);
         // May this cell use handle `h`? Its object's, or its request's.
-        let owns = |me: &Self, t: &Task<E>, h: u64| match &t.obj {
-            Some(n) => me.objects.get(n).is_some_and(|o| o.pg.contains(&h)),
-            None => t.pg.contains(&h),
+        let owns = |h: u64| match obj {
+            Some(n) => self.objects.get(n).is_some_and(|o| o.pg.contains(&h)),
+            None => pg.contains(&h),
         };
         let ask = match op {
             DbOp::Call(_) | DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_) => unreachable!("handled above"),
-            DbOp::Open(_) if t.obj.as_ref().is_some_and(|n| self.sessions.contains_key(n)) => {
-                return self.db_resume(t, interp, 0, fail("pg_open: a socket process uses pooled queries (pg_query with no handle)".into()));
+            DbOp::Open(_) if obj.is_some_and(|n| self.sessions.contains_key(n)) => {
+                return self.db_resume(w, 0, fail("pg_open: a socket process uses pooled queries (pg_query with no handle)".into()));
             }
             DbOp::Fetch(req) => DbAsk::Fetch(req),
             DbOp::Open(req) => DbAsk::Open(req),
             DbOp::Query(0, req) => DbAsk::Query(req),
             DbOp::Query(h, req) => {
-                if !owns(self, &t, h) {
-                    return self.db_resume(t, interp, 0, fail(format!("pg_query: no such handle {h}")));
+                if !owns(h) {
+                    return self.db_resume(w, 0, fail(format!("pg_query: no such handle {h}")));
                 }
                 if let Some(o) = self.pg_of.get(&h).and_then(|(n, _)| n.clone()).and_then(|n| self.objects.get_mut(&n)) {
                     o.pg_used = Instant::now();
@@ -1213,25 +1272,35 @@ impl<E: Engine> CellLoop<'_, E> {
                 DbAsk::QueryOn(h, req)
             }
             DbOp::Close(h) => {
-                let ok = owns(self, &t, h);
+                let (ok, mut w) = (owns(h), w);
                 if ok {
                     self.pg_close(h);
                 }
-                let mut t = t;
-                t.pg.retain(|&x| x != h);
-                return self.db_resume(t, interp, (!ok) as u64, vec![]);
+                if let Some(pg) = self.pg_mut(&mut w) {
+                    pg.retain(|&x| x != h);
+                }
+                return self.db_resume(w, (!ok) as u64, vec![]);
             }
         };
         self.next_park += 1;
         let park = self.next_park;
-        let proc = t.cell.proc;
-        self.parked.insert(park, (t, interp));
+        self.parked.insert(park, w);
         let _ = self.up(Up::Db { to: CallTo::Park(park), proc, ask });
+    }
+
+    /// The handles a waiter's request opened.
+    fn pg_mut<'t>(&'t mut self, w: &'t mut Waiter<E>) -> Option<&'t mut Vec<u64>> {
+        match w {
+            Waiter::Here(t, _) => Some(&mut t.pg),
+            Waiter::Job(id) => self.jobs.get_mut(id).map(|j| &mut j.pg),
+        }
     }
 
     /// A database call is back: hand the answer to its cell, and run it again.
     fn db_done(&mut self, park: u64, done: Back) {
-        let Some((mut t, interp)) = self.parked.remove(&park) else {
+        // (A job may have been stopped meanwhile.)
+        let w = self.parked.remove(&park).filter(|w| self.of(w).is_some());
+        let Some(mut w) = w else {
             if let Back::Handle(h, _) = done {
                 let _ = self.up(Up::DbClose(h));
             }
@@ -1241,34 +1310,38 @@ impl<E: Engine> CellLoop<'_, E> {
             Back::Answer(a) => (a.len() as u64, a),
             Back::Failed(e) => (0, json_err(&e)),
             Back::Handle(h, idle) => {
-                self.pg_of.insert(h, (t.obj.clone(), idle));
-                match &t.obj {
+                let obj = self.of(&w).and_then(|(_, _, obj, _)| obj.cloned());
+                self.pg_of.insert(h, (obj.clone(), idle));
+                match &obj {
                     Some(n) => {
                         if let Some(o) = self.objects.get_mut(n) {
                             o.pg.push(h);
                             o.pg_used = Instant::now();
                         }
-                        let n = n.clone();
-                        self.anchor(&n);
+                        self.anchor(n);
                     }
-                    None => t.pg.push(h),
+                    None => {
+                        if let Some(pg) = self.pg_mut(&mut w) {
+                            pg.push(h);
+                        }
+                    }
                 }
                 (h, vec![])
             }
         };
-        self.db_resume(t, interp, value, out);
+        self.db_resume(w, value, out);
     }
 
     /// A stream call of a request's cell. It waits in its `Flow` until
     /// `flow_go` finds it can be done.
-    fn flow_op(&mut self, t: Task<E>, op: crate::host::DbOp, interp: bool) {
+    fn flow_op(&mut self, w: Waiter<E>, op: crate::host::DbOp) {
         use crate::host::DbOp;
-        let token = match t.origin {
-            Origin::Token(k) if t.obj.is_none() => k,
-            _ => return self.db_resume(t, interp, GONE, vec![]),
+        let token = match self.of(&w) {
+            Some((Origin::Token(k), _, None, _)) => k,
+            _ => return self.db_resume(w, GONE, vec![]),
         };
         // Not a stream's (no `stream_mb`), or called out of order.
-        let Some(f) = self.flows.get_mut(&token) else { return self.db_resume(t, interp, GONE, vec![]) };
+        let Some(f) = self.flows.get_mut(&token) else { return self.db_resume(w, GONE, vec![]) };
         let want = match op {
             DbOp::BodyRead(cap) if cap > 0 => Want::Read(cap),
             DbOp::AnswerWrite(b) if f.started => Want::Write(b, 0),
@@ -1277,11 +1350,11 @@ impl<E: Engine> CellLoop<'_, E> {
                 let mut reply = Reply::from_cell(head);
                 reply.body.clear();
                 let _ = self.up(Up::AnswerStart { token, reply });
-                return self.db_resume(t, interp, 0, vec![]);
+                return self.db_resume(w, 0, vec![]);
             }
-            _ => return self.db_resume(t, interp, GONE, vec![]),
+            _ => return self.db_resume(w, GONE, vec![]),
         };
-        f.wait = Some((t, interp, want));
+        f.wait = Some((w, want));
         self.flow_go(token);
     }
 
@@ -1289,9 +1362,9 @@ impl<E: Engine> CellLoop<'_, E> {
     /// done now, do it, and the cell goes on.
     fn flow_go(&mut self, token: u64) {
         let Some(f) = self.flows.get_mut(&token) else { return };
-        let Some((t, interp, want)) = f.wait.take() else { return };
+        let Some((w, want)) = f.wait.take() else { return };
         if f.gone {
-            return self.db_resume(t, interp, GONE, vec![]);
+            return self.db_resume(w, GONE, vec![]);
         }
         match want {
             Want::Read(cap) => match f.rx.read(cap) {
@@ -1299,10 +1372,10 @@ impl<E: Engine> CellLoop<'_, E> {
                     if told > 0 {
                         let _ = self.up(Up::BodyMore { token, n: told });
                     }
-                    self.db_resume(t, interp, b.len() as u64, b);
+                    self.db_resume(w, b.len() as u64, b);
                 }
-                stream::Got::Wait => f.wait = Some((t, interp, Want::Read(cap))),
-                stream::Got::End(e) => self.db_resume(t, interp, if e == stream::End::Whole { 0 } else { GONE }, vec![]),
+                stream::Got::Wait => f.wait = Some((w, Want::Read(cap))),
+                stream::Got::End(e) => self.db_resume(w, if e == stream::End::Whole { 0 } else { GONE }, vec![]),
             },
             Want::Write(b, sent) => {
                 let n = f.tx.take(b.len() - sent);
@@ -1310,7 +1383,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 let bytes = b[sent..sent + n].to_vec();
                 let len = b.len() as u64;
                 if !all {
-                    f.wait = Some((t, interp, Want::Write(b, sent + n)));
+                    f.wait = Some((w, Want::Write(b, sent + n)));
                     if n > 0 {
                         let _ = self.up(Up::AnswerBytes { token, bytes });
                     }
@@ -1319,7 +1392,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 if n > 0 {
                     let _ = self.up(Up::AnswerBytes { token, bytes });
                 }
-                self.db_resume(t, interp, len, vec![]);
+                self.db_resume(w, len, vec![]);
             }
         }
     }
@@ -1334,15 +1407,86 @@ impl<E: Engine> CellLoop<'_, E> {
         self.flow_go(token);
     }
 
-    fn db_resume(&mut self, mut t: Task<E>, interp: bool, value: u64, out: Vec<u8>) {
-        if interp {
-            t.cell.st.pg_out = out;
-            let r: &[u64] = if t.cell.st.pending_results == 0 { &[] } else { &[value] };
-            t.cell.vm.resume(r);
-        } else {
-            t.cell.vm.db_done(value, out);
+    fn db_resume(&mut self, w: Waiter<E>, value: u64, out: Vec<u8>) {
+        match w {
+            Waiter::Here(mut t, interp) => {
+                t.cell.answer(interp, value, out);
+                self.tasks.push_back(*t);
+            }
+            Waiter::Job(id) => {
+                if let Some(j) = self.jobs.get(&id) {
+                    let _ = j.answers.send((value, out));
+                }
+            }
         }
-        self.tasks.push_back(t);
+    }
+
+    /// A request for a CPU worker: in line for a thread.
+    fn job_start(&mut self, origin: Origin, proc: usize, req: CellReq, cfg: crate::app::CpuCfg) -> std::io::Result<()> {
+        if self.cpu.threads == 0 {
+            return self.answer(origin, Reply::new(503, "{\"error\":\"no CPU threads on this node (COMBD_CPU_THREADS)\"}"));
+        }
+        self.next_job += 1;
+        let (id, gone) = (self.next_job, Arc::<std::sync::atomic::AtomicBool>::default());
+        let (answers, rx) = channel();
+        let org = self.app.tenants[self.app.procs[proc].tenant].org.clone();
+        let ask = cpu::Ask { back: self.me, id, org, proc, app: self.app.clone(), code: self.code.clone(), environ: self.environ_for(proc), req, gone: gone.clone(), answers: rx };
+        if !self.cpu.push(ask, cfg.queue) {
+            self.overloaded(origin);
+            return Ok(());
+        }
+        self.jobs.insert(id, Job { origin, proc, pg: vec![], gone, answers });
+        Ok(())
+    }
+
+    /// Word from a job's thread.
+    fn job_said(&mut self, say: cpu::Say) -> std::io::Result<()> {
+        let (id, answer, said, out, ns) = match say {
+            cpu::Say::Op { id, op } => {
+                self.wait_for(Waiter::Job(id), op);
+                return Ok(());
+            }
+            cpu::Say::Done { id, answer, said, out, ns } => (id, answer, said, out, ns),
+        };
+        let Some(j) = self.jobs.remove(&id) else { return Ok(()) };
+        self.cells.stats.cpu_jobs.fetch_add(1, Relaxed);
+        self.ran_for(j.proc, ns, 1);
+        for h in j.pg {
+            self.pg_close(h);
+        }
+        let reply = match answer {
+            Ok(a) => {
+                for m in out {
+                    if let WsOut::Message(msg) = m {
+                        let _ = self.up(Up::Call { to: None, from: j.proc, msg });
+                    }
+                }
+                Reply::from_cell(a)
+            }
+            Err(why) => {
+                eprintln!("a CPU worker's job failed: {why}{said}");
+                if let Origin::Token(k) = j.origin {
+                    if let Some(f) = self.flows.get_mut(&k) {
+                        f.crashed = true;
+                    }
+                }
+                Reply::new(500, format!("{{\"error\":{why:?}}}"))
+            }
+        };
+        self.answer(j.origin, reply)
+    }
+
+    /// Nobody waits for request `token` any more: if it's a CPU worker's, it
+    /// leaves the line, or stops.
+    fn job_stop(&mut self, token: u64) {
+        let Some((&id, j)) = self.jobs.iter_mut().find(|(_, j)| matches!(j.origin, Origin::Token(t) if t == token)) else { return };
+        j.gone.store(true, Relaxed);
+        // No more answers: that ends a wait.
+        j.answers = channel().0;
+        if self.cpu.forget(self.me, id) {
+            self.jobs.remove(&id);
+            let _ = self.answer(Origin::Token(token), Reply::new(499, ""));
+        }
     }
 
     /// A request committed: its handshake joined the socket list, and the
@@ -1384,6 +1528,7 @@ impl<E: Engine> CellLoop<'_, E> {
             Down::AnswerMore { token, n } => self.flow_down(token, |f| f.tx.more(n)),
             Down::Cancel(t) => {
                 self.cancelled.insert(t);
+                self.job_stop(t);
                 self.flow_down(t, |f| {
                     // What it hasn't read goes now, not when it next asks.
                     (f.gone, f.rx) = (true, stream::Rx::default());
@@ -1402,6 +1547,9 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
             }
             Down::Stats => {
+                let (waiting, running) = self.cpu.load();
+                self.cells.stats.cpu_waiting.store(waiting, Relaxed);
+                self.cells.stats.cpu_running.store(running, Relaxed);
                 let _ = self.up(Up::Stats(self.cells.stats.counts()));
             }
             Down::Deploy(d) => {
@@ -2117,11 +2265,15 @@ impl<E: Engine> CellLoop<'_, E> {
     /// one idle past keep-alive, or a TLS handshake that drags, just closes.
     /// WebSockets and requests at work are left alone.
     fn ran(&mut self, proc: usize, at: Instant, slices: u64) {
+        self.ran_for(proc, at.elapsed().as_nanos() as u64, slices);
+    }
+
+    fn ran_for(&mut self, proc: usize, ns: u64, slices: u64) {
         if self.ran.len() <= proc {
             self.ran.resize(proc + 1, (0, 0));
         }
         let r = &mut self.ran[proc];
-        r.0 += at.elapsed().as_nanos() as u64;
+        r.0 += ns;
         r.1 += slices;
     }
 
@@ -2154,6 +2306,9 @@ impl<E: Engine> CellLoop<'_, E> {
             if let Origin::Token(k) = origin {
                 self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, crashed: false, wait: None });
             }
+        }
+        if let Some(cfg) = self.app.procs[p].cpu {
+            return self.job_start(origin, p, req, cfg);
         }
         if self.ev_mode[p] {
             return self.ev_request(origin, p, req);
@@ -2227,8 +2382,8 @@ impl<E: Engine> CellLoop<'_, E> {
             if self.app.procs[p].retired {
                 continue;
             }
-            // A ws process's sessions start their own.
-            if self.app.procs[p].socket {
+            // A ws process's sessions start their own, and a CPU worker's jobs.
+            if self.app.procs[p].socket || self.app.procs[p].cpu.is_some() {
                 continue;
             }
             let mut first = fresh(self.eng, &self.app, &self.code, p, &self.environ_for(p))?;
@@ -2662,6 +2817,9 @@ pub fn check<E: Engine>(eng: &E, progs: &Progs<E::Program>, app: &App) -> Result
         if let (true, Sleep::Auto, Some(note)) = (p.socket, p.sleep, eng.note(&code.progs[p.prog])) {
             eprintln!("combd     warning: {}/{}: {note}", app.tenants[p.tenant].key(), p.name);
         }
+        if p.cpu.is_some() && eng.spawn(&code.progs[p.prog])?.has_export("on_request") {
+            return Err(format!("{}/{}: cpu = true is for a module with `handle`: this one (`on_request`, combd-sdk's cell_async!) takes many requests at once, on an event loop", app.tenants[p.tenant].key(), p.name));
+        }
         if let Some(pages) = p.memory_pages {
             let mut vm = eng.spawn(&code.progs[p.prog])?;
             vm.cap_memory(pages).map_err(|e| format!("{}/{}: {e}", app.tenants[p.tenant].key(), p.name))?;
@@ -2941,13 +3099,15 @@ where
     E::Program: Sync + Send,
 {
     use std::io::{Read, Write};
-    let (mut loops, mut to) = (vec![], vec![]);
+    let (mut loops, mut to, mut says) = (vec![], vec![], vec![]);
     for s in ends {
         let poll = Poll::new()?;
         let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE)?);
         let (tx, rx) = std::sync::mpsc::channel();
         s.set_nonblocking(true)?;
-        loops.push((poll, rx, mio::net::UnixStream::from_std(s)));
+        let (say, said) = std::sync::mpsc::channel();
+        loops.push((poll, rx, said, mio::net::UnixStream::from_std(s)));
+        says.push((say, waker.clone()));
         to.push((tx, waker));
     }
     let cells = Cells::start(&start.set.data, start.sync_delay, move |back, done| {
@@ -2956,14 +3116,18 @@ where
         let _ = waker.wake();
     });
     let progs = Progs::new();
-    let (set, cells, progs) = (&start.set, &cells, &progs);
+    let cpu = Cpu::new(start.set.cpu_threads, says);
+    let (set, cells, progs, cpu) = (&start.set, &cells, &progs, &cpu);
     std::thread::scope(|sc| {
-        for (me, (poll, rx, s)) in loops.into_iter().enumerate() {
+        for n in 0..cpu.threads {
+            std::thread::Builder::new().name(format!("cpu-{n}")).spawn_scoped(sc, move || cpu::work(eng, cpu)).expect("CPU thread");
+        }
+        for (me, (poll, rx, said, s)) in loops.into_iter().enumerate() {
             std::thread::Builder::new()
                 .name(format!("cells-{me}"))
                 .spawn_scoped(sc, move || {
-                    let mut c = CellLoop::new(eng, set, cells, progs, me);
-                    match c.run(End::new(s, usize::MAX), poll, rx) {
+                    let mut c = CellLoop::new(eng, set, cells, progs, cpu, me);
+                    match c.run(End::new(s, usize::MAX), poll, rx, said) {
                         // The node's gone mid-write: as good as closed.
                         Err(e) if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => {}
                         Err(e) => eprintln!("cells loop stopped: {e}"),
@@ -2989,6 +3153,7 @@ where
                 break;
             }
         }
+        cpu.close();
     });
     Ok(())
 }

@@ -39,6 +39,11 @@ pub trait Host {
     fn call(&mut self, import: u32, args: &[u64], mem: &mut [u8]) -> Result<u64, String>;
     fn boxed_clone(&self) -> Box<dyn Host>;
     fn out(&self) -> Vec<u8>;
+    /// Asked when a slice is used up: should the call end here? (A CPU
+    /// worker's time is up, or nobody wants its answer.)
+    fn stop(&mut self) -> bool {
+        false
+    }
     /// So the embedder can reach its own host state.
     fn as_any(&mut self) -> &mut dyn std::any::Any;
 }
@@ -150,11 +155,15 @@ impl Ctx {
     #[inline(never)]
     pub fn out_of_fuel(&mut self) -> Result<(), Trap> {
         self.budget -= self.slice;
-        if self.budget <= 0 {
+        if self.budget <= 0 || self.host.stop() {
             return Err(Trap::OutOfFuel);
         }
         #[cfg(feature = "guard")]
         if crate::fiber::yield_now() {
+            // (Resumed only to end: the cell is being dropped.)
+            if self.host.stop() {
+                return Err(Trap::OutOfFuel);
+            }
             self.fuel = self.slice;
             return Ok(());
         }

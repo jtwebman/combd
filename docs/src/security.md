@@ -167,8 +167,9 @@ for good:
   is everything else on the machine.
 - **System calls** (seccomp): a short list, the ones it is seen to make.
   It can't open a socket, connect anywhere, run a program, start a
-  process, trace or read another process, or signal one. A call off the
-  list kills it, and the node says why.
+  process, trace or read another process, or signal one. The one priority
+  it can change is its own thread's, to a set lower one (a CPU worker's).
+  A call off the list kills it, and the node says why.
 - **No code of its own**: with only interpreted modules, no memory can be
   made executable. Compiled builds need it, so a node that loads them
   allows it.

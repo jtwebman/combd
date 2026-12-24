@@ -86,6 +86,8 @@ pub struct Proc {
     pub engine: crate::engine::Kind,
     pub max_concurrent: usize,
     pub timeout: Duration,
+    /// `cpu = true`: its requests run on the CPU threads (`cpu.rs`).
+    pub cpu: Option<CpuCfg>,
     /// Processes (of its app) that may `call` or `send` to this one.
     pub callers: Vec<usize>,
     /// Pools (of its app) this one may lease from.
@@ -97,6 +99,14 @@ pub struct Proc {
 
 /// How an idle session sleeps (`hibernate`): the host keeps what its cell
 /// changed (`Auto`), the app hands back its state (`App`), or it stays warm.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CpuCfg {
+    /// `run_ms`: the longest a job may have its thread, waits and all.
+    pub run: Duration,
+    /// `queue`: the most that may wait for a thread. Past it, 503.
+    pub queue: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Sleep {
     Auto,
@@ -299,7 +309,7 @@ impl App {
 
     /// One program, the old routes.
     pub fn single(wasm: &[u8], max_concurrent: usize) -> App {
-        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), callers: vec![], owns: vec![], fetch: vec![] };
+        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), cpu: None, callers: vec![], owns: vec![], fetch: vec![] };
         let tenant = Tenant { org: String::new(), app: "main".into(), domains: vec![], environ: Arc::default(), pools: vec![], statics: None };
         let prog = Prog { wasm: wasm.into(), kind: None, what: "the module".into() };
         App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router { headers: exports(wasm, HEADERS), ..Router::legacy() }, by_hash: HashMap::new(), gone: vec![] }
@@ -438,6 +448,10 @@ impl App {
                     mailbox: p.settings.get("mailbox").and_then(serde_json::Value::as_u64).map_or(usize::MAX, |n| n as usize),
                     engine: kind,
                     memory_pages: p.settings.get("memory_kb").and_then(serde_json::Value::as_u64).map(|kb| kb.div_ceil(64) as u32),
+                    cpu: (p.settings.get("cpu").and_then(serde_json::Value::as_bool) == Some(true)).then(|| {
+                        let or = |k: &str, d: u64| p.settings.get(k).and_then(serde_json::Value::as_u64).unwrap_or(d);
+                        CpuCfg { run: Duration::from_millis(or("run_ms", 60_000)), queue: or("queue", 100) as usize }
+                    }),
                     max_concurrent: n("max_concurrent").max(1) as usize,
                     timeout: Duration::from_millis(n("timeout_ms")),
                     callers: p.callers.iter().filter_map(|c| index(c)).collect(),

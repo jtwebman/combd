@@ -238,7 +238,7 @@ fn one(seed: u64, slow: Duration, st: &mut Stats) {
             (args[0], args[1], args[2]) = (1, 0, k as u64);
         }
         if name == "alarm_set" && arity >= 1 && rng.chance(0.5) {
-            args[0] = (rng.below(3) as i64 - 1) as u64 * rng.below(1 << 40);
+            args[0] = ((rng.below(3) as i64 - 1) as u64).wrapping_mul(rng.below(1 << 40));
         }
         // As V8 tests its sandbox: the cell may have rewritten any of its
         // memory since the last call, so what the host wrote back, and the

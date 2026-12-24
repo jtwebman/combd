@@ -416,6 +416,7 @@ otherwise.
 |---|---|---|
 | `COMBD_DATA` | `data` | Where objects, the catalog's copy, and builds live. |
 | `COMBD_THREADS` | the CPU count | Event loops. |
+| `COMBD_CPU_THREADS` | half the CPU count, at least 1 | Threads for [CPU workers](processes.md#cpu-workers), so jobs at once. 0: this node takes none, and their requests get a 503. |
 | `COMBD_LOCKDOWN` | on | `off` runs the cells' process without its lockdown ([Security](security.md#the-cells-own-process)). |
 | `COMBD_IDLE_MS` | 60000 | An object idle this long leaves memory. |
 | `COMBD_MAX_OBJECTS` | 10000 | Objects in memory, per loop. |

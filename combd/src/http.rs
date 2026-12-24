@@ -133,6 +133,9 @@ pub(crate) const TICK: Duration = Duration::from_millis(100);
 
 pub struct Config {
     pub threads: usize,
+    /// Threads for CPU workers, beside the loops (`COMBD_CPU_THREADS`, half
+    /// the cores by default, at least 1; 0: this node takes no CPU work).
+    pub cpu_threads: usize,
     /// Cells' HTTP requests to the outside.
     pub fetch: Arc<crate::fetch::Fetcher>,
     pub data: PathBuf,
@@ -331,6 +334,7 @@ impl Config {
             #[cfg(test)]
             cells_kill: Default::default(),
             threads: num("COMBD_THREADS", std::thread::available_parallelism().map_or(1, |n| n.get())),
+            cpu_threads: num("COMBD_CPU_THREADS", std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))),
             data: PathBuf::from(std::env::var("COMBD_DATA").unwrap_or_else(|_| "data".into())),
             idle: Duration::from_millis(num("COMBD_IDLE_MS", 60_000) as u64),
             max_objects: num("COMBD_MAX_OBJECTS", 10_000),
@@ -680,6 +684,11 @@ struct Conn {
     peer: Option<std::net::IpAddr>,
     /// How the request at work was asked (its answer goes out by it).
     asked: edge::Asked,
+    /// Its request is a CPU worker's, whose client hung up: it's not one
+    /// that's only done sending, as others are taken to be. A job for nobody
+    /// would hold a core.
+    cpu: bool,
+    left: bool,
 }
 
 /// A request whose bodies are streams, at its connection.
@@ -1423,7 +1432,7 @@ pub fn serve_live<E: Engine>(eng: &E, live: &Live, port: u16, cfg: Config) {
 fn start_cells<E: Engine>(eng: &E, cfg: &Config) -> cells::Link {
     std::fs::create_dir_all(&cfg.data).unwrap_or_else(|e| panic!("create the data directory {}: {e}", cfg.data.display()));
     let objects = crate::store::objects_dir(&cfg.data).unwrap_or_else(|e| panic!("the objects' folder in {}: {e}", cfg.data.display()));
-    let set = cells::Settings { data: objects, threads: cfg.threads, idle: cfg.idle, max_awake: cfg.max_awake, max_objects: cfg.max_objects, environ: cfg.environ.clone(), node: cfg.fleet.as_ref().map(|f| f.node) };
+    let set = cells::Settings { data: objects, threads: cfg.threads, idle: cfg.idle, max_awake: cfg.max_awake, max_objects: cfg.max_objects, cpu_threads: cfg.cpu_threads, environ: cfg.environ.clone(), node: cfg.fleet.as_ref().map(|f| f.node) };
     let start = line::Start { build: if cfg.cells_child { cells::build_id() } else { String::new() }, engine: eng.child(), aot_dir: std::env::var_os("COMBD_AOT_DIR").map(PathBuf::from), set, sync_delay: cfg.sync_delay, lock: cfg.lockdown };
     cells::start(start, cfg.cells_child).unwrap_or_else(|e| panic!("the cells: {e}"))
 }
@@ -2031,6 +2040,7 @@ impl Loop<'_> {
                             // The peer is done sending (or past a limit): answer
                             // what's buffered, then close.
                             c.close_after = true;
+                            c.left = c.cpu && c.busy && c.peer_done;
                         }
                         touched.push(id);
                     }
@@ -2689,7 +2699,7 @@ impl Loop<'_> {
     fn stats_page(&self, c: &cells::Counts) -> String {
         let s = &self.sh.stats;
         let body = format!(
-            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cells_restarts\":{}}}",
+            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cpu_waiting\":{},\"cpu_running\":{},\"cpu_jobs\":{},\"cells_restarts\":{}}}",
             c.objects_live,
             c.objects_opened,
             c.evictions + s.evictions.load(Relaxed),
@@ -2737,6 +2747,9 @@ impl Loop<'_> {
             s.pressure.load(Relaxed),
             c.ev_instances,
             c.ev_requests,
+            c.cpu_waiting,
+            c.cpu_running,
+            c.cpu_jobs,
             s.cells_restarts.load(Relaxed)
         );
         // Per process: the time its cells ran (us, host calls in) and their slices.
@@ -2961,7 +2974,7 @@ impl Loop<'_> {
         });
         self.poll.registry().register(&mut s, Token(id), Interest::READABLE)?;
         self.next_gen += 1;
-        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false, peer, asked: edge::Asked::default() });
+        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false, peer, asked: edge::Asked::default(), cpu: false, left: false });
         Ok(id)
     }
 
@@ -3455,7 +3468,7 @@ impl Loop<'_> {
             c.rbuf.clear();
             return Ok(());
         }
-        let closed = failed || (done && (c.peer_done || c.linger.is_some_and(|t| t.elapsed() >= LINGER)));
+        let closed = failed || c.left || (done && (c.peer_done || c.linger.is_some_and(|t| t.elapsed() >= LINGER)));
         if closed {
             if c.ws.as_ref().is_some_and(|w| !w.gone) {
                 // Gone without a close frame (RFC 6455's 1006).
@@ -3529,6 +3542,7 @@ impl Loop<'_> {
             }
         };
         c.busy = true;
+        c.cpu = matches!(&req, Req::Cell(p, _) if self.app.procs[*p].cpu.is_some());
         match req {
             // A new socket is new work: not while memory is short.
             Req::Upgrade(..) | Req::Session(..) if self.full() => {
