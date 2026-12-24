@@ -330,6 +330,36 @@ durable objects and WebSocket sessions in the same module.
 [`examples/quotes`](https://github.com/jtwebman/combd/tree/main/examples/quotes)
 is a small app that does.
 
+### In a durable object
+
+A durable object with
+[`max_concurrent`](processes.md#many-requests-at-once) takes other requests
+while one waits. Its handler is async too: `cell_async!(worker, async
+object)`.
+
+```rust
+async fn object(req: Request<'_>) -> Response {
+    // Committed before the call goes out.
+    sql::run("INSERT INTO orders (id, state) VALUES (?, 'asked')", &[json!(req.body)]).unwrap();
+    let r = task::call(&json!({ "to": "stock", "path": "/take", "body": req.body })).await;
+    // Others ran meanwhile. This commits with the answer.
+    let state = if r["status"] == 200 { "ok" } else { "none left" };
+    sql::run("UPDATE orders SET state = ? WHERE id = ? AND state = 'asked'", &[json!(state), json!(req.body)]).unwrap();
+    Response::text(200, state)
+}
+
+cell_async!(worker, async object);
+```
+
+`sql`, `alarm`, `send_durable`, `tick_every`, and `ws` are as in any object,
+and commit or leave with the stretch they're in. Only what waits differs: use
+those in `task`, and `.wait(..)` for `fetch` and `redis`.
+The plain ones crash the request. `task::send` goes out once the stretch is
+safe, and not at all if it crashes.
+
+If the module has no worker, `cell_async!(object)` is enough. One function
+can be both: `Request::kind` is `do` for an object's.
+
 ## WebSockets: `ws`
 
 A durable object can hold many WebSockets, like a chat room. Its handler

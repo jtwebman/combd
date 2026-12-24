@@ -47,6 +47,11 @@ The host opens a transaction before each request and commits it after.
 An alarm set in a request commits with it. WebSocket messages and `send`s
 from a request go out only after it commits and its writes are safe.
 
+An object with [`max_concurrent`](processes.md#many-requests-at-once) takes
+other requests while one waits. There, each stretch of a request between two
+waits is its own transaction, and what it asks for at the wait goes out only
+once that's safe.
+
 ## Durability, in steps
 
 combd builds durability in steps, each its own safe system with its own

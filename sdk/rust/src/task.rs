@@ -1,5 +1,6 @@
-//! Async handlers, for an `http` process: one instance takes many requests
-//! at once, and goes on with the others where one waits.
+//! Async handlers, for an `http` process, or a durable object with
+//! `max_concurrent`: one instance takes many requests at once, and goes on
+//! with the others where one waits.
 //!
 //! ```ignore
 //! use combd_sdk::{cell_async, json, task, Request, Response};
@@ -21,6 +22,12 @@
 //! when it's first polled, keeps its waker under the ticket, and is ready
 //! once the ticket's data is in. A new thing to wait on is one `ask`, with
 //! its host call.
+//!
+//! In an object, each stretch between two waits is a transaction: what it
+//! wrote is committed before what it asked for goes out, and others may
+//! have changed the object when it comes back. So read again after a wait
+//! what you read before it. A crash undoes the stretch it's in, and fails
+//! every request that's part-way.
 //!
 //! Only waiting lets other requests run: a loop that never awaits holds up
 //! every request on the instance. So do the calls that aren't in this
@@ -404,8 +411,9 @@ pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
 }
 
 /// Tell another process, without waiting. It goes out now, whatever comes
-/// of the request after. False: it's over 1 MB, too much went out at once,
-/// or the request is over.
+/// of the request after (from an object: with this stretch's writes).
+/// False: it's over 1 MB, too much went out at once, or the request is
+/// over.
 pub fn send(msg: &Value) -> bool {
     let msg = to_json(msg);
     let req = current();
@@ -554,7 +562,10 @@ pub mod pg {
 /// `on_request`, `on_event`) around your function, `async fn(Request<'_>)
 /// -> Response`. With a second function, `fn(Request) -> Response` as
 /// [`cell!`](crate::cell) takes, the module serves durable objects and
-/// WebSocket sessions with that one: `cell_async!(worker, object)`.
+/// WebSocket sessions with that one: `cell_async!(worker, object)`. For
+/// objects that take many requests at once (`max_concurrent`), it's async
+/// too: `cell_async!(worker, async object)`, or one function for both,
+/// which tells them by `Request::kind` (an object's is `do`).
 #[macro_export]
 macro_rules! cell_async {
     ($worker:ident) => {
@@ -571,25 +582,33 @@ macro_rules! cell_async {
                 $crate::task::alloc(len)
             }
         }
-        $crate::__cell_async_events!($worker);
+        $crate::__cell_async_events!(req => super::$worker(req).await);
+    };
+    ($worker:ident, async $object:ident) => {
+        async fn __combd_either(req: $crate::Request<'_>) -> $crate::Response {
+            if req.kind == "do" { $object(req).await } else { $worker(req).await }
+        }
+        $crate::cell_async!(__combd_either);
     };
     ($worker:ident, $object:ident) => {
         $crate::cell!($object);
-        $crate::__cell_async_events!($worker);
+        $crate::__cell_async_events!(req => if req.kind == "do" { super::$object(req) } else { super::$worker(req).await });
     };
 }
 
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __cell_async_events {
-    ($worker:ident) => {
+    ($req:ident => $answer:expr) => {
         mod __combd_cell_async {
             #[no_mangle]
             pub extern "C" fn on_request(req: u64, ptr: *mut u8, len: u32) {
                 $crate::report_panics();
                 let line = unsafe { ::std::vec::Vec::from_raw_parts(ptr, len as usize, len as usize) };
                 $crate::task::on_request(req, async move {
-                    super::$worker($crate::Request::parse(&line)).await.into_answer()
+                    let $req = $crate::Request::parse(&line);
+                    let answer: $crate::Response = $answer;
+                    answer.into_answer()
                 });
             }
 

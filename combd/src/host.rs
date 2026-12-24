@@ -4,6 +4,7 @@
 //! No files, no network, no sleeping. Output goes to a capped buffer. The clock
 //! is coarse on purpose (timing attacks). Anything else answers "not supported".
 
+use crate::line::{CallTo, DbAsk};
 use crate::engine::Import;
 use crate::store::{Db, MAX_RESULT};
 use std::sync::{Arc, Mutex};
@@ -168,19 +169,25 @@ pub enum WsOut {
     Message(Vec<u8>),
     /// A durable send, on its way (again): `jobs.rs`.
     Job(crate::jobs::Job),
+    /// What an object waits on while it takes other requests
+    /// (`max_concurrent`): a `call`, a query, a `fetch`, and where its
+    /// answer goes.
+    Call(CallTo, Vec<u8>),
+    Db(CallTo, DbAsk),
 }
 
 impl WsOut {
     pub fn id(&self) -> u64 {
         match self {
             WsOut::Send(id, _) | WsOut::Binary(id, _) | WsOut::Close(id, _) => *id,
-            WsOut::Message(_) | WsOut::Job(_) => 0,
+            WsOut::Message(_) | WsOut::Job(_) | WsOut::Call(..) | WsOut::Db(..) => 0,
         }
     }
     pub fn len(&self) -> usize {
         match self {
             WsOut::Send(_, m) => m.len(),
-            WsOut::Binary(_, b) | WsOut::Message(b) => b.len(),
+            WsOut::Binary(_, b) | WsOut::Message(b) | WsOut::Call(_, b) => b.len(),
+            WsOut::Db(_, DbAsk::Open(b) | DbAsk::Query(b) | DbAsk::QueryOn(_, b) | DbAsk::Fetch(b)) => b.len(),
             WsOut::Job(j) => j.msg.len(),
             WsOut::Close(..) => 0,
         }
@@ -389,6 +396,10 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call" | "fetch")) => {
             if !st.can_park {
                 return Err(format!("{name}: this engine can't wait on the host yet"));
+            }
+            // It would wait inside a transaction, with others' requests held up.
+            if st.db.is_some() && !st.ev_reqs.is_empty() {
+                return Err(format!("{name}: an object with max_concurrent waits with {name}_async (combd-sdk's `task`)"));
             }
             let req = |p: u64, l: u64| -> Result<Vec<u8>, String> {
                 if l > if name == "fetch" { crate::fetch::MAX_ASK as u64 } else { 1 << 20 } {

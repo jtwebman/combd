@@ -71,7 +71,7 @@ long, 100 by default, and past it a request gets `503
 
 ## Mailboxes and batches
 
-A durable object takes one request at a time. The ones behind it wait in
+A durable object takes one request at a time (or `max_concurrent`). The ones behind it wait in
 its mailbox, up to `mailbox`, 1000. Past that, a request is refused at
 once with `503 {"error":"overloaded"}`, not queued forever.
 `mailbox_refused` counts them.

@@ -21,7 +21,10 @@
 //!   be taken over,
 //! - with `cells`, a process's executor dies (a node's cells' process) and
 //!   another starts, while the process and its core go on: its data, and
-//!   every answer it hadn't sent, are gone (`Event::Lost`).
+//!   every answer it hadn't sent, are gone (`Event::Lost`),
+//! - with `parts`, half the requests run in two stretches, others in
+//!   between (`Event::Part`): what the first lets out is checked as an
+//!   answer is.
 //!
 //! Each process also plays the executor: it keeps an object's data (a list
 //! of writes), seals segments, and restores from them, through the bucket,
@@ -120,12 +123,14 @@ pub struct Settings {
     /// Now and then a process's executor dies and another starts (a node's
     /// cells' process), and its answers take 0 to 3 ms, so some are lost.
     pub cells: bool,
+    /// Requests that wait halfway, letting others run.
+    pub parts: bool,
     pub bugs: Bugs,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { nodes: 3, objects: 2, clients: 6, duration: 20_000, lost: 0.03, crash: 0.005, freeze: 0.005, replicas: 0, splits: false, wipes: false, loss: false, lease: true, uploads: None, beats: false, peer_ms: None, moves: false, cells: false, bugs: Bugs::default() }
+        Settings { nodes: 3, objects: 2, clients: 6, duration: 20_000, lost: 0.03, crash: 0.005, freeze: 0.005, replicas: 0, splits: false, wipes: false, loss: false, lease: true, uploads: None, beats: false, peer_ms: None, moves: false, cells: false, parts: false, bugs: Bugs::default() }
     }
 }
 
@@ -158,6 +163,8 @@ pub struct Stats {
     pub lost: u64,
     /// Executors lost while their process went on (`cells`).
     pub cells_lost: u64,
+    /// First stretches whose output left (`parts`).
+    pub parts: u64,
     /// The longest time any object went without an acknowledged write, in ms
     /// (while traffic was running).
     pub max_gap: u64,
@@ -184,6 +191,9 @@ enum Msg {
     Tick(usize),
     /// A process's objects beat.
     Beat(usize),
+    /// The rest of a request that waited halfway: its process, executor,
+    /// object, and activation.
+    Rest(usize, u64, Obj, Act, ReqId),
     Restart(Node),
     Thaw(usize),
     /// Start the next network split.
@@ -218,6 +228,7 @@ const PROMISE_MS: u64 = LEASE_MS / 2;
 /// What a process holds for one object it serves: its data.
 #[derive(Default)]
 struct Data {
+    act: Act,
     history: Vec<W>,
     unsealed: Vec<W>,
     /// An image taken at a seal, until it's put.
@@ -296,6 +307,8 @@ pub struct Sim {
 
 /// Probe clients (one per object, after the faults) have ids from here.
 const PROBE: u32 = 1_000_000;
+/// The "client" of what a first stretch lets out: it asks for no more.
+const PART: u32 = 900_000;
 
 /// An object's beat, as in the arena's matches.
 const BEAT_MS: u64 = 50;
@@ -590,6 +603,15 @@ impl Sim {
                 }
             }
             Msg::Client(req, ans, p) => self.client_answer(req, ans, p)?,
+            Msg::ClientNext(PART) => {}
+            Msg::Rest(p, gen, obj, act, req) => {
+                let q = &self.procs[p];
+                if q.alive && q.frozen {
+                    self.at(10, Msg::Rest(p, gen, obj, act, req));
+                } else if q.alive && q.exec == gen && q.data.get(&obj).is_some_and(|d| d.act == act) {
+                    self.finish(p, obj, act, req);
+                }
+            }
             Msg::ClientNext(c) if c >= PROBE => self.probe(c),
             Msg::ClientNext(c) => self.client_send(c, None, false),
             Msg::ClientTimeout(req) => {
@@ -753,16 +775,23 @@ impl Sim {
                 self.at(d, Msg::Client(req, ans, p));
             }
             Effect::Run { obj, act, req } => {
-                let write = self.ops.get(&req).and_then(|(_, w)| *w);
-                let d = self.procs[p].data.entry(obj).or_default();
-                if let Some(w) = write {
-                    d.history.push(w);
-                    d.unsealed.push(w);
+                if !self.s.parts || self.beats.contains(&req) || self.rng.chance(0.5) {
+                    return self.finish(p, obj, act, req);
                 }
-                let h = d.history.clone();
-                self.procs[p].saw.insert(req, h);
-                let proof = !self.beats.contains(&req);
-                self.exec_answer(p, Event::Ran { obj, act, req, changed: write.is_some(), proof });
+                // A first stretch, which writes or only reads, and lets
+                // something out; the rest comes later.
+                self.next_req += 1;
+                let part = self.next_req;
+                let write = self.rng.chance(0.6).then(|| {
+                    self.next_w += 1;
+                    self.next_w
+                });
+                self.ops.insert(part, (obj, write));
+                self.pending.insert(part, Pending { client: PART, obj, write, sent: self.now });
+                self.ran(p, obj, part);
+                self.exec_answer(p, Event::Part { obj, act, req: part, changed: write.is_some() });
+                let (d, gen) = (1 + self.rng.below(100), self.procs[p].exec);
+                self.at(d, Msg::Rest(p, gen, obj, act, req));
             }
             Effect::Seal { obj, act, image } => {
                 let d = self.procs[p].data.entry(obj).or_default();
@@ -790,7 +819,7 @@ impl Sim {
                         self.at(d, Msg::Proc(p, Event::Imaged { obj, act, key: k }));
                     }
                 }
-                self.procs[p].data.insert(obj, Data { history, unsealed: vec![], image: None });
+                self.procs[p].data.insert(obj, Data { act, history, unsealed: vec![], image: None });
                 let (d, gen) = (self.latency(), self.procs[p].exec);
                 self.at(d, Msg::Exec(p, gen, Event::Restored { obj, act, ok }));
             }
@@ -818,6 +847,25 @@ impl Sim {
                 }
             }
         }
+    }
+
+    /// The executor does a request's write, if it has one, and notes what it saw.
+    fn ran(&mut self, p: usize, obj: Obj, req: ReqId) -> bool {
+        let write = self.ops.get(&req).and_then(|(_, w)| *w);
+        let d = self.procs[p].data.entry(obj).or_default();
+        if let Some(w) = write {
+            d.history.push(w);
+            d.unsealed.push(w);
+        }
+        let h = d.history.clone();
+        self.procs[p].saw.insert(req, h);
+        write.is_some()
+    }
+
+    fn finish(&mut self, p: usize, obj: Obj, act: Act, req: ReqId) {
+        let changed = self.ran(p, obj, req);
+        let proof = !self.beats.contains(&req);
+        self.exec_answer(p, Event::Ran { obj, act, req, changed, proof });
     }
 
     /// The executor's answer to its core: at once, or with `cells`, in 0 to
@@ -899,6 +947,7 @@ impl Sim {
         match ans {
             Answer::Done { epoch } => {
                 let history = saw.ok_or_else(|| format!("request {req} answered without being run"))?;
+                self.stats.parts += (pd.client == PART) as u64;
                 let key = (pd.obj, epoch);
                 // One writer per epoch: only one process answers in it.
                 let by = self.answered_by.entry(key).or_default();
@@ -1085,6 +1134,7 @@ pub fn run_with(seeds: std::ops::Range<u64>, settings: &dyn Fn() -> Settings) ->
         total.wipes += s.wipes;
         total.lost += s.lost;
         total.cells_lost += s.cells_lost;
+        total.parts += s.parts;
         total.max_gap = total.max_gap.max(s.max_gap);
         total.probe_ms = total.probe_ms.max(s.probe_ms);
         if let Err(e) = r {
@@ -1267,6 +1317,26 @@ mod tests {
         }
         let (_, bad) = run_with(0..300, &|| Settings { replicas: 2, cells: true, wipes: true, loss: true, ..Settings::default() });
         assert!(bad.is_none(), "with a lost disk and a lost node: {bad:?}");
+    }
+
+    /// Requests that wait halfway, with others in between: what a stretch
+    /// lets out rests on nothing that's lost, with every other fault on; and
+    /// objects still move, and are taken over. Letting it out as if the
+    /// stretch had written nothing is caught.
+    #[test]
+    fn requests_in_parts_keep_every_invariant() {
+        for replicas in [0, 2] {
+            let (s, bad) = run_with(0..300, &|| Settings { replicas, parts: true, ..Settings::default() });
+            assert!(bad.is_none(), "replicas {replicas}: {bad:?}");
+            assert!(s.parts > 5_000 && s.writes_acked > 10_000, "{s:?}");
+            let all = || Settings { replicas, parts: true, cells: true, moves: true, splits: true, beats: true, ..Settings::default() };
+            let (s, bad) = run_with(0..300, &all);
+            assert!(bad.is_none(), "replicas {replicas}, with moves, splits, beats, and lost cells: {bad:?}");
+            assert!(s.moves > 300, "{s:?}");
+            let bugs = Bugs { part_unchanged: true, ..Bugs::default() };
+            let (_, bad) = run_with(0..3000, &|| Settings { bugs, ..all() });
+            assert!(bad.is_some(), "replicas {replicas}: part_unchanged wasn't caught");
+        }
     }
 
     /// Each known-bad version must be caught, or the oracle is blind.

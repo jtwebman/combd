@@ -121,6 +121,11 @@
   be answered a second time, with a timeout.
 - An object's SQL refuses a whole number SQLite can't hold (over
   9223372036854775807), where it was quietly kept as a float. Send it as text.
+- Durable objects can take other requests while one waits for a `call`, a
+  `fetch`, or a database: `max_concurrent` on a durable process, off by
+  default. Each stretch between two waits is a transaction of its own, and
+  nothing leaves at a wait before what the object wrote is safe. In
+  `combd-sdk`: `cell_async!(worker, async object)`.
 
 ## 0.1.0 (2026-12-23)
 

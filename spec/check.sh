@@ -45,6 +45,8 @@ pass MCAlarms Alarms
 fail MCAlarms AlarmDeleteOnCommit AlarmSealReadsTxn AlarmSealTrustsListed AlarmReuseKeys AlarmRestoreKeepsNewest
 pass Jobs Jobs
 fail Jobs JobSendEarly JobLowEarly JobAnswerEarly JobNoIds JobForgetLow
+pass Many Many
+fail Many ManyCallEarly ManyReadEarly ManyAnyAct ManyNoteEarly ManyRepeatRuns ManyAlarmEarly
 pass MCOwnership MCOwnership
 fail MCOwnership BugSkipProof BugLoadBeforeCas BugNoManifest BugReuseEpoch
 pass MCReplication MCReplication
