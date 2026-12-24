@@ -94,8 +94,6 @@ its own.
   telemetry")
 
 **Security**
-- An object's id in a `call` has no limit but the message's 1 MB. Cap it, as a
-  route's is by its request's head.
 - Per-node bucket credentials, so one compromised node isn't the fleet.
 - combd's own syscall filter refusing `execve` once it has started.
 - Builders isolated from any credential a build could reach.

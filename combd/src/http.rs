@@ -3640,7 +3640,8 @@ impl Loop<'_> {
         let r = self.try_call(from, msg, to, head);
         // Refused: that's its answer, and no timeout may bring a second.
         if r.is_err() && self.next_call != before {
-            self.calls.remove(&self.next_call);
+            // (The first since is this one: sending it may have made others.)
+            self.calls.remove(&(before + 1));
         }
         r
     }
