@@ -131,6 +131,12 @@ itself). One to another origin takes only harmless headers along, so your
 keys stay with the service you sent them to. One from `https` to `http` is
 refused.
 
+## Amazon SQS and SNS
+
+[`examples/aws`](https://github.com/jtwebman/combd/tree/main/examples/aws)
+brings their messages to a process: SQS by asking, with one reader in the whole
+fleet, and SNS by checking who signed what comes in.
+
 ## In a durable object
 
 An object handles one request at a time, so while it waits for an answer,

@@ -1,0 +1,41 @@
+# Messages from Amazon SQS and SNS, brought to one of the app's processes.
+[app]
+name = "aws"
+domains = ["aws.localhost"]
+
+[vars]
+AWS_REGION = "us-east-1"
+SQS_URL = { type = "url" }       # https://sqs.<region>.amazonaws.com/<account>/<queue>
+SNS_TOPICS = ""                  # whose messages to take: topic ARNs, with commas between
+
+[secrets]
+AWS_KEY_ID = "aws-key-id"
+AWS_SECRET_KEY = "aws-secret-key"
+
+[modules.aws]
+engine = "interpreted"
+
+# SQS: reads the queue. A schedule runs once in the whole fleet and never
+# overlaps itself, so there's one reader, on whichever node is up.
+[http.sqs]
+module = "aws"
+cron = ["* * * * *"]
+timeout_ms = 120000
+fetch = ["*.amazonaws.com"]
+
+# SNS: its subscription's address is https://<your domain>/sns.
+[http.sns]
+module = "aws"
+routes = ["/sns"]
+fetch = ["*.amazonaws.com"]
+
+# The app's own code: gets each message. A 2xx says it's done.
+[http.handler]
+module = "aws"
+callers = ["sqs", "sns"]
+routes = ["/api/*"]
+
+# What came, by id: a message that comes twice is there once.
+[durable.inbox]
+module = "aws"
+callers = ["handler"]

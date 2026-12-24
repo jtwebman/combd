@@ -403,6 +403,66 @@ fn the_jobs_example() {
     assert_eq!((put("a", json!({})), put("A", json!({ "text": "x" })), http(port, "QUEUE", "/api/jobs/a", "").0), (400, 404, 400));
 }
 
+/// examples/aws, with an SQS that's ours: what's handled is deleted, what
+/// isn't comes again. And SNS's address takes nothing from strangers.
+#[test]
+fn the_aws_example() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    // Each message, how often it went out, and whether it's deleted.
+    let queue = Arc::new(std::sync::Mutex::new([("one", 0, false), ("fail", 0, false), ("two", 0, false)]));
+    let q = queue.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let (mut s, mut got, mut b) = (s.unwrap(), vec![], [0u8; 4096]);
+            let (head, ask) = loop {
+                let n = s.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    break (head.to_ascii_lowercase(), v);
+                }
+            };
+            assert!(head.starts_with("post / ") && head.contains("credential=postgres"), "{head}");
+            assert!(ask["QueueUrl"].as_str().unwrap().ends_with("/123/orders"));
+            let mut q = q.lock().unwrap();
+            let say = if head.contains("amazonsqs.receivemessage") {
+                let out: Vec<Value> = q.iter_mut().filter(|m| !m.2).map(|m| {
+                    m.1 += 1;
+                    json!({ "MessageId": m.0, "ReceiptHandle": m.0, "Body": m.0 })
+                }).collect();
+                json!({ "Messages": out })
+            } else {
+                assert!(head.contains("amazonsqs.deletemessagebatch"));
+                ask["Entries"].as_array().unwrap().iter().for_each(|e| q.iter_mut().filter(|m| e["ReceiptHandle"] == m.0).for_each(|m| m.2 = true));
+                json!({ "Successful": [] })
+            }.to_string();
+            drop(q);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{say}", say.len());
+        }
+    });
+    let toml = std::fs::read_to_string(std::path::Path::new(ROOT).join("examples/aws/combd.toml")).unwrap();
+    let toml = toml.replace("domains = [\"aws.localhost\"]", "").replace("SQS_URL = { type = \"url\" }", &format!("SQS_URL = \"{url}/123/orders\"")).replace("*.amazonaws.com", "127.0.0.1");
+    // (The test's secrets have other names.)
+    let toml = toml.replace("\"aws-key-id\"", "\"pg-url\"").replace("\"aws-secret-key\"", "\"redis-url\"");
+    let (port, _data) = app("examples/aws", "aws", Some(&toml));
+    let bodies = || get(port, "/api/messages").1.as_array().map(|a| a.iter().map(|m| format!("{} {}", m["from"].as_str().unwrap(), m["body"].as_str().unwrap())).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(eventually(90_000, || queue.lock().unwrap()[1].1 >= 3), "{:?}", queue.lock().unwrap());
+    let mut all = bodies();
+    all.sort();
+    assert_eq!(all, ["sqs one", "sqs two"]);
+    assert_eq!(*queue.lock().unwrap().map(|m| m.2).as_slice(), [true, false, true]);
+    // Theirs is signed well, but it's for a topic that isn't listed.
+    let note = std::fs::read_to_string(std::path::Path::new(ROOT).join("examples/aws/testdata/note.json")).unwrap();
+    for body in ["", "{}", &note] {
+        assert_eq!(http(port, "POST", "/sns", body).0, 403);
+    }
+    assert_eq!((http(port, "POST", "/message", "{}").0, bodies().len()), (404, 2));
+}
+
 /// examples/chat: a room's people, its past, and who's there.
 #[test]
 fn the_chat_example() {

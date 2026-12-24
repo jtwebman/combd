@@ -64,8 +64,8 @@ its own.
    - **The contract:** connect, receive, acknowledge, resume, and whether the broker can redeliver.
    - **Always-on:** the fleet keeps the object running with no request needed. Any object can ask for this. Push sources don't need it.
    - **Built in:** combd topics (a queue per subscriber, no outside service), Redis (`SUBSCRIBE` and Streams), and Postgres (`LISTEN`/`NOTIFY`, plus an outbox table example). The node holds the connection for the object, from the pool, counted in `max`.
-   - **Write your own, pull:** the source calls the broker over outbound HTTP (2) with long polling. Example: Amazon SQS.
-   - **Write your own, push:** the broker calls a combd URL (4), which goes to the source object. It checks the signature, calls the worker, and answers 200 only if the worker did. Example: Amazon SNS, with only listed topics accepted, subscriptions confirmed automatically, and the certificate fetched only from Amazon's hosts.
+   - **Write your own, pull:** the source calls the broker over outbound HTTP (2) with long polling. Example: Amazon SQS, done (`examples/aws`), and simpler: a schedule is already once in the fleet, so no source object is needed.
+   - **Write your own, push:** the broker calls a combd URL (4), which goes to the source object. It checks the signature, calls the worker, and answers 200 only if the worker did. Example: Amazon SNS, with only listed topics accepted, subscriptions confirmed automatically, and the certificate fetched only from Amazon's hosts. Done (`examples/aws`).
    - **Sources that can't redeliver** (`SUBSCRIBE`, `LISTEN`): subscribers get a "you may have missed some" event after a gap. As a setting, a second node listens too and keeps recent messages for the source to replay after a crash. For chat-like traffic, a setting skips the save.
    - **Scale:** a busy source splits into several objects. Order by key is a setting. Measure one source's ceiling before the docs give a number.
    - **combd's own topics** are done on the branch `0.2` (`combd/src/topic.rs`, `docs/src/topics.md`).

@@ -1,0 +1,26 @@
+[package]
+name = "aws"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: it builds for wasm32 on its own.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+combd-sdk = { path = "../../sdk/rust" }
+base64ct = { version = "1", features = ["alloc"] }
+hmac = "0.12"
+num-bigint = "0.4"
+pkcs1 = "0.7"
+sha2 = "0.10"
+x509-cert = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

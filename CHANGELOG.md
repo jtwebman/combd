@@ -124,6 +124,7 @@
 - Timers: an object can send itself durable messages for later (`"self":
   true` with `delay_ms`), as many as it likes, and take one back (`unsend`).
 - `examples/jobs`: background jobs that outlive a killed node.
+- `examples/aws`: messages from Amazon SQS and SNS, handed to a process.
 
 ## 0.1.0 (2026-12-23)
 
