@@ -10,7 +10,11 @@
   and has to cross to a node still on 0.1 gets a 503 to try again.
 - Bodies can be streams: a worker with `stream_mb` reads a request's body as
   it arrives (chunked ones too) and writes its answer as it goes, holding
-  256 KB each way at most (`body_read`, `answer_start`, `answer_write`).
+  256 KB each way at most (`body_read`, `answer_start`, `answer_write`). In
+  `combd-sdk`: `stream`, and `examples/files`.
+- `combd-sdk`: a body can be any bytes (`Request::bytes`, `Response::bytes`).
+  `Response::body` is a `Vec<u8>` now, and `Request::body` is empty when the
+  body isn't text.
 - Async handlers in `combd-sdk` (`cell_async!`, `task`): one instance of an
   HTTP worker takes many requests at once, each going on where the others
   wait. Timers, pooled Postgres statements, Postgres sessions (closed when

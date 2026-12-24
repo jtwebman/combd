@@ -1,0 +1,20 @@
+# Uploads and downloads of any size, a piece at a time.
+[app]
+name = "files"
+# Locally, browsers (and curl) send files.localhost to 127.0.0.1.
+domains = ["files.localhost"]
+
+[modules.files]
+engine = "interpreted"
+
+# Bodies are streams here: read as they arrive, written as they're made.
+[http.web]
+module = "files"
+routes = ["/*"]
+stream_mb = 1024
+
+# What's been uploaded. It's told once a file is all here, so a slow upload
+# never holds it up. No routes: only `web` reaches it.
+[durable.list]
+module = "files"
+callers = ["web"]

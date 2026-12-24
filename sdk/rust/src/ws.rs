@@ -259,8 +259,8 @@ mod tests {
         for other in ["do GET /7", "do TICK / 1", "api WSMSG /7 hi", "do WSMSG /x hi"] {
             assert_eq!(read(other), None, "{other}");
         }
-        assert_eq!(accept().into_answer(), "101 {}");
-        assert!(refuse(403, "no").into_answer().starts_with("403\n"));
+        assert_eq!(accept().into_answer(), b"101 {}");
+        assert!(refuse(403, "no").into_answer().starts_with(b"403\n"));
     }
 
     #[test]

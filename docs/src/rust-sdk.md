@@ -61,7 +61,8 @@ One module can serve many processes. Match on `req.kind`, or read
 | `kind` | `"api"` (an `http` process) or `"do"` (a durable object or a WebSocket session). |
 | `method` | `"GET"`, `"POST"`, ..., or an event: `"ALARM"`, `"TICK"`, or a WebSocket's, which [`ws::event`](#websockets-ws) reads. |
 | `path` | The path, with its query string, if any. |
-| `body` | The body, as text. |
+| `body` | The body as text, or empty if it isn't text (UTF-8). |
+| `bytes` | The body as it came, any bytes. |
 | `route()` | The path without its query string. |
 | `query(name)` | A query parameter, as written, not decoded. |
 | `json()` | The body as JSON, or `Value::Null` if it isn't. |
@@ -75,11 +76,35 @@ process gets.
 Response::text(404, "not found")          // text/plain; charset=utf-8
 Response::json(200, &json!({ "ok": true }))
 Response::html("<p>hi</p>")               // 200, text/html; charset=utf-8
+Response::bytes(200, "image/png", png)    // any bytes
 Response::json(201, &v).header("location", "/posts/7")
 ```
 
 The host passes on only `content-type`, `cache-control`, `location`,
 `set-cookie`, `etag`, `last-modified`, `vary`, and `access-control-*`.
+
+## Streams (`stream`)
+
+For an `http` process with [`stream_mb`](processes.md#streams): the body as
+it arrives, and an answer that goes out as it's written, a piece at a time
+however big either is.
+
+```rust
+let mut answer = stream::start(Response::text(200, ""));
+while let Ok(Some(bytes)) = stream::read() {
+    if answer.write(&bytes).is_err() {
+        break; // the client is gone
+    }
+}
+answer.done()
+```
+
+`read` gives up to 64 KB, `None` at the end, and `Err(Gone)` if the upload
+was cut off: what came isn't all of it. `read_all(max)` reads a body that
+should be small. They're for `cell!`, not `cell_async!`.
+
+[`examples/files`](https://github.com/jtwebman/combd/tree/main/examples/files)
+checks uploads and makes a download of any size.
 
 ## `sql`
 

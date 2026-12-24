@@ -46,6 +46,7 @@ async fn worker(req: Request<'_>) -> Response {
             let (tasks, tickets, reqs) = task::held();
             ok(json!({ "tasks": tasks, "tickets": tickets, "reqs": reqs, "later": LATER.get() }))
         }
+        ("POST", "bytes") => reversed(req),
         ("GET", "sleep") => {
             task::sleep(num(1)).await;
             ok(json!({ "slept": num(1) }))
@@ -125,6 +126,12 @@ async fn transaction(n: u64, statements: &Value) -> Rows {
     Ok(last)
 }
 
+/// A body that needn't be text, back to front, and whether it was.
+fn reversed(req: Request) -> Response {
+    let kind = if req.body.len() == req.bytes.len() { "text/plain" } else { "image/png" };
+    Response::bytes(200, kind, req.bytes.iter().rev().copied().collect::<Vec<u8>>())
+}
+
 fn object(req: Request) -> Response {
     if let Some(event) = ws::event(&req) {
         return socket(event);
@@ -135,6 +142,7 @@ fn object(req: Request) -> Response {
             Ok(n) => Response::json(200, &json!({ "sent": n })),
             Err(e) => Response::text(500, &e.to_string()),
         },
+        ("POST", "/bytes") => reversed(req),
         ("TICK", _) => {
             let _ = ws::broadcast(&format!("tick {}", req.body), None);
             if req.body == "3" {

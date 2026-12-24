@@ -59,9 +59,9 @@ pub fn read_all(max: usize) -> Result<Option<Vec<u8>>, Gone> {
 /// Send `head`'s status and headers now (and its body, if it has one); the
 /// rest is written as it's ready.
 pub fn start(head: Response) -> Answer {
-    let body = head.body.clone();
-    let mut a = Answer { gone: !host_start(&Response { body: String::new(), ..head }.into_answer()) };
-    let _ = a.write(body.as_bytes());
+    let (body, head) = (head.body.clone(), Response { body: vec![], ..head });
+    let mut a = Answer { gone: !host_start(&head.into_answer()) };
+    let _ = a.write(&body);
     a
 }
 
@@ -83,7 +83,7 @@ impl Answer {
     /// That's all of it: return this from the handler. (To break off
     /// instead, so the client knows it isn't whole, panic.)
     pub fn done(self) -> Response {
-        Response { status: 200, headers: vec![], body: String::new() }
+        Response { status: 200, headers: vec![], body: vec![] }
     }
 }
 
@@ -99,7 +99,7 @@ fn host_read(cap: usize) -> Result<Vec<u8>, Gone> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn host_start(head: &str) -> bool {
+fn host_start(head: &[u8]) -> bool {
     unsafe { crate::host::answer_start(head.as_ptr(), head.len() as u32) >= 0 }
 }
 
@@ -114,7 +114,7 @@ fn host_read(_: usize) -> Result<Vec<u8>, Gone> {
     Ok(vec![])
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn host_start(_: &str) -> bool {
+fn host_start(_: &[u8]) -> bool {
     false
 }
 #[cfg(not(target_arch = "wasm32"))]

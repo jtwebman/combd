@@ -49,14 +49,19 @@ pub struct Request<'a> {
     pub method: &'a str,
     /// With its query string, if any (`query` reads it).
     pub path: &'a str,
+    /// The body as text; empty if it isn't text (UTF-8): see `bytes`.
     pub body: &'a str,
+    /// The body as it came, any bytes.
+    pub bytes: &'a [u8],
 }
 
 impl<'a> Request<'a> {
-    pub fn parse(line: &'a str) -> Request<'a> {
-        let mut parts = line.splitn(4, ' ');
-        let mut next = || parts.next().unwrap_or("");
-        Request { kind: next(), method: next(), path: next(), body: next() }
+    pub fn parse(line: &'a (impl AsRef<[u8]> + ?Sized)) -> Request<'a> {
+        let mut parts = line.as_ref().splitn(4, |&b| b == b' ');
+        let mut next = || parts.next().unwrap_or_default();
+        let text = |b| std::str::from_utf8(b).unwrap_or("");
+        let (kind, method, path, bytes) = (text(next()), text(next()), text(next()), next());
+        Request { kind, method, path, body: text(bytes), bytes }
     }
 
     /// The path without its query string.
@@ -86,7 +91,7 @@ impl<'a> Request<'a> {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
 }
 
 impl Response {
@@ -95,7 +100,12 @@ impl Response {
     }
 
     pub fn json(status: u16, v: &Value) -> Response {
-        Response { status, headers: vec![], body: to_json(v) }
+        Response { status, headers: vec![], body: to_json(v).into() }
+    }
+
+    /// Any bytes: an image, a file.
+    pub fn bytes(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Response {
+        Response { status, headers: vec![], body: body.into() }.header("content-type", content_type)
     }
 
     pub fn html(body: &str) -> Response {
@@ -112,12 +122,16 @@ impl Response {
 
     /// As the host reads it: `<status> <body>`, or with headers,
     /// `<status>\n<name>: <value>...\n\n<body>`.
-    pub fn into_answer(self) -> String {
-        if self.headers.is_empty() {
-            return format!("{} {}", self.status, self.body);
+    pub fn into_answer(self) -> Vec<u8> {
+        let mut out = if self.headers.is_empty() {
+            format!("{} ", self.status)
+        } else {
+            let head: String = self.headers.iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
+            format!("{}\n{head}\n", self.status)
         }
-        let head: String = self.headers.iter().map(|(n, v)| format!("{n}: {v}\n")).collect();
-        format!("{}\n{head}\n{}", self.status, self.body)
+        .into_bytes();
+        out.extend(self.body);
+        out
     }
 }
 
@@ -128,6 +142,10 @@ impl Response {
 macro_rules! cell {
     ($handler:ident) => {
         mod __combd_cell {
+            /// Says to the host: bodies as they came, any bytes.
+            #[no_mangle]
+            pub extern "C" fn combd_bytes() {}
+
             #[no_mangle]
             pub extern "C" fn alloc(len: u32) -> *mut u8 {
                 let mut v = ::std::vec::Vec::<u8>::with_capacity(len as usize);
@@ -147,9 +165,8 @@ macro_rules! cell {
             pub extern "C" fn handle(ptr: *mut u8, len: u32) -> u64 {
                 $crate::report_panics();
                 let req = unsafe { ::std::vec::Vec::from_raw_parts(ptr, len as usize, len as usize) };
-                let line = ::std::str::from_utf8(&req).unwrap_or("");
-                let answer = super::$handler($crate::Request::parse(line)).into_answer();
-                let out = ::std::boxed::Box::into_raw(answer.into_bytes().into_boxed_slice());
+                let answer = super::$handler($crate::Request::parse(&req)).into_answer();
+                let out = ::std::boxed::Box::into_raw(answer.into_boxed_slice());
                 ((out as *mut u8 as u64) << 32) | out.len() as u64
             }
         }
@@ -363,9 +380,13 @@ mod tests {
         assert_eq!((r.kind, r.method, r.route(), r.query("by")), ("do", "POST", "/incr", Some("2")));
         assert_eq!(r.json()["a"], 1);
         assert_eq!(Request::parse("api GET /").body, "");
-        assert_eq!(Response::json(200, &json!({ "n": 1 })).into_answer(), "200 {\"n\":1}");
-        assert_eq!(Response::json(302, &json!(0)).header("location", "/a\r\nset-cookie: b").into_answer(), "302\nlocation: /aset-cookie: b\n\n0", "one header stays one");
-        assert_eq!(Response::html("<p>hi</p>").into_answer(), "200\ncontent-type: text/html; charset=utf-8\n\n<p>hi</p>");
+        assert_eq!(Response::json(200, &json!({ "n": 1 })).into_answer(), b"200 {\"n\":1}");
+        assert_eq!(Response::json(302, &json!(0)).header("location", "/a\r\nset-cookie: b").into_answer(), b"302\nlocation: /aset-cookie: b\n\n0", "one header stays one");
+        assert_eq!(Response::html("<p>hi</p>").into_answer(), b"200\ncontent-type: text/html; charset=utf-8\n\n<p>hi</p>");
+        // Bodies that aren't text, either way.
+        let r = Request::parse(b"do PUT /f \xff \0");
+        assert_eq!((r.path, r.body, r.bytes), ("/f", "", &b"\xff \0"[..]));
+        assert_eq!(Response::bytes(200, "image/png", [0xff, 0]).into_answer(), b"200\ncontent-type: image/png\n\n\xff\0");
     }
 
     #[test]

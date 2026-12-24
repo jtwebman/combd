@@ -1,5 +1,5 @@
 //! The SDK's async handlers (`task`) and WebSockets (`ws`), end to end:
-//! modules built with it (guest-sdk, examples/quotes, examples/chat; check.sh
+//! modules built with it (guest-sdk, examples/quotes, chat, and files; check.sh
 //! builds them), run in combd.
 
 use super::*;
@@ -14,7 +14,7 @@ name = "sdk"
 PG_URL = { secret = "pg-url", type = "url" }
 [http.worker]
 module = "guest"
-routes = ["/hits", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*"]
+routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*"]
 max_concurrent = 1000
 [durable.object]
 module = "guest"
@@ -234,4 +234,70 @@ fn the_chat_example() {
     assert_eq!(a.recv(), (8, 4000u16.to_be_bytes().to_vec()));
     assert_eq!(recv(&mut b), json!({ "type": "here", "n": 1 }));
     assert!(Ws::open(port, "/room/tea/ws").err().unwrap().starts_with("HTTP/1.1 400"));
+}
+
+/// Bodies that aren't text, both ways, in a worker and in an object.
+#[test]
+fn bodies_can_be_any_bytes() {
+    use std::io::{Read, Write};
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let all: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+    for path in ["/bytes", "/o/a/bytes"] {
+        for sent in [&all[..], b"caf\xc3\xa9 \0 x", b"plain text", b"\xff", b""] {
+            write!(s, "POST {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {}\r\n\r\n", sent.len()).unwrap();
+            s.write_all(sent).unwrap();
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                s.read_exact(&mut b).unwrap();
+                head.push(b[0]);
+            }
+            let head = String::from_utf8(head).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200") && head.contains(&format!("content-length: {}\r\n", sent.len())), "{path}: {head}");
+            let kind = if std::str::from_utf8(sent).is_ok() { "text/plain" } else { "image/png" };
+            assert!(head.contains(kind), "{path}: {head}");
+            let mut got = vec![0; sent.len()];
+            s.read_exact(&mut got).unwrap();
+            assert!(got.iter().rev().eq(sent), "{path}: {} bytes", sent.len());
+        }
+    }
+}
+
+/// examples/files: an upload bigger than any whole body may be, checked and
+/// listed; one cut off, which isn't; and a download made as it goes.
+#[test]
+fn files_stream_through_the_sdk() {
+    use std::io::{Read, Write};
+    let (port, _data) = app("examples/files", "files", None);
+    let dial = || {
+        let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s
+    };
+    let put = |name: &str, body: &[u8], says: usize| {
+        let mut s = dial();
+        write!(s, "PUT /files/{name} HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: {says}\r\n\r\n").unwrap();
+        s.write_all(body).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut all = String::new();
+        let _ = s.read_to_string(&mut all);
+        all
+    };
+    // CRC-32's own check value.
+    assert!(put("nine", b"123456789", 9).contains("\"crc32\":\"cbf43926\""));
+    let big = vec![0u8; 3 << 20];
+    let got = put("big", &big, big.len());
+    assert!(got.starts_with("HTTP/1.1 201") && got.contains(&format!("\"size\":{}", big.len())), "{got}");
+    assert!(!put("half", b"1234", 9).contains(" 201 "));
+    let names: Vec<String> = get(port, "/files").1.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().into()).collect();
+    assert_eq!(names, ["big", "nine"]);
+    let mut s = dial();
+    write!(s, "GET /rows.csv?n=200000 HTTP/1.0\r\nhost: a\r\n\r\n").unwrap();
+    let mut all = String::new();
+    s.read_to_string(&mut all).unwrap();
+    let csv = all.split_once("\r\n\r\n").unwrap().1;
+    assert!(csv.starts_with("n,square\n1,1\n2,4\n") && csv.ends_with("\n200000,40000000000\n"), "{} bytes", csv.len());
+    assert_eq!(csv.lines().count(), 200_001);
 }

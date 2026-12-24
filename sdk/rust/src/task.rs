@@ -517,6 +517,9 @@ macro_rules! cell_async {
     ($worker:ident) => {
         mod __combd_alloc {
             #[no_mangle]
+            pub extern "C" fn combd_bytes() {}
+
+            #[no_mangle]
             pub extern "C" fn alloc(len: u32) -> *mut u8 {
                 $crate::task::alloc(len)
             }
@@ -539,8 +542,7 @@ macro_rules! __cell_async_events {
                 $crate::report_panics();
                 let line = unsafe { ::std::vec::Vec::from_raw_parts(ptr, len as usize, len as usize) };
                 $crate::task::on_request(req, async move {
-                    let line = ::std::str::from_utf8(&line).unwrap_or("");
-                    super::$worker($crate::Request::parse(line)).await.into_answer()
+                    super::$worker($crate::Request::parse(&line)).await.into_answer()
                 });
             }
 
