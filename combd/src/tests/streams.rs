@@ -74,16 +74,17 @@ fn node<E: Engine + Sync + Send + 'static>(eng: E, mb: u32) -> (u16, impl Sized)
 where
     E::Program: Sync + Send,
 {
-    node_with(eng, mb, |c, _| c)
+    node_with(eng, mb, "", |c, _| c)
 }
 
-/// The same, its settings changed by `set` (given a folder of its own).
-fn node_with<E: Engine + Sync + Send + 'static>(eng: E, mb: u32, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
+/// The same, with `more` in its manifest, and its settings changed by `set`
+/// (given a folder of its own).
+fn node_with<E: Engine + Sync + Send + 'static>(eng: E, mb: u32, more: &str, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
 where
     E::Program: Sync + Send,
 {
     let app = store::tempdir::Dir::new();
-    let toml = format!("[app]\nname = \"s\"\n[http.whole]\nmodule = \"echo\"\nroutes = [\"/whole\"]\n[http.main]\nmodule = \"s\"\nroutes = [\"/*\"]\nstream_mb = {mb}\n");
+    let toml = format!("[app]\nname = \"s\"\n[http.whole]\nmodule = \"echo\"\nroutes = [\"/whole\"]\n[http.main]\nmodule = \"s\"\nroutes = [\"/*\"]\nstream_mb = {mb}\n{more}");
     std::fs::write(app.0.join("combd.toml"), toml).unwrap();
     std::fs::create_dir(app.0.join("modules")).unwrap();
     std::fs::write(manifest::module_path(&app.0, "s"), guest()).unwrap();
@@ -171,11 +172,7 @@ fn hears(port: u16, held: &mut usize, was: u32) {
     }
 }
 
-fn carries<E: Engine + Sync + Send + 'static>(eng: E)
-where
-    E::Program: Sync + Send,
-{
-    let (port, _keep) = node(eng, 16);
+fn carries(port: u16) {
     let mut s = dial(port);
     // One connection for all of it: each answer ends where it says.
     for n in [0, 1, 5, 65_535, stream::WINDOW - 1, stream::WINDOW, stream::WINDOW + 1, 6 << 20] {
@@ -202,13 +199,24 @@ where
 
 #[test]
 fn streams_carry_bodies_of_any_size() {
-    carries(interp());
+    let (port, _keep) = node(interp(), 16);
+    carries(port);
 }
 
+/// Slow (it compiles), so: `--features aot-lite -- --ignored`.
 #[cfg(feature = "aot-lite")]
 #[test]
+#[ignore]
 fn streams_carry_bodies_compiled() {
-    carries(aot::Aot);
+    let wasm = guest();
+    let dir = store::tempdir::Dir::new();
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    build::build(&wasm, &here.join("aot"), &here.join("target/aot-builds"), &dir.0.join(format!("{}.so", builds::module_id(&wasm))), None, None).unwrap();
+    let eng = both::Both { builds: Some(dir.0.clone()), ..both() };
+    let (port, _keep) = node_with(eng, 16, "[modules.s]\nengine = \"compiled\"\n", |c, _| c);
+    carries(port);
+    let stats: serde_json::Value = serde_json::from_str(&http(port, "GET", "/_combd/stats", "").1).unwrap();
+    assert_eq!(stats["procs"]["local/s/main"]["engine"], "compiled", "{stats}");
 }
 
 #[test]
@@ -336,8 +344,10 @@ fn old_clients_heads_and_expect() {
 fn streams_over_tls() {
     let certs = store::tempdir::Dir::new();
     wire::make_certs(&certs.0, 1).unwrap();
+    // What's read at once, so small that an upload is always past it.
+    let lim = http::Limits { max_body: 1000, max_header_bytes: 1000, ..http::Limits::default() };
     let pair = (certs.0.join("node0.pem"), certs.0.join("node0.key"));
-    let (port, _keep) = node_with(interp(), 16, |c, _| http::Config { tls: Some(pair), ..c });
+    let (port, _keep) = node_with(interp(), 16, "", |c, _| http::Config { tls: Some(pair), limits: lim, ..c });
     let dial = || {
         let s = tls_to(port, &certs.0.join("ca.pem"));
         s.sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -381,7 +391,7 @@ fn streams_over_tls() {
 #[test]
 fn a_client_that_stops_is_given_up_on() {
     let lim = http::Limits { read_timeout: Duration::from_millis(1500), ..http::Limits::default() };
-    let (port, _keep) = node_with(interp(), 16, |c, _| http::Config { limits: lim, ..c });
+    let (port, _keep) = node_with(interp(), 16, "", |c, _| http::Config { limits: lim, ..c });
     let mut held = 1;
     let mut s = dial(port);
     write!(s, "POST /count HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nhalf").unwrap();
@@ -409,7 +419,7 @@ fn a_client_that_stops_is_given_up_on() {
 fn a_stream_ends_with_the_cells_process() {
     let kill: Arc<AtomicBool> = Arc::default();
     let k = kill.clone();
-    let (port, _keep) = node_with(interp(), 16, move |c, _| http::Config { cells_kill: k, ..c });
+    let (port, _keep) = node_with(interp(), 16, "", move |c, _| http::Config { cells_kill: k, ..c });
     let mut pour = dial(port);
     write!(pour, "GET /pour HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
     head(&mut pour);

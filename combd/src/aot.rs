@@ -195,7 +195,7 @@ impl Engine for Aot {
         let mail: Arc<Mutex<Mail>> = Default::default();
         let host = Box::new(AotHost { imports, st: HostState::default(), mail: mail.clone() });
         let (c, mem) = (m.new)(host).map_err(|t| t.to_string())?;
-        let parks = m.imports.iter().any(|&(md, n, _)| md == "combd" && matches!(n, "pg_open" | "pg_query" | "pg_close" | "call"));
+        let parks = m.imports.iter().any(|&(md, n, _)| md == "combd" && matches!(n, "pg_open" | "pg_query" | "pg_close" | "call" | "body_read" | "answer_start" | "answer_write"));
         Ok(AotVm { state: Some((c, mem)), mail, m, pending: None, parks, fiber: None, spare: None })
     }
 }
