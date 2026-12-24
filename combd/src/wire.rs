@@ -19,12 +19,27 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The top half of a 0.2 node's boot number: it takes bodies that aren't
+/// text. A 0.1 node's is random, and it drops a connection that brings it
+/// one. (Its heartbeat has no room for another field: it refuses a longer
+/// one.) Goes when nothing runs 0.1.
+const BYTES_BOOT: u64 = 0x6279_7465 << 32; // "byte"
+
+/// A boot number for this process, from random bits.
+pub fn boot_number(random: u64) -> u64 {
+    BYTES_BOOT | (random & 0xffff_ffff)
+}
+
+fn takes_bytes(boot: u64) -> bool {
+    boot >> 32 == BYTES_BOOT >> 32
+}
 
 const LISTENER: Token = Token(usize::MAX);
 const WAKE: Token = Token(usize::MAX - 1);
@@ -166,6 +181,10 @@ pub trait Sink: Send + 'static {
     fn pool(&self, body: Vec<u8>);
 }
 
+/// To a request, or for an answer, that isn't text, where the other node is
+/// on 0.1 (or hasn't been heard yet).
+const NOT_TEXT: &str = "{\"error\":\"a node is still updating: try again\"}";
+
 enum Cmd {
     Send { node: Node, frame: Frame, back: usize },
     Reply { conn: usize, frame: Frame },
@@ -224,7 +243,7 @@ pub fn start(port: u16, peers: HashMap<Node, String>, tls: Option<Tls>, sink: im
     let mut listener = TcpListener::bind(([0, 0, 0, 0], port).into())?;
     poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
     let (tx, rx) = channel();
-    let mut hub = Hub { poll, listener, peers, tls, sink, rx, conns: HashMap::new(), links: HashMap::new(), next: 0 };
+    let mut hub = Hub { poll, listener, peers, tls, sink, rx, conns: HashMap::new(), links: HashMap::new(), bytes: HashSet::new(), next: 0 };
     std::thread::spawn(move || {
         if let Err(e) = hub.run() {
             eprintln!("wire: the hub stopped: {e}");
@@ -243,6 +262,8 @@ struct Hub<S: Sink> {
     conns: HashMap<usize, Conn>,
     /// Our open connection to each node.
     links: HashMap<Node, usize>,
+    /// Nodes whose last heartbeat said they take bytes (`BYTES_BOOT`).
+    bytes: HashSet<Node>,
     next: usize,
 }
 
@@ -305,7 +326,13 @@ impl<S: Sink> Hub<S> {
 
     fn command(&mut self, c: Cmd) {
         match c {
-            Cmd::Reply { conn, frame } => self.queue(conn, &frame.encode()),
+            Cmd::Reply { conn, frame } => {
+                let ok = self.conns.get(&conn).and_then(|c| c.from).is_some_and(|n| self.bytes.contains(&n));
+                match frame {
+                    Frame::Reply { id, reply } if !ok && std::str::from_utf8(&reply.body).is_err() => self.queue(conn, &Frame::Reply { id, reply: Reply::new(503, NOT_TEXT) }.encode()),
+                    f => self.queue(conn, &f.encode()),
+                }
+            }
             Cmd::Push { node, frame } => {
                 let conn = match self.links.get(&node) {
                     Some(&c) => Some(c),
@@ -319,6 +346,9 @@ impl<S: Sink> Hub<S> {
             }
             Cmd::Send { node, frame, back } => {
                 let (id, peer) = (frame.id(), matches!(frame, Frame::Peer { .. }));
+                if matches!(&frame, Frame::Forward { req, .. } if !self.bytes.contains(&node) && std::str::from_utf8(&req.0).is_err()) {
+                    return self.sink.reply(back, id, Reply::new(503, NOT_TEXT));
+                }
                 let conn = match self.links.get(&node) {
                     Some(&c) => Some(c),
                     None => self.connect(node),
@@ -474,6 +504,11 @@ impl<S: Sink> Hub<S> {
                 Ok(Frame::Catalog { seq, entry }) if c.node.is_none() => self.sink.catalog(seq, entry),
                 Ok(Frame::Heartbeat { node, boot }) if c.node.is_none() => {
                     c.from = Some(node);
+                    if takes_bytes(boot) {
+                        self.bytes.insert(node);
+                    } else {
+                        self.bytes.remove(&node);
+                    }
                     self.sink.heartbeat(node, boot)
                 }
                 Ok(Frame::Pool { body }) if c.node.is_none() => self.sink.pool(body),
@@ -591,5 +626,45 @@ mod tests {
         p.send(1, Frame::Forward { id: 9, name: "room".into(), req: "do GET /count".into() }, 0);
         let (id, Reply { status, .. }) = rp.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((id, status), (9, 503), "a plain-TCP request must fail");
+    }
+
+    /// While a fleet moves from 0.1 to 0.2: a body that isn't text goes only
+    /// to a node that said it takes one. To another it's a 503, and the
+    /// connection, with everything else on it, stays.
+    #[test]
+    fn bytes_go_only_to_nodes_that_take_them() {
+        let port = crate::tests::free_ports(2);
+        let peers: HashMap<Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", port[n as usize]))).collect();
+        let (a, ra) = hub(port[0], &peers, None);
+        let (b, _rb) = hub(port[1], &peers, None);
+        let mut id = 0;
+        let mut ask = |body: &[u8]| {
+            id += 1;
+            a.send(1, Frame::Forward { id, name: "r".into(), req: CellReq(body.to_vec()) }, 0);
+            let (got, reply) = ra.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(got, id);
+            reply
+        };
+        let (new, old) = (boot_number(7), 7);
+        assert!(!takes_bytes(old));
+        // Each node's heartbeats, and whether bytes get there and back.
+        for (from_a, from_b, ok) in [(None, None, false), (Some(old), Some(new), false), (Some(new), Some(new), true), (Some(new), Some(old), false), (Some(new), Some(new), true)] {
+            for (w, node, boot) in [(&a, 0, from_a), (&b, 1, from_b)] {
+                if let Some(boot) = boot {
+                    w.push(1 - node, Frame::Heartbeat { node, boot });
+                }
+            }
+            // A heartbeat of b's comes on a connection of its own: until it's
+            // here, the last one stands.
+            let t = std::time::Instant::now();
+            let mut r = ask(b"\0\xff");
+            while (r.status == 200) != ok && t.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+                r = ask(b"\0\xff");
+            }
+            let want = if ok { Reply::new(200, b"r:\0\xff".to_vec()) } else { Reply::new(503, NOT_TEXT) };
+            assert_eq!(r, want, "{from_a:?} {from_b:?}");
+            assert_eq!(ask(b"text"), Reply::new(200, "r:text"), "text always goes");
+        }
     }
 }

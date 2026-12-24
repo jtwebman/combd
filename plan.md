@@ -2067,6 +2067,53 @@ containers. Most can be built later as cells on top of the core.
   its clients still costs about 3 s, mostly one lease plus routing hints.
 - **Message format between cells.** Plain bytes (simple) or WIT types (safer,
   typed). Lean toward WIT types.
+## Bodies as streams (0.2, piece 1; designed 2026-12-23)
+
+A body is held whole today, at most `max_body` (1 MiB), and an answer at most
+16 MB. That's right for JSON and wrong for a photo, a song, or a download.
+
+**Where: `http` processes only, at first.** A worker runs on the node its
+connection is on, so a stream never crosses the wire between nodes. A
+durable object keeps whole bodies: it runs one request at a time in one
+transaction, and a slow phone sending 20 MB would hold both for minutes. A
+worker takes the upload, and tells the object when it's done.
+
+**How a cell sees it.** Reading and writing are host calls that wait, as a
+Postgres query does: the cell is paused, and costs no CPU.
+- `body_read(ptr, cap) -> i32`: the next bytes of the request, 0 at its end,
+  -1 if it was cut off. A module that exports `combd_stream` starts when the
+  request's head is in; any other gets the whole body, as now.
+- `answer_start(ptr, len)`: the status and headers, sent now.
+  `answer_write(ptr, len) -> i32`: more of the body; it waits while the
+  client is behind, and says -1 when the client has gone.
+- Event cells get the same as tickets.
+
+**Limits.** Each stream holds at most 256 KB on the node and in the cell's
+process each; past it, the socket isn't read (TCP slows the sender) or the
+cell waits. A route says how much it takes (`max_body`), counted as it
+arrives. A stream that moves no bytes for 30 s ends. The bytes held by all
+streams count in the memory guard.
+
+**What can go wrong, each with a test:**
+- The client goes away in the middle: the cell hears it (-1), and is let go
+  even if it never asks again.
+- The body is shorter than its length says, or a chunked one ends early:
+  never read as a whole one.
+- The cell answers without reading the rest: the rest is dropped up to a
+  limit, then the connection closes, and it's never read as the next request.
+- The cell crashes after its answer began: the connection breaks off, so the
+  client can tell; it's never ended as if whole.
+- A slow reader, or thousands of them, hold only their windows.
+- The cells' process dies: every stream on it ends as cut off.
+- The cells' process lies (more than its window, a stream it doesn't have, a
+  second start): refused, and nothing of another request's is touched. This
+  is the fuzzer's part (`fuzz-ipc`).
+- `Transfer-Encoding` beside `Content-Length`, and a bad chunk size: refused
+  (request smuggling), with a fuzzer for the chunk parser.
+
+The window's bookkeeping is one small state machine with no I/O, played by a
+test in every order of read, write, end, and loss.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

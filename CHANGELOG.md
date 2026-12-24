@@ -6,9 +6,8 @@
   module exports `combd_bytes` (others get text, as before), and an
   answer's body can be any bytes. Between processes, `body_b64` carries what
   isn't text.
-- While a fleet moves from 0.1 to 0.2, a body that isn't text can't cross to
-  a node still on 0.1: that node drops the connection between them, which
-  opens again.
+- While a fleet moves from 0.1 to 0.2, a request or answer that isn't text
+  and has to cross to a node still on 0.1 gets a 503 to try again.
 
 ## 0.1.0 (2026-12-23)
 

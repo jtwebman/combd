@@ -1726,7 +1726,7 @@ fn start_fleet(fc: FleetCfg, loops: &[(Sender<Msg>, Arc<LoopWaker>)], threads: u
         std::process::exit(1);
     }
     println!("combd     node {} in a fleet, bucket {} passed the storage test", fc.node, fc.s3.host);
-    let boot = rand_u64();
+    let boot = wire::boot_number(rand_u64());
     if let Err(e) = node_id_free(&fc, boot) {
         eprintln!("combd     {e}");
         std::process::exit(1);
