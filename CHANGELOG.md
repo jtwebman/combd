@@ -123,6 +123,7 @@
   9223372036854775807), where it was quietly kept as a float. Send it as text.
 - Timers: an object can send itself durable messages for later (`"self":
   true` with `delay_ms`), as many as it likes, and take one back (`unsend`).
+- `examples/jobs`: background jobs that outlive a killed node.
 
 ## 0.1.0 (2026-12-23)
 

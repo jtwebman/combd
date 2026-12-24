@@ -382,6 +382,27 @@ fn the_quotes_example() {
     assert_eq!(get(port, "/api/nope").0, 404);
 }
 
+/// examples/jobs: one that's done, one that fails twice first, and one that
+/// never works out. A job handed in again is the same job.
+#[test]
+fn the_jobs_example() {
+    let (port, _data) = app("examples/jobs", "jobs", None);
+    let put = |id: &str, j: Value| http(port, "PUT", &format!("/api/jobs/{id}"), &j.to_string()).0;
+    let ends = |id: &str, state: &str, attempts: u64, result: Value| {
+        let want = json!({ "id": id, "state": state, "attempts": attempts, "result": result });
+        let now = || get(port, &format!("/api/jobs/{id}")).1;
+        assert!(eventually(20_000, || now() == want), "{} is not {want}", now());
+    };
+    assert_eq!(get(port, "/api/jobs/a").0, 404);
+    assert_eq!((put("a", json!({ "text": "one two three" })), put("b", json!({ "text": "x", "fail": 2 })), put("c", json!({ "text": "x", "fail": 9 }))), (200, 200, 200));
+    ends("a", "done", 1, json!({ "words": 3 }));
+    ends("b", "done", 3, json!({ "words": 1 }));
+    ends("c", "failed", 4, json!(null));
+    assert_eq!(put("a", json!({ "text": "another" })), 200);
+    ends("a", "done", 1, json!({ "words": 3 }));
+    assert_eq!((put("a", json!({})), put("A", json!({ "text": "x" })), http(port, "QUEUE", "/api/jobs/a", "").0), (400, 404, 400));
+}
+
 /// examples/chat: a room's people, its past, and who's there.
 #[test]
 fn the_chat_example() {

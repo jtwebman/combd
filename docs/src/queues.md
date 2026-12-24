@@ -86,10 +86,16 @@ The consumer gets a `QUEUE` request:
   tried again.
 - **A message is done at least once.** If a node dies, or an answer is lost, it
   comes again, with the same `id`. Make the work safe to repeat.
+  One cut off by its node comes again once `timeout_ms` is up, and that doesn't
+  count in `attempts`.
 - Messages mostly come in order, but a retry, or two batches at once, changes
   it.
 - Nothing else can send a `QUEUE` request: not a client, whatever the routes,
   nor another process.
+
+[`examples/jobs`](https://github.com/jtwebman/combd/tree/main/examples/jobs) is a
+small app that hands jobs to a queue, tries them again, and tells how each is
+going.
 
 A queue is one object, so its speed is one object's. For more, use several
 queues.

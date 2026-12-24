@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn http(port: u16, method: &str, path: &str) -> (u16, String) {
+    send(port, method, path, "")
+}
+
+fn send(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut r = String::new();
     s.read_to_string(&mut r).unwrap();
     let status = r.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -124,6 +128,58 @@ fn a_cells_process_that_dies_is_started_again() {
         assert!(start.elapsed() < PATIENCE, "the new cells' process outlived the node");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// examples/jobs, on a node that's killed (no goodbye) again and again while
+/// jobs are at work: every job that was taken gets done. (One cut off is
+/// tried again once its time is up, so that is short here.)
+#[test]
+fn jobs_outlive_a_node_that_is_killed() {
+    let jobs = concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/jobs");
+    let dir = std::env::temp_dir().join(format!("combd-child-jobs-{}", std::process::id()));
+    let app = dir.join("jobs");
+    std::fs::create_dir_all(app.join("modules")).unwrap();
+    std::fs::write(app.join("combd.toml"), std::fs::read_to_string(format!("{jobs}/combd.toml")).unwrap().replace("domains = [\"jobs.localhost\"]", "").replace("timeout_ms = 30000", "timeout_ms = 4000")).unwrap();
+    std::fs::copy(format!("{jobs}/target/wasm32-unknown-unknown/release/jobs.wasm"), app.join("modules/jobs.wasm")).expect("build it first: cargo build --release --target wasm32-unknown-unknown in examples/jobs");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let start = || {
+        let node = Command::new(env!("CARGO_BIN_EXE_combd")).args(["serve-app", "interp", app.to_str().unwrap(), &port.to_string()]).env("COMBD_DATA", dir.join("data")).env("COMBD_THREADS", "2").stdout(Stdio::null()).spawn().unwrap();
+        let start = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(start.elapsed() < PATIENCE, "the node didn't listen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        node
+    };
+    let mut node = start();
+    let mut taken = vec![];
+    for round in 0..4 {
+        for n in 0..5 {
+            let id = format!("r{round}-{n}");
+            // Some are quick, some are at work when the node goes.
+            let (status, body) = send(port, "PUT", &format!("/api/jobs/{id}"), &format!("{{\"text\": \"a b\", \"ms\": {}}}", n * 300));
+            assert_eq!(status, 200, "{body}");
+            taken.push(id);
+        }
+        std::thread::sleep(Duration::from_millis(100 + round * 200));
+        node.kill().unwrap();
+        node.wait().unwrap();
+        node = start();
+    }
+    let begun = Instant::now();
+    for id in taken {
+        loop {
+            let (_, body) = http(port, "GET", &format!("/api/jobs/{id}"));
+            if body.contains("\"state\":\"done\"") && body.contains("\"words\":2") {
+                break;
+            }
+            assert!(begun.elapsed() < PATIENCE * 2, "{id} isn't done: {body}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    node.kill().unwrap();
+    node.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

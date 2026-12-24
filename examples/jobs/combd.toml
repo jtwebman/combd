@@ -1,0 +1,38 @@
+# Background jobs: hand one in, and ask how it's going.
+[app]
+name = "jobs"
+# Locally, browsers (and curl) send jobs.localhost to 127.0.0.1.
+domains = ["jobs.localhost"]
+
+[modules.jobs]
+engine = "interpreted"
+
+[http.web]
+module = "jobs"
+routes = ["/api/*"]
+
+# One object per job: what it is, how it's going, and what came of it.
+[durable.job]
+module = "jobs"
+callers = ["web", "runner"]
+
+# The jobs waiting. Each job object puts itself in.
+[durable.work]
+module = "combd:queue"
+consumer = "runner"
+callers = ["job"]
+max_batch_timeout = 0
+max_retries = 3
+dead_letter_queue = "lost"
+
+# Those that failed every time.
+[durable.lost]
+module = "combd:queue"
+consumer = "runner"
+max_batch_timeout = 0
+
+# Does the work. No routes: only the queues reach it.
+[http.runner]
+module = "jobs"
+max_concurrent = 10
+timeout_ms = 30000

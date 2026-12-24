@@ -43,7 +43,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../examples/quotes ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../examples/quotes ../examples/jobs ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1 || { echo "check: $ex/build.sh failed (run it to see why)"; exit 1; }; done
 out=$(mktemp) && trap 's=$?; rm -f "$out"; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT
 cargo test --release -q >"$out" 2>&1 || true
