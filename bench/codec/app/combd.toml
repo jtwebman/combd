@@ -1,0 +1,12 @@
+[app]
+name = "codec"
+domains = ["codec.localhost"]
+
+[modules.codec]
+engine = "compiled"
+
+[http.work]
+module = "codec"
+routes = ["/*"]
+cpu = true
+memory_kb = 1048576

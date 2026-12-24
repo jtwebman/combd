@@ -1,0 +1,24 @@
+[package]
+name = "codec"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace, and never part of combd: the codecs are only measured.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+combd-sdk = { path = "../../sdk/rust" }
+flacenc = { version = "=0.5.1", default-features = false }
+oxideav-aac = "=0.2.0"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
