@@ -14,7 +14,13 @@ fn config(_: &std::path::Path, name: &str, p: &manifest::Process) -> Result<(Vec
     if step == 98 { Err("98 can't be made".into()) } else { Ok((format!("{name} {step}").into_bytes(), step as u32)) }
 }
 
+/// How often `check` was asked of the config `once 7`.
+static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn check(config: &[u8]) -> Result<(), String> {
+    if config == b"once 7" {
+        ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if config.ends_with(b" 99") { Err("99 would never run".into()) } else { Ok(()) }
 }
 
@@ -81,6 +87,13 @@ fn a_config_goes_in_the_module() {
     assert!(crate::builtin::module(&TALLY, &vec![b'x'; 1 << 20]).unwrap_err().contains("at most 1 MB"));
     let bad = crate::builtin::module(&TALLY, b"count 99").unwrap();
     assert!(crate::builtin::check(&bad).unwrap_err().contains("never run"));
+    assert!(crate::builtin::check(&bad).is_err(), "every time");
+    // One that would run is asked once, whoever deploys after.
+    let once = crate::builtin::module(&TALLY, b"once 7").unwrap();
+    for _ in 0..3 {
+        assert_eq!(crate::builtin::check(&once), Ok(()));
+    }
+    assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 1);
     // Another module is none of ours, and one that says it is and isn't is
     // an error, not a panic.
     assert_eq!(crate::builtin::check(b"\0asm\x01\0\0\0"), Ok(()));

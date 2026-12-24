@@ -81,6 +81,18 @@
   and which apps may use it (`COMBD_SIDECARS`). It has the limits of any
   other request, and its redirects stay there. In `combd-sdk`:
   `Fetch::sidecar`.
+- Shared SQL databases: `module = "combd:sql"` on a `durable` process is an
+  SQLite database the app's processes query by name, with batches that are
+  all or nothing. Its tables come from `migrations/<name>/*.sql`, each
+  applied once, in order, before the new version's first query. It's one
+  object, and as fast as one. In `combd-sdk`: `db` and `task::db`
+  (`docs/src/sql.md`). A node older than 0.2 refuses a deploy with
+  migrations in it.
+- Blobs in an object's SQL, as `{"b64": "..."}` both ways (`sql::blob` and
+  `sql::bytes`). They were refused.
+- Fixed: after a table got a new column, a query an object had run before
+  could leave that column out. And `changes` is 0 for a statement that
+  changed nothing; it was the last write's.
 - **Security fix:** an object whose app was taken down (or whose process was
   removed) ran on the node's first process instead, which can be another
   app's: a leftover alarm was enough. Now nothing runs on it, its storage
@@ -107,6 +119,8 @@
   nothing, for traffic that may be lost.
 - Fixed: a `call` refused for its target's sake (no `id` for an object) could
   be answered a second time, with a timeout.
+- An object's SQL refuses a whole number SQLite can't hold (over
+  9223372036854775807), where it was quietly kept as a float. Send it as text.
 
 ## 0.1.0 (2026-12-23)
 

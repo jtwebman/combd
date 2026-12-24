@@ -70,8 +70,9 @@ pub struct Db {
     tail: std::cell::Cell<(u64, u64)>,
     /// True while the host itself runs SQL (BEGIN, COMMIT).
     host: Arc<AtomicBool>,
+    /// What the statement at work has left (`allow`).
     steps: Arc<AtomicU32>,
-    started: Arc<std::sync::Mutex<std::time::Instant>>,
+    until: Arc<std::sync::Mutex<std::time::Instant>>,
 }
 
 /// Where an object's file lives. Names come from users, so the file name is
@@ -214,15 +215,15 @@ impl Db {
             }
         }))?;
         let steps = Arc::new(AtomicU32::new(0));
-        let started = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
-        let (s, t, h) = (steps.clone(), started.clone(), host.clone());
+        let until = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let (s, t, h) = (steps.clone(), until.clone(), host.clone());
         // Every 100 VM steps (a step can be costly), for cell statements only.
         conn.progress_handler(100, Some(move || {
-            !h.load(Relaxed) && (s.fetch_add(1, Relaxed) >= MAX_STEPS || t.lock().unwrap().elapsed() > MAX_STATEMENT)
+            !h.load(Relaxed) && ((s.load(Relaxed) == 0 || s.fetch_sub(1, Relaxed) == 0) || std::time::Instant::now() > *t.lock().unwrap())
         }))?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
-        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), host, steps, started })
+        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), host, steps, until })
     }
 
     fn host_sql(&self, sql: &str) -> rusqlite::Result<()> {
@@ -367,47 +368,73 @@ impl Db {
             return Err("request too large".into());
         }
         let req: Json = serde_json::from_slice(req).map_err(|e| format!("bad request: {e}"))?;
+        self.statement(&req, &mut MAX_RESULT.clone())
+    }
+
+    fn allow(&self, steps: u32, until: std::time::Instant) {
+        self.steps.store(steps, Relaxed);
+        *self.until.lock().unwrap() = until;
+    }
+
+    /// The app's own statements, several in one text (a migration): by a
+    /// cell's rules, but with until then for all of them.
+    pub fn script(&self, sql: &str, until: std::time::Instant) -> rusqlite::Result<()> {
+        use rusqlite::fallible_iterator::FallibleIterator;
+        self.allow(u32::MAX, until);
+        self.wrote.set(true);
+        let mut all = rusqlite::Batch::new(&self.conn, sql);
+        while let Some(mut st) = all.next()? {
+            let mut rows = st.query([])?;
+            while rows.next()?.is_some() {}
+        }
+        Ok(())
+    }
+
+    /// `{"q", "p"}` in, `{"rows", "changes"}` out, its rows taking no more
+    /// than `left` bytes, which it lowers.
+    pub fn statement(&self, req: &Json, left: &mut usize) -> Result<Json, String> {
         let sql = req["q"].as_str().ok_or("missing q")?;
         let params: Vec<Value> = match &req["p"] {
             Json::Null => vec![],
             Json::Array(a) => a.iter().map(to_sql).collect::<Result<_, _>>()?,
             _ => return Err("p must be an array".into()),
         };
-        self.steps.store(0, Relaxed);
-        *self.started.lock().unwrap() = std::time::Instant::now();
+        self.allow(MAX_STEPS, std::time::Instant::now() + MAX_STATEMENT);
+        let before = self.conn.total_changes();
         let mut st = self.conn.prepare_cached(sql).map_err(|e| e.to_string())?;
         if !st.readonly() {
             self.wrote.set(true);
         }
-        let cols = st.column_count();
         let mut rows = st.query(rusqlite::params_from_iter(params)).map_err(|e| e.to_string())?;
         let mut out = vec![];
-        // Count the answer as it grows, and stop at MAX_RESULT: checking only
+        // Count the answer as it grows, and stop at the cap: checking only
         // at the end let one query hold gigabytes in the host first.
-        let mut size = 0usize;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            // (Asked of the row: a statement kept from before its table got
+            // a column still says the old number until it has run.)
+            let cols = row.as_ref().column_count();
             let mut r = Vec::with_capacity(cols);
             for i in 0..cols {
                 let v = row.get_ref(i).map_err(|e| e.to_string())?;
-                size += match v {
+                let size = match v {
                     ValueRef::Text(t) | ValueRef::Blob(t) => t.len() + 8,
                     _ => 24,
                 };
-                if size > MAX_RESULT {
-                    return Err("result too large".into());
-                }
+                *left = left.checked_sub(size).ok_or("result too large")?;
                 r.push(match v {
                     ValueRef::Null => Json::Null,
                     ValueRef::Integer(n) => json!(n),
                     ValueRef::Real(x) => json!(x),
                     ValueRef::Text(t) => Json::String(String::from_utf8_lossy(t).into_owned()),
-                    ValueRef::Blob(_) => return Err("blobs aren't supported yet".into()),
+                    ValueRef::Blob(b) => json!({ "b64": crate::ws::base64(b) }),
                 });
             }
             out.push(Json::Array(r));
         }
         drop(rows);
-        Ok(json!({ "rows": out, "changes": self.conn.changes() }))
+        // (SQLite's own count stays at the last write's, through reads.)
+        let changes = if self.conn.total_changes() == before { 0 } else { self.conn.changes() };
+        Ok(json!({ "rows": out, "changes": changes }))
     }
 }
 
@@ -665,10 +692,14 @@ fn to_sql(v: &Json) -> Result<Value, String> {
         Json::Bool(b) => Value::Integer(*b as i64),
         Json::Number(n) => match n.as_i64() {
             Some(i) => Value::Integer(i),
+            // It would be kept as a float, and not be the number it was.
+            None if n.is_u64() => return Err("a whole number over 9223372036854775807, SQLite's largest: send it as text".into()),
             None => Value::Real(n.as_f64().ok_or("bad number")?),
         },
         Json::String(s) => Value::Text(s.clone()),
-        _ => return Err("params must be null, booleans, numbers, or strings".into()),
+        // As they come back.
+        Json::Object(o) if o.len() == 1 && o.contains_key("b64") => Value::Blob(o["b64"].as_str().and_then(crate::ws::unbase64).ok_or("b64: not base64")?),
+        _ => return Err("params must be null, booleans, numbers, strings, or {\"b64\": \"...\"} for bytes".into()),
     })
 }
 
@@ -942,7 +973,7 @@ mod tests {
         q(&db, "INSERT INTO t VALUES (2)");
         assert!(db.commit().unwrap());
         db.wal_file().unwrap().sync_data().unwrap();
-        assert_eq!(q(&db, "SELECT a FROM t"), r#"{"changes":1,"rows":[[2]]}"#);
+        assert_eq!(q(&db, "SELECT a FROM t"), r#"{"changes":0,"rows":[[2]]}"#);
     }
 }
 

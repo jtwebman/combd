@@ -20,7 +20,10 @@
 
 use crate::host::HostState;
 use crate::manifest::Process;
+use sha2::Digest;
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 pub struct Kind {
     /// As the manifest has it: `combd:...`.
@@ -61,6 +64,7 @@ pub const KINDS: &[Kind] = &[
     crate::cron::KIND,
     crate::queue::KIND,
     crate::topic::KIND,
+    crate::db::KIND,
     #[cfg(test)]
     crate::tests::builtin::TALLY,
 ];
@@ -107,12 +111,21 @@ pub fn module(kind: &Kind, config: &[u8]) -> Result<Vec<u8>, String> {
     Ok([HOST, &[11], &leb(segment.len()), &segment].concat())
 }
 
-/// Before `wasm` goes live: if it's one of ours, would its config run?
+/// Before `wasm` goes live: if it's one of ours, would its config run? Asked
+/// once of each that would: a deploy checks every app on the node, and must
+/// not wait for the others' configs again.
+/// ponytail: kept until the cells restart, as `cells::Progs` keeps programs.
 pub fn check(wasm: &[u8]) -> Result<(), String> {
-    match wasm.strip_prefix(HOST).and_then(|data| data.get(20..)) {
-        Some(config) => split(config).and_then(|(kind, config)| (kind.check)(config)),
-        None => Ok(()),
+    static RAN: Mutex<BTreeSet<[u8; 32]>> = Mutex::new(BTreeSet::new());
+    let Some(config) = wasm.strip_prefix(HOST).and_then(|data| data.get(20..)) else { return Ok(()) };
+    let hash: [u8; 32] = sha2::Sha256::digest(wasm).into();
+    if RAN.lock().unwrap().contains(&hash) {
+        return Ok(());
     }
+    let (kind, config) = split(config)?;
+    (kind.check)(config)?;
+    RAN.lock().unwrap().insert(hash);
+    Ok(())
 }
 
 fn split(config: &[u8]) -> Result<(&'static Kind, &[u8]), String> {

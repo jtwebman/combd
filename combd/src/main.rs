@@ -28,6 +28,7 @@ mod catnode;
 mod catsim;
 mod cron;
 mod cpu;
+mod db;
 mod deploy;
 mod dev;
 mod edge;
@@ -1502,6 +1503,7 @@ mod tests {
     pub mod builtin;
     mod events;
     mod cpu;
+    mod db;
     mod edge;
     mod jobs;
     mod queue;

@@ -14,6 +14,7 @@
 - [Queues and cron](queues.md)
 - [Topics (pub/sub)](topics.md)
 - [Storage and durability](storage.md)
+- [Shared SQL databases](sql.md)
 - [Postgres pools](postgres.md)
 - [Redis pools](redis.md)
 - [HTTP requests to the outside](fetch.md)
