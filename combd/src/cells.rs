@@ -8,7 +8,7 @@
 use crate::app::{App, ForCells, Sleep};
 use crate::engine::{CellVm, Engine, Outcome};
 use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
-use crate::http::{frame, json_err, owner, session_sock, split_answer, unframe, ws_accepted, Origin, ALARM_BACKOFF_MS, ALARM_TRIES, MAX_EV_TICKETS, ROUND, SLICE_TIME, SQUEEZED_IDLE, TICK};
+use crate::http::{frame, json_err, owner, session_sock, split_answer, reply_parts, unframe, ws_accepted, Origin, ALARM_BACKOFF_MS, ALARM_TRIES, MAX_EV_TICKETS, ROUND, SLICE_TIME, SQUEEZED_IDLE, TICK};
 use crate::line::{Asked, Back, CallTo, DbAsk, Down, End, Up};
 use mio::{Events, Interest, Poll, Token};
 use std::sync::mpsc::Receiver;
@@ -1437,13 +1437,15 @@ impl<E: Engine> CellLoop<'_, E> {
         };
         let gone = !ok || method == "WSCLOSE" || (method == "WSOPEN" && reply.0 != 101);
         let mut freeze = false;
-        if ok && method == "HIBERNATE" && reply.0 == 200 && reply.1.len() <= state_max {
+        // Its state as it gave it, without the framing an answer's body may get.
+        let state = reply_parts(reply.1.as_bytes()).1;
+        if ok && method == "HIBERNATE" && reply.0 == 200 && state.len() <= state_max {
             // Its cell goes; what it kept is all that's left.
-            s.state = Some(reply.1.clone().into_bytes());
+            s.state = Some(state.to_vec());
             self.cells.stats.sessions_hibernated.fetch_add(1, Relaxed);
         } else if ok {
             if method == "HIBERNATE" && reply.0 == 200 {
-                eprintln!("session {name:?}: {} bytes of state is over state_kb, so it stays warm", reply.1.len());
+                eprintln!("session {name:?}: {} bytes of state is over state_kb, so it stays warm", state.len());
             }
             s.cell = Some(cell);
             // `hibernate_ms = 0`, or memory short: asleep after every event.

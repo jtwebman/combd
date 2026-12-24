@@ -3994,8 +3994,11 @@ pub(crate) fn ws_accepted(answer: &str, ws_open: Option<u64>) -> Option<u64> {
 /// body as `\0<lines>\0<body>` (so they cross loops and the wire unchanged),
 /// and only safe ones get through: never one that frames the message
 /// (`content-length`, `connection`...), so a cell can't split a response.
+/// A body that begins with a `\0` of its own goes behind empty headers
+/// (`\0\0<body>`), or it would be read as some.
 pub(crate) fn split_answer(a: &str) -> (u16, String) {
     let code = a.get(..3).and_then(|c| c.parse::<u16>().ok()).unwrap_or(500);
+    let plain = |body: &str| if body.starts_with('\0') { format!("\0\0{body}") } else { body.to_string() };
     match a.as_bytes().get(3) {
         Some(b'\n') => {
             let rest = &a[4..];
@@ -4006,21 +4009,22 @@ pub(crate) fn split_answer(a: &str) -> (u16, String) {
                     let (n, v) = l.split_once(':')?;
                     let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
                     let allowed = matches!(n.as_str(), "content-type" | "cache-control" | "location" | "set-cookie" | "etag" | "last-modified" | "vary") || n.starts_with("access-control-");
-                    (allowed && !v.contains(['\r', '\n', '\0'])).then(|| format!("{n}: {v}"))
+                    let named = n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+                    (allowed && named && !v.contains(['\r', '\n', '\0'])).then(|| format!("{n}: {v}"))
                 })
                 .collect();
             if ok.is_empty() {
-                (code, body.to_string())
+                (code, plain(body))
             } else {
                 (code, format!("\0{}\0{body}", ok.join("\n")))
             }
         }
-        _ => (code, a.get(4..).unwrap_or("").to_string()),
+        _ => (code, plain(a.get(4..).unwrap_or(""))),
     }
 }
 
 /// An answer's headers (the safe ones `split_answer` kept) and its body.
-fn reply_parts(payload: &[u8]) -> (Vec<&str>, &[u8]) {
+pub(crate) fn reply_parts(payload: &[u8]) -> (Vec<&str>, &[u8]) {
     let split = payload.strip_prefix(b"\0").and_then(|r| Some(r.split_at(r.iter().position(|&b| b == 0)?)));
     match split.and_then(|(head, body)| Some((std::str::from_utf8(head).ok()?, &body[1..]))) {
         Some((head, body)) => (head.lines().collect(), body),
@@ -4433,6 +4437,49 @@ mod tests {
         assert_eq!(p(&format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(200))), Err(431), "a head over max_header_bytes");
         assert_eq!(p(&format!("GET /{}", "x".repeat(200))), Err(431), "one still arriving, over already");
         assert_eq!(p("GET / HTTP/1.1\r\nhost: a"), Ok(false), "one still arriving, under");
+    }
+
+    /// Whatever a cell answers, only the allowed headers come out: a body
+    /// that looks like the headers' framing (`\0...\0`) stays a body. (An
+    /// app echoing `\0content-length: 0\0HTTP/1.1 200...` let its visitor
+    /// write headers, and split the response.)
+    #[test]
+    fn a_body_never_becomes_headers() {
+        for body in ["\0set-cookie: a=b\0hi", "\0content-length: 0\0HTTP/1.1 200 OK\r\n\r\nx", "\0", "\0\0", "\0\0a\0b", "a\0b\0", ""] {
+            for (answer, headers) in [
+                (format!("200 {body}"), vec![]),
+                (format!("200\n\n\n{body}"), vec![]),
+                (format!("200\ncontent-length: 1\n\n{body}"), vec![]),
+                (format!("200\netag: x\n\n{body}"), vec!["etag: x"]),
+                (format!("200\naccess-control-a\0b: x\naccess-control-a\rb: x\n\n{body}"), vec![]),
+            ] {
+                let (status, sent) = split_answer(&answer);
+                assert_eq!((status, reply_parts(sent.as_bytes())), (200, (headers, body.as_bytes())), "{answer:?}");
+            }
+        }
+    }
+
+    /// The same for answers made of the pieces that could confuse it: every
+    /// header that comes out is one we allow, on one line.
+    #[test]
+    fn no_answer_gets_another_header_out() {
+        let pieces = ["\0", "\n", "\r", ":", " ", "\n\n", "etag", "access-control-", "content-length", "set-cookie", "x", "200", "\0\0", "é"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            let mut a = String::from("200");
+            for _ in 0..12 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                a.push_str(pieces[seed as usize % pieces.len()]);
+            }
+            let sent = split_answer(&a).1;
+            for h in reply_parts(sent.as_bytes()).0 {
+                let (n, v) = h.split_once(": ").unwrap_or_else(|| panic!("{a:?} let out {h:?}"));
+                let known = ["etag", "set-cookie"].contains(&n) || n.starts_with("access-control-");
+                assert!(known && !h.contains(|c: char| c.is_control()), "{a:?} let out {n:?}: {v:?}");
+            }
+        }
     }
 
     /// The redirect port: the same host and path, over HTTPS; a host that
