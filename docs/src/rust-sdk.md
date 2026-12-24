@@ -2,8 +2,9 @@
 
 `combd-sdk` is a small crate for writing a combd app in Rust: a request
 in, a response out, plus SQLite, Postgres, WebSockets, alarms, the clock,
-env vars, and calls between processes. It lives in the repo at
-`sdk/rust/`. `combd new` puts it in your `Cargo.toml`:
+env vars, and calls between processes. An HTTP worker can be `async`.
+It lives in the repo at `sdk/rust/`. `combd new` puts it in your
+`Cargo.toml`:
 
 ```toml
 [lib]
@@ -106,6 +107,9 @@ its `callers`. An error starts with its SQLSTATE. Each statement is its
 own transaction, and its connection isn't reset after it. See
 [Postgres pools](postgres.md).
 
+This holds up the cell until the answer is in. In an async handler, use
+[`task::pg`](#async-handlers-task).
+
 ## `alarm`
 
 ```rust
@@ -155,6 +159,94 @@ let now = combd_sdk::now_ms();   // ms since the epoch
 purpose, to 1 ms.
 
 `json!`, `Value`, and `to_json` come from `serde_json`.
+
+## Async handlers: `task`
+
+An `http` process can take many requests at once in one instance, and go on
+with the others where one waits. Write the handler as an `async fn`, and use
+`cell_async!` in place of `cell!`:
+
+```rust
+use combd_sdk::{cell_async, json, task, Request, Response};
+
+async fn handle(_req: Request<'_>) -> Response {
+    let (user, posts) = task::join(
+        task::call(&json!({ "to": "user", "id": "ann", "method": "GET" })),
+        task::pg::query("main", "SELECT body FROM posts WHERE author = $1", &[json!("ann")]),
+    )
+    .await;
+    match posts {
+        Ok(posts) => Response::json(200, &json!({ "user": user["body"], "posts": posts })),
+        Err(e) => Response::text(500, &e),
+    }
+}
+
+cell_async!(handle);
+```
+
+| | What it does |
+|---|---|
+| `task::sleep(ms).await` | Wait. |
+| `task::call(&msg).await` | Ask another process, as `call`. |
+| `task::send(&msg)` | Tell another process. It goes out now, whatever comes of the request after. |
+| `task::pg::query(pool, q, params).await` | A pooled statement, as `pg::query`. |
+| `task::pg::open(pool).await` | A Postgres session: one connection, yours until it's dropped. |
+| `task::join(a, b).await` | Both at once. |
+| `task::join_all(list).await` | All of them at once, their results in order. |
+| `task::spawn(work)` | Work beside the handler, which may go on after the answer. |
+
+Nothing starts until it's awaited, joined, or spawned, as with any Rust
+future: two `.await`s in a row are one after the other. The futures are
+ordinary ones, so another crate's combinators work on them too.
+
+A transaction is a session. Dropping one closes it, which rolls back what
+isn't committed, so `?` is safe anywhere:
+
+```rust
+async fn pay(from: i64, to: i64) -> Result<(), String> {
+    let mut pg = task::pg::open("main").await?;
+    pg.query("BEGIN", &[]).await?;
+    pg.query("UPDATE accounts SET n = n - 1 WHERE id = $1", &[json!(from)]).await?;
+    pg.query("UPDATE accounts SET n = n + 1 WHERE id = $1", &[json!(to)]).await?;
+    pg.query("COMMIT", &[]).await?;
+    Ok(())
+}
+```
+
+Work after the answer:
+
+```rust
+task::spawn(async move {
+    task::call(&json!({ "to": "log", "id": "today", "path": "/add" })).await;
+});
+Response::text(200, "done")   // sent now
+```
+
+What to know:
+
+- **Only waiting lets others run.** A long computation holds up every
+  request on the instance. So do `pg::query` and `call` from outside
+  `task`.
+- **Use `task::send`, not `send`.** What the plain one queues in an async
+  handler is never sent.
+- **A panic takes the instance**, and every request on it that isn't
+  answered gets a `500`. Return errors. Keep what must not be lost before
+  the answer, or in a durable object: work after it is best effort.
+- **State is shared.** A `thread_local!` is every request's on that
+  instance, and may change while you wait.
+- A request gets 30 s to answer and 60 s in all, spawned work included.
+  After the answer it's kept only while something it asked for is on its
+  way.
+- A wait you drop, like the loser of a race with a `sleep`, still runs its
+  course in the host. The request counts toward `max_concurrent` until
+  then, so keep such a `sleep` short.
+- A statement or a message over 1 MB is an error. So is more than 16 MB of
+  them started in one go.
+
+`cell_async!(worker, object)` takes a second, ordinary handler, for the
+durable objects and WebSocket sessions in the same module.
+[`examples/quotes`](https://github.com/jtwebman/combd/tree/main/examples/quotes)
+is a small app that does.
 
 ## WebSockets: `ws`
 
@@ -214,7 +306,7 @@ is a chat with a page, one object per room.
 These work at the host ABI level, covered in
 [Other languages](languages.md#the-host-abi):
 
-- Postgres sessions: `pg_open`, `pg_query` with a handle, `pg_close`
-- event cells: `on_request`, `respond`, ...
+- Postgres sessions outside an async handler: `pg_open`, `pg_query` with a
+  handle, `pg_close`
 - `handle_batch`
 - a `ws` process's `HIBERNATE` and `WAKE` state (`ws_msg`)

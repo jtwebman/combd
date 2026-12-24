@@ -1,5 +1,6 @@
-//! The SDK's WebSockets (`ws`), end to end: modules built with it
-//! (guest-sdk, examples/chat; check.sh builds them), run in combd.
+//! The SDK's async handlers (`task`) and WebSockets (`ws`), end to end:
+//! modules built with it (guest-sdk, examples/quotes, examples/chat; check.sh
+//! builds them), run in combd.
 
 use super::*;
 use serde_json::{json, Value};
@@ -9,9 +10,21 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const GUEST_SDK: &str = r#"
 [app]
 name = "sdk"
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+[http.worker]
+module = "guest"
+routes = ["/hits", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*"]
+max_concurrent = 1000
 [durable.object]
 module = "guest"
 routes = ["/o/:id/*"]
+callers = ["worker"]
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+max = 5
+callers = ["worker"]
 "#;
 
 /// A server for the crate in `dir` (built), with its manifest, or
@@ -22,6 +35,10 @@ fn app(dir: &str, module: &str, manifest: Option<&str>) -> (u16, store::tempdir:
     let own = || std::fs::read_to_string(from.join("combd.toml")).unwrap().replace(&format!("domains = [\"{module}.localhost\"]"), "");
     let toml = manifest.map_or_else(own, String::from);
     std::fs::write(app.0.join("combd.toml"), toml).unwrap();
+    let url = std::env::var("COMBD_PG_TEST").unwrap_or("postgres://nobody@127.0.0.1:1/x".into());
+    if manifest.is_some() {
+        std::fs::write(app.0.join("combd.dev.toml"), format!("[secrets]\npg-url = {url:?}\n")).unwrap();
+    }
     if from.join("static").exists() {
         std::fs::create_dir(app.0.join("static")).unwrap();
         std::fs::copy(from.join("static/index.html"), app.0.join("static/index.html")).unwrap();
@@ -46,6 +63,97 @@ fn get(port: u16, path: &str) -> (u16, Value) {
 fn post(port: u16, path: &str, body: Value) -> (u16, Value) {
     let (code, body) = http(port, "POST", path, &body.to_string());
     (code, serde_json::from_str(&body).unwrap_or(json!(body)))
+}
+
+/// Requests that wait do it together, on one instance. What
+/// proves it is `/meet/50`, which answers once 50 are waiting there, not
+/// the clock (a busy machine's); the times are printed.
+#[test]
+fn async_requests_wait_together() {
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    get(port, "/hits");
+    let ms = 400;
+    for n in [1, 10, 100] {
+        let t = Instant::now();
+        let got = many(port, n, &format!("/sleep/{ms}"));
+        println!("{n} requests, each waiting {ms} ms: {} ms in all", t.elapsed().as_millis());
+        assert!(got.iter().all(|r| *r == (200, format!("{{\"slept\":{ms}}}"))), "{got:?}");
+    }
+    let met = many(port, 50, "/meet/50");
+    assert!(met.iter().all(|r| r.0 == 200), "{met:?}");
+    // And many waits in one request.
+    let t = Instant::now();
+    assert_eq!(get(port, "/join/500/300"), (200, json!({ "sum": 499 * 500 / 2 })));
+    println!("one request, waiting on 500 timers of 300 ms: {} ms", t.elapsed().as_millis());
+    // (One after another, 150 s, it would have been a 504.)
+    assert_eq!(stat(port, "ev_instances"), 1);
+    // Nothing of them is left: only the request that asks.
+    assert_eq!(get(port, "/held").1, json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 }));
+}
+
+#[test]
+fn async_work_after_the_answer_and_a_crash() {
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    // Its work ends once another comes, so the answer can't have waited.
+    assert_eq!(get(port, "/later/2").0, 200);
+    let held = get(port, "/held").1;
+    assert_eq!((held["later"].as_i64(), held["reqs"].as_i64()), (Some(0), Some(2)), "answered, with work to do: {held}");
+    assert_eq!(get(port, "/meet/2").0, 200);
+    assert!(eventually(10_000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 1 })), "{}", get(port, "/held").1);
+    // Dropped waits: their tickets come back to nobody, and the instance goes on.
+    assert_eq!(get(port, "/drop/100").0, 200);
+    assert!(eventually(20_000, || get(port, "/held").1["reqs"] == 1), "{}", get(port, "/held").1);
+    // What the host would crash the instance for is an error in one request.
+    assert_eq!(get(port, "/big"), (500, json!({ "error": "the answer is too large" })));
+    assert!(get(port, "/big-ask").1["error"].as_str().unwrap().contains("too large"));
+    assert_eq!((get(port, "/hits").1, get(port, "/hits").1), (json!({ "hits": 1 }), json!({ "hits": 2 })), "the same instance through it all");
+    // A panic takes the instance, and every request on it that isn't answered.
+    let waiting = std::thread::spawn(move || many(port, 5, "/meet/1000"));
+    assert!(eventually(25_000, || get(port, "/held").1["reqs"] == 6));
+    assert_eq!(get(port, "/panic/20").0, 500);
+    assert!(waiting.join().unwrap().iter().all(|r| r.0 == 500));
+    assert_eq!(get(port, "/hits").1, json!({ "hits": 1 }), "a fresh one");
+    // `call` and `send`, to an object in the same module.
+    let r = post(port, "/call", json!({ "to": "object", "id": "a", "method": "GET", "path": "/kv" })).1;
+    assert_eq!((&r["status"], &r["body"]), (&json!(200), &json!("[]")), "{r}");
+    assert!(post(port, "/call", json!({ "to": "nobody" })).1["error"].as_str().unwrap().contains("denied"));
+    let mut a = Ws::open(port, "/o/a/ws").unwrap();
+    a.recv_text();
+    assert_eq!(post(port, "/send", json!({ "to": "object", "id": "a", "path": "/say", "body": "by send" })).0, 202);
+    assert_eq!(a.recv_text(), "by send");
+}
+
+#[test]
+fn async_postgres() {
+    if std::env::var("COMBD_PG_TEST").is_err() {
+        eprintln!("skipping: set COMBD_PG_TEST to a Postgres URL");
+        return;
+    }
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let t = format!("sdk_{}", std::process::id());
+    let q = |sql: &str, p: Value| post(port, "/pg", json!({ "q": sql, "p": p }));
+    assert_eq!(q(&format!("CREATE TABLE {t} (k int PRIMARY KEY)"), json!([])).0, 200);
+    assert_eq!(q(&format!("INSERT INTO {t} VALUES ($1)"), json!([1])).0, 200);
+    assert!(q(&format!("INSERT INTO {t} VALUES ($1)"), json!([1])).1["error"].as_str().unwrap().starts_with("23505 "));
+    // Five transactions that each wait, halfway, until all five are there.
+    let all: Vec<_> = (10..15).map(|k| {
+        let body = json!([format!("INSERT INTO {t} VALUES ({k})"), format!("INSERT INTO {t} VALUES ({k} + 100)")]);
+        std::thread::spawn(move || post(port, "/tx/5", body))
+    }).collect();
+    for r in all {
+        assert_eq!(r.join().unwrap().0, 200);
+    }
+    // One that fails rolls back, and its session goes back: with 5 in the
+    // pool, 12 of these would run out. So would 12 dropped `open`s.
+    for _ in 0..12 {
+        let (code, r) = post(port, "/tx/0", json!([format!("INSERT INTO {t} VALUES (50)"), format!("INSERT INTO {t} VALUES (1)")]));
+        assert!(code == 400 && r["error"].as_str().unwrap().starts_with("23505 "), "{code} {r}");
+        assert_eq!(get(port, "/drop/1").0, 200);
+    }
+    assert_eq!(q(&format!("SELECT count(*)::int FROM {t}"), json!([])).1, json!({ "rows": [[11]] }));
+    assert_eq!(post(port, "/tx/0", json!(["SELECT 7"])).1, json!({ "rows": [[7]] }));
+    assert_eq!(q(&format!("DROP TABLE {t}"), json!([])).0, 200);
+    assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
 }
 
 #[test]
@@ -85,6 +193,19 @@ fn sdk_websockets() {
     b.send(8, &4321u16.to_be_bytes());
     assert!(eventually(3000, || get(port, "/o/r/kv").1 == json!([["closed 4321", 1]])), "{}", get(port, "/o/r/kv").1);
     assert_eq!(post(port, "/o/r/say", json!("anyone?")).1, json!({ "sent": 0 }));
+}
+
+/// examples/quotes: three suppliers asked at once, and each quote noted
+/// after its answer.
+#[test]
+fn the_quotes_example() {
+    let (port, _data) = app("examples/quotes", "quotes", None);
+    let (code, r) = get(port, "/api/quotes/kettle");
+    assert_eq!((code, r["quotes"].as_array().map(Vec::len)), (200, Some(3)), "{r}");
+    let prices: Vec<i64> = r["quotes"].as_array().unwrap().iter().map(|q| q["price"].as_i64().unwrap()).collect();
+    assert!(prices.is_sorted(), "cheapest first: {prices:?}");
+    assert!(eventually(3000, || get(port, "/api/asked/kettle").1 == json!({ "asked": 1 })));
+    assert_eq!(get(port, "/api/nope").0, 404);
 }
 
 /// examples/chat: a room's people, its past, and who's there.

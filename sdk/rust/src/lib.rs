@@ -26,6 +26,7 @@
 
 pub use serde_json::{json, Value};
 
+pub mod task;
 pub mod ws;
 
 /// JSON text, written straight into a buffer: `Value::to_string()` goes

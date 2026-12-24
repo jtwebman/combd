@@ -67,9 +67,9 @@ wait 400 ms finish in about 400 ms on one instance.
 - The cost: a crash fails every unanswered request on that instance, and
   work after an answer is best effort.
 
-Event cells are an ABI-level feature today. The Rust SDK doesn't wrap
-them. See [Other languages](languages.md#event-cells) and `guest-ev/` in
-the repo.
+In Rust, write an `async` handler with
+[`cell_async!`](rust-sdk.md#async-handlers-task). The calls under it are in
+[Other languages](languages.md#event-cells).
 
 ## Durable objects
 

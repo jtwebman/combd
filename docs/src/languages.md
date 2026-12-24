@@ -103,7 +103,8 @@ instance takes many requests at once.
 - `pg_close_async(req, handle)` and `send_async(req, ptr, len)` don't wait.
 
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a
-whole one in Rust.
+whole one in Rust, by hand. The SDK does this for an
+[`async` handler](rust-sdk.md#async-handlers-task).
 
 ## Hand-written modules in the repo
 

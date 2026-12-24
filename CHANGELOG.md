@@ -2,6 +2,12 @@
 
 ## 0.2.0 (unreleased)
 
+- Async handlers in `combd-sdk` (`cell_async!`, `task`): one instance of an
+  HTTP worker takes many requests at once, each going on where the others
+  wait. Timers, pooled Postgres statements, Postgres sessions (closed when
+  dropped), and `call` are awaitable, one after another or joined, and work
+  can go on after the answer. `examples/quotes` asks three slow services at
+  once.
 - WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed
   events; accept or refuse; send, close, list, and broadcast, to all or all
   but one. And `tick_every`. `examples/chat` is a chat, one object per room.

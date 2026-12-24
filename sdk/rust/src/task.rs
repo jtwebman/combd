@@ -1,0 +1,935 @@
+//! Async handlers, for an `http` process: one instance takes many requests
+//! at once, and goes on with the others where one waits.
+//!
+//! ```ignore
+//! use combd_sdk::{cell_async, json, task, Request, Response};
+//!
+//! async fn handle(req: Request<'_>) -> Response {
+//!     let (ann, bob) = task::join(
+//!         task::call(&json!({ "to": "player", "id": "ann", "path": "/stats" })),
+//!         task::call(&json!({ "to": "player", "id": "bob", "path": "/stats" })),
+//!     ).await;
+//!     Response::json(200, &json!([ann, bob]))
+//! }
+//!
+//! cell_async!(handle);
+//! ```
+//!
+//! How it works: the host calls `on_request` for a new request and
+//! `on_event` when something a request waits on is done, and never both at
+//! once. Each wait is a ticket. A future that waits (`Wait`) asks the host
+//! when it's first polled, keeps its waker under the ticket, and is ready
+//! once the ticket's data is in. A new thing to wait on is one `ask`, with
+//! its host call.
+//!
+//! Only waiting lets other requests run: a loop that never awaits holds up
+//! every request on the instance. So do the calls that aren't in this
+//! module (`pg::query`, `call`): here, use this module's.
+
+use crate::{to_json, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+
+/// The host drops a request, and whatever it waits on, this long after it
+/// came: nothing more arrives for it, so its tasks go too.
+const REQUEST_MS: u64 = 60_000;
+/// The host's longest timer. A longer `sleep` is several.
+const MAX_TIMER_MS: u64 = 30_000;
+/// The host's largest message (a statement, a call). Over it, the host
+/// crashes the instance and every request on it: here it's an error.
+const MAX_ASK: usize = 1 << 20;
+/// What one callback may hand the host in all (its cap is 16 MB; the rest
+/// is room for a short error).
+const MAX_ASKED: usize = (16 << 20) - (64 << 10);
+/// Tasks on one instance (`spawn` in a loop).
+const MAX_TASKS: usize = 10_000;
+
+type Work = Pin<Box<dyn Future<Output = ()>>>;
+
+/// A handler, or work it spawned.
+struct Task {
+    req: u64,
+    /// `None` while it's being polled.
+    work: Option<Work>,
+    wakeup: Arc<Wakeup>,
+}
+
+/// A request with tasks, or with dropped waits still to clean up after.
+struct Req {
+    started: u64,
+    tasks: usize,
+    late: usize,
+}
+
+/// What a ticket's data is for.
+enum Ticket {
+    /// A future waits for it.
+    For(Waker),
+    /// It's here, until the future is polled.
+    Back(Vec<u8>),
+    /// The future was dropped, and this cleans up after what comes.
+    Late(u64, Cleanup),
+}
+
+/// Given the request and the data that came too late.
+type Cleanup = fn(u64, &[u8]);
+
+#[derive(Default)]
+struct Core {
+    tasks: HashMap<u64, Task>,
+    next_task: u64,
+    tickets: HashMap<u64, Ticket>,
+    /// By id: the host counts up, so the oldest is first.
+    reqs: BTreeMap<u64, Req>,
+    /// The request whose task is running (0: none).
+    req: u64,
+    /// The running task's request is over, the host says.
+    over: bool,
+    /// Bytes handed to the host in this callback (`MAX_ASKED`).
+    asked: usize,
+}
+
+thread_local! {
+    /// Never borrowed while a task's future is polled or dropped, or while
+    /// a waker is: they come back here.
+    static CORE: RefCell<Core> = RefCell::default();
+    /// Tasks to poll, in order.
+    static READY: RefCell<VecDeque<u64>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn core<T>(f: impl FnOnce(&mut Core) -> T) -> T {
+    CORE.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// A task's waker: it puts the task in line, once.
+struct Wakeup {
+    task: u64,
+    queued: AtomicBool,
+}
+
+impl Wake for Wakeup {
+    fn wake(self: Arc<Self>) {
+        if !self.queued.swap(true, Relaxed) {
+            READY.with(|r| r.borrow_mut().push_back(self.task));
+        }
+    }
+}
+
+/// Start a task for request `req`; `run` polls it first.
+fn start(req: u64, work: Work) {
+    let wakeup = core(|c| {
+        assert!(c.tasks.len() < MAX_TASKS, "over {MAX_TASKS} tasks on one instance");
+        c.next_task += 1;
+        let wakeup = Arc::new(Wakeup { task: c.next_task, queued: AtomicBool::new(false) });
+        c.tasks.insert(c.next_task, Task { req, work: Some(work), wakeup: wakeup.clone() });
+        c.reqs.entry(req).or_insert_with(|| Req { started: host::monotonic_ms(), tasks: 0, late: 0 }).tasks += 1;
+        wakeup
+    });
+    wakeup.wake();
+}
+
+/// Poll what's ready until nothing is.
+fn run() {
+    while let Some(id) = READY.with(|r| r.borrow_mut().pop_front()) {
+        // (Gone: it finished, or its request is over, after it was woken.)
+        let Some((req, mut work, wakeup)) = core(|c| {
+            let t = c.tasks.get_mut(&id)?;
+            c.req = t.req;
+            Some((t.req, t.work.take()?, t.wakeup.clone()))
+        }) else { continue };
+        wakeup.queued.store(false, Relaxed);
+        let done = work.as_mut().poll(&mut Context::from_waker(&Waker::from(wakeup))).is_ready();
+        let over = core(|c| std::mem::take(&mut c.over));
+        if done || over {
+            drop(work);
+            core(|c| {
+                c.tasks.remove(&id);
+                if let Some(r) = c.reqs.get_mut(&req) {
+                    r.tasks -= 1;
+                }
+                c.forget_if_done(req);
+            });
+        } else {
+            core(|c| c.tasks.get_mut(&id).expect("only `run` ends a running task").work = Some(work));
+        }
+        if over {
+            drop_request(req);
+        }
+        core(|c| c.req = 0);
+    }
+}
+
+impl Core {
+    fn forget_if_done(&mut self, req: u64) {
+        if self.reqs.get(&req).is_some_and(|r| r.tasks == 0 && r.late == 0) {
+            self.reqs.remove(&req);
+        }
+    }
+}
+
+/// A request the host has dropped: its tasks go, and nothing's coming for it.
+fn drop_request(req: u64) {
+    let gone: Vec<Task> = core(|c| {
+        let ids: Vec<u64> = c.tasks.iter().filter(|(_, t)| t.req == req).map(|(&id, _)| id).collect();
+        ids.iter().filter_map(|id| c.tasks.remove(id)).collect()
+    });
+    // (What a drop runs may look at which request it's in.)
+    core(|c| c.req = req);
+    drop(gone);
+    core(|c| {
+        c.req = 0;
+        c.tickets.retain(|_, t| !matches!(t, Ticket::Late(r, _) if *r == req));
+        c.reqs.remove(&req);
+    });
+}
+
+/// `cell_async!`'s `on_request`: `answer` is the handler's, as the host
+/// reads it.
+#[doc(hidden)]
+pub fn on_request<A: AsRef<[u8]>>(req: u64, answer: impl Future<Output = A> + 'static) {
+    core(|c| c.asked = 0);
+    // Memory grows only with new requests, so here is where the old go.
+    let now = host::monotonic_ms();
+    while let Some(old) = core(|c| c.reqs.first_key_value().filter(|(_, r)| now.saturating_sub(r.started) > REQUEST_MS).map(|(&id, _)| id)) {
+        drop_request(old);
+    }
+    start(req, Box::pin(async move { respond(req, answer.await.as_ref()) }));
+    run();
+}
+
+/// `cell_async!`'s `on_event`. A ticket nobody waits on is left alone.
+#[doc(hidden)]
+pub fn on_event(ticket: u64, len: u32) {
+    let next = core(|c| {
+        c.asked = 0;
+        let t = c.tickets.get_mut(&ticket)?;
+        match t {
+            Ticket::For(_) => std::mem::replace(t, Ticket::Back(host::ev_read(len))).into(),
+            Ticket::Back(_) => None, // never: a ticket comes back once
+            Ticket::Late(..) => c.tickets.remove(&ticket),
+        }
+    });
+    match next {
+        Some(Ticket::For(waker)) => waker.wake(),
+        Some(Ticket::Late(req, cleanup)) => {
+            cleanup(req, &host::ev_read(len));
+            core(|c| {
+                if let Some(r) = c.reqs.get_mut(&req) {
+                    r.late -= 1;
+                }
+                c.forget_if_done(req);
+            });
+        }
+        _ => {}
+    }
+    run();
+}
+
+/// `cell_async!`'s `alloc`: memory for a request, which `on_request` takes
+/// back.
+#[doc(hidden)]
+pub fn alloc(len: u32) -> *mut u8 {
+    let mut v = Vec::<u8>::with_capacity(len as usize);
+    let p = v.as_mut_ptr();
+    std::mem::forget(v);
+    p
+}
+
+/// What this instance holds: tasks, tickets, requests (for tests).
+#[doc(hidden)]
+pub fn held() -> (usize, usize, usize) {
+    core(|c| (c.tasks.len(), c.tickets.len(), c.reqs.len()))
+}
+
+/// Count `len` bytes toward what this callback hands the host; false: over.
+fn spend(len: usize) -> bool {
+    core(|c| {
+        let ok = c.asked + len <= MAX_ASKED;
+        if ok {
+            c.asked += len;
+        }
+        ok
+    })
+}
+
+fn respond(req: u64, answer: &[u8]) {
+    let fits = spend(answer.len());
+    host::respond(req, if fits { answer } else { b"500 {\"error\":\"the answer is too large\"}" });
+}
+
+/// The request whose task is running.
+fn current() -> u64 {
+    match core(|c| c.req) {
+        0 => panic!("combd_sdk::task works only inside a cell_async! handler"),
+        req => req,
+    }
+}
+
+/// One wait on the host: `ask` starts it, given the request, and returns
+/// its ticket. Ready with the ticket's data. The host is asked at the first
+/// poll, not before.
+struct Wait<F> {
+    ask: Option<F>,
+    /// Ticket and request, from the first poll until it's ready.
+    on: Option<(u64, u64)>,
+    /// If it's dropped before its data comes: what to do with that.
+    late: Option<Cleanup>,
+}
+
+impl<F: FnOnce(u64) -> u64 + Unpin> Wait<F> {
+    fn new(ask: F) -> Wait<F> {
+        Wait { ask: Some(ask), on: None, late: None }
+    }
+}
+
+impl<F: FnOnce(u64) -> u64 + Unpin> Future for Wait<F> {
+    type Output = Vec<u8>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<u8>> {
+        if let Some(ask) = self.ask.take() {
+            let req = current();
+            match ask(req) {
+                // The host doesn't know the request: it's over, and so is
+                // its work (`run` drops it).
+                0 => core(|c| c.over = true),
+                ticket => {
+                    core(|c| c.tickets.insert(ticket, Ticket::For(cx.waker().clone())));
+                    self.on = Some((ticket, req));
+                }
+            }
+            return Poll::Pending;
+        }
+        let Some((ticket, _)) = self.on else { return Poll::Pending };
+        let back = core(|c| match c.tickets.get_mut(&ticket) {
+            Some(Ticket::For(waker)) => {
+                waker.clone_from(cx.waker());
+                None
+            }
+            _ => c.tickets.remove(&ticket),
+        });
+        match back {
+            Some(Ticket::Back(data)) => {
+                self.on = None;
+                Poll::Ready(data)
+            }
+            _ => Poll::Pending,
+        }
+    }
+}
+
+impl<F> Drop for Wait<F> {
+    fn drop(&mut self) {
+        let Some((ticket, req)) = self.on else { return };
+        let was = core(|c| c.tickets.remove(&ticket));
+        let Some(cleanup) = self.late else { return };
+        match was {
+            // Here already, and never looked at.
+            Some(Ticket::Back(data)) => cleanup(req, &data),
+            Some(Ticket::For(_)) => core(|c| {
+                if let Some(r) = c.reqs.get_mut(&req) {
+                    r.late += 1;
+                    c.tickets.insert(ticket, Ticket::Late(req, cleanup));
+                }
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Send the host `msg` with `start`, and wait for what it says. `late`
+/// cleans up if this is dropped first.
+async fn ask(msg: String, late: Option<Cleanup>, start: impl FnOnce(u64, &str) -> u64 + Unpin) -> Result<Vec<u8>, String> {
+    if msg.len() > MAX_ASK {
+        return Err("too large: a statement or a message is at most 1 MB".into());
+    }
+    if !spend(msg.len()) {
+        return Err("too much at once: 16 MB of statements, messages, and answers".into());
+    }
+    let mut wait = Wait::new(move |req| start(req, &msg));
+    wait.late = late;
+    Ok(wait.await)
+}
+
+/// Wait `ms`. Other requests run meanwhile.
+pub async fn sleep(ms: u64) {
+    let mut left = ms;
+    loop {
+        let now = left.min(MAX_TIMER_MS);
+        Wait::new(move |req| host::timer(req, now)).await;
+        left -= now;
+        if left == 0 {
+            return;
+        }
+    }
+}
+
+/// Ask another process, as [`crate::call`] does, letting other requests run
+/// while it answers.
+pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
+    let msg = to_json(msg);
+    async move {
+        match ask(msg, None, host::call).await {
+            Ok(answer) => serde_json::from_slice(&answer).unwrap_or(Value::Null),
+            Err(e) => crate::json!({ "error": e }),
+        }
+    }
+}
+
+/// Tell another process, without waiting. It goes out now, whatever comes
+/// of the request after. False: it's over 1 MB, too much went out at once,
+/// or the request is over.
+pub fn send(msg: &Value) -> bool {
+    let msg = to_json(msg);
+    let req = current();
+    msg.len() <= MAX_ASK && spend(msg.len()) && host::send(req, &msg)
+}
+
+/// Work beside the handler, for the same request. It may go on after the
+/// answer, until 60 s after the request came. Best effort: if the instance
+/// crashes, it's gone. After the answer the host keeps a request only while
+/// something it asked for (a timer, a statement, a call) is on its way.
+pub fn spawn(work: impl Future<Output = ()> + 'static) {
+    start(current(), Box::pin(work));
+}
+
+/// Both at once: what each gave.
+pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (Box::pin(a), Box::pin(b));
+    let (mut x, mut y) = (None, None);
+    std::future::poll_fn(move |cx| {
+        poll_into(&mut x, a.as_mut(), cx);
+        poll_into(&mut y, b.as_mut(), cx);
+        match (x.take(), y.take()) {
+            (Some(x), Some(y)) => Poll::Ready((x, y)),
+            (p, q) => {
+                (x, y) = (p, q);
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// All of them at once: what each gave, in order.
+// ponytail: each wake polls every one that's left, a map lookup each; give
+// each its own waker if someone joins thousands.
+pub async fn join_all<F: Future>(all: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let mut all: Vec<_> = all.into_iter().map(|f| (Some(Box::pin(f)), None)).collect();
+    std::future::poll_fn(|cx| {
+        for (f, out) in &mut all {
+            if let Some(work) = f {
+                poll_into(out, work.as_mut(), cx);
+                if out.is_some() {
+                    *f = None;
+                }
+            }
+        }
+        if all.iter().any(|(f, _)| f.is_some()) { Poll::Pending } else { Poll::Ready(()) }
+    })
+    .await;
+    all.into_iter().filter_map(|(_, out)| out).collect()
+}
+
+/// Poll `f`, unless it's done, which `out` says.
+fn poll_into<F: Future>(out: &mut Option<F::Output>, f: Pin<&mut F>, cx: &mut Context<'_>) {
+    if out.is_none() {
+        if let Poll::Ready(v) = f.poll(cx) {
+            *out = Some(v);
+        }
+    }
+}
+
+/// Postgres, as [`crate::pg`], letting other requests run while it works.
+pub mod pg {
+    use super::{ask, current, host};
+    use crate::sql::{rows, statement};
+    use crate::Value;
+    use std::future::Future;
+
+    /// One statement on a pooled connection of pool `db`, as
+    /// [`crate::pg::query`].
+    pub fn query(db: &str, q: &str, params: &[Value]) -> impl Future<Output = Result<Vec<Vec<Value>>, String>> + 'static {
+        let msg = statement(Some(db), q, params);
+        async move { rows(&ask(msg, None, |req, m| host::pg_query(req, 0, m)).await?) }
+    }
+
+    /// Lease one connection of pool `db`, for a transaction, locks, or a
+    /// `SET`. It's this request's, and goes back when the session is dropped
+    /// or the request ends.
+    pub async fn open(db: &str) -> Result<Session, String> {
+        let msg = crate::to_json(&crate::json!({ "db": db }));
+        let req = current();
+        let answer = ask(msg, Some(close_late), host::pg_open).await?;
+        match handle(&answer) {
+            Some(handle) => Ok(Session { req, handle }),
+            None => rows(&answer).and(Err("no connection".into())),
+        }
+    }
+
+    fn handle(answer: &[u8]) -> Option<u64> {
+        serde_json::from_slice::<Value>(answer).ok()?["handle"].as_u64()
+    }
+
+    /// `open` was dropped before its connection came: give it back.
+    fn close_late(req: u64, answer: &[u8]) {
+        if let Some(h) = handle(answer) {
+            host::pg_close(req, h);
+        }
+    }
+
+    /// A leased connection. Dropping it closes it: that rolls back what
+    /// isn't committed, releases its locks, and resets it for the next.
+    pub struct Session {
+        req: u64,
+        handle: u64,
+    }
+
+    impl Session {
+        /// One statement on this connection. (`&mut`: one at a time.)
+        pub async fn query(&mut self, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
+            let handle = self.handle;
+            rows(&ask(statement(None, q, params), None, move |req, m| host::pg_query(req, handle, m)).await?)
+        }
+
+        /// Done with it, as dropping it is.
+        pub fn close(self) {}
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            host::pg_close(self.req, self.handle);
+        }
+    }
+}
+
+/// Generates the exports the host calls for an event cell (`alloc`,
+/// `on_request`, `on_event`) around your function, `async fn(Request<'_>)
+/// -> Response`. With a second function, `fn(Request) -> Response` as
+/// [`cell!`](crate::cell) takes, the module serves durable objects and
+/// WebSocket sessions with that one: `cell_async!(worker, object)`.
+#[macro_export]
+macro_rules! cell_async {
+    ($worker:ident) => {
+        mod __combd_alloc {
+            #[no_mangle]
+            pub extern "C" fn alloc(len: u32) -> *mut u8 {
+                $crate::task::alloc(len)
+            }
+        }
+        $crate::__cell_async_events!($worker);
+    };
+    ($worker:ident, $object:ident) => {
+        $crate::cell!($object);
+        $crate::__cell_async_events!($worker);
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __cell_async_events {
+    ($worker:ident) => {
+        mod __combd_cell_async {
+            #[no_mangle]
+            pub extern "C" fn on_request(req: u64, ptr: *mut u8, len: u32) {
+                $crate::report_panics();
+                let line = unsafe { ::std::vec::Vec::from_raw_parts(ptr, len as usize, len as usize) };
+                $crate::task::on_request(req, async move {
+                    let line = ::std::str::from_utf8(&line).unwrap_or("");
+                    super::$worker($crate::Request::parse(line)).await.into_answer()
+                });
+            }
+
+            #[no_mangle]
+            pub extern "C" fn on_event(ticket: u64, len: u32) {
+                $crate::task::on_event(ticket, len);
+            }
+        }
+    };
+}
+
+/// The host's side of it. Each async call returns a ticket, 0 if the host
+/// doesn't know the request.
+#[cfg(target_arch = "wasm32")]
+mod host {
+    #[link(wasm_import_module = "combd")]
+    extern "C" {
+        #[link_name = "respond"]
+        fn respond_(req: u64, ptr: *const u8, len: u32) -> u32;
+        fn timer_async(req: u64, ms: u64) -> u64;
+        fn call_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn send_async(req: u64, ptr: *const u8, len: u32) -> u32;
+        fn pg_open_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn pg_query_async(req: u64, handle: u64, ptr: *const u8, len: u32) -> u64;
+        fn pg_close_async(req: u64, handle: u64) -> u32;
+        #[link_name = "ev_read"]
+        fn ev_read_(ptr: *mut u8, cap: u32) -> u32;
+    }
+    #[link(wasm_import_module = "wasi_snapshot_preview1")]
+    extern "C" {
+        fn clock_time_get(clock: u32, precision: u64, ns: *mut u64) -> u32;
+    }
+
+    pub fn respond(req: u64, answer: &[u8]) {
+        unsafe { respond_(req, answer.as_ptr(), answer.len() as u32) };
+    }
+    pub fn timer(req: u64, ms: u64) -> u64 {
+        unsafe { timer_async(req, ms) }
+    }
+    pub fn call(req: u64, msg: &str) -> u64 {
+        unsafe { call_async(req, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn send(req: u64, msg: &str) -> bool {
+        unsafe { send_async(req, msg.as_ptr(), msg.len() as u32) == 1 }
+    }
+    pub fn pg_open(req: u64, msg: &str) -> u64 {
+        unsafe { pg_open_async(req, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn pg_query(req: u64, handle: u64, msg: &str) -> u64 {
+        unsafe { pg_query_async(req, handle, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn pg_close(req: u64, handle: u64) {
+        unsafe { pg_close_async(req, handle) };
+    }
+    /// The data that came with this event, `len` bytes.
+    pub fn ev_read(len: u32) -> Vec<u8> {
+        let mut out = vec![0u8; len as usize];
+        let got = unsafe { ev_read_(out.as_mut_ptr(), len) } as usize;
+        out.truncate(got);
+        out
+    }
+    /// A clock that only goes forward (the wall clock may be set).
+    pub fn monotonic_ms() -> u64 {
+        let mut ns = 0u64;
+        unsafe { clock_time_get(1, 0, &mut ns) };
+        ns / 1_000_000
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+mod host {
+    fn none() -> ! {
+        unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
+    }
+    pub fn respond(_: u64, _: &[u8]) {
+        none()
+    }
+    pub fn timer(_: u64, _: u64) -> u64 {
+        none()
+    }
+    pub fn call(_: u64, _: &str) -> u64 {
+        none()
+    }
+    pub fn send(_: u64, _: &str) -> bool {
+        none()
+    }
+    pub fn pg_open(_: u64, _: &str) -> u64 {
+        none()
+    }
+    pub fn pg_query(_: u64, _: u64, _: &str) -> u64 {
+        none()
+    }
+    pub fn pg_close(_: u64, _: u64) {
+        none()
+    }
+    pub fn ev_read(_: u32) -> Vec<u8> {
+        none()
+    }
+    pub fn monotonic_ms() -> u64 {
+        none()
+    }
+}
+
+/// A host for the tests: it writes down what it's asked, and the test says
+/// when a ticket is done.
+#[cfg(test)]
+mod host {
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub struct Fake {
+        pub said: Vec<String>,
+        pub tickets: u64,
+        /// Requests it no longer knows.
+        pub gone: Vec<u64>,
+        pub now: u64,
+        pub data: Vec<u8>,
+    }
+
+    thread_local!(pub static FAKE: RefCell<Fake> = RefCell::default());
+
+    fn note(req: u64, what: String) -> bool {
+        FAKE.with(|f| {
+            let mut f = f.borrow_mut();
+            let known = !f.gone.contains(&req);
+            if known {
+                f.said.push(format!("{req} {what}"));
+            }
+            known
+        })
+    }
+    fn ticket(req: u64, what: String) -> u64 {
+        if !note(req, what) {
+            return 0;
+        }
+        FAKE.with(|f| {
+            f.borrow_mut().tickets += 1;
+            f.borrow().tickets
+        })
+    }
+    pub fn respond(req: u64, answer: &[u8]) {
+        note(req, format!("respond {}", String::from_utf8_lossy(answer)));
+    }
+    pub fn timer(req: u64, ms: u64) -> u64 {
+        ticket(req, format!("timer {ms}"))
+    }
+    pub fn call(req: u64, msg: &str) -> u64 {
+        ticket(req, format!("call {msg}"))
+    }
+    pub fn send(req: u64, msg: &str) -> bool {
+        note(req, format!("send {msg}"))
+    }
+    pub fn pg_open(req: u64, msg: &str) -> u64 {
+        ticket(req, format!("open {msg}"))
+    }
+    pub fn pg_query(req: u64, handle: u64, msg: &str) -> u64 {
+        ticket(req, format!("query {handle} {msg}"))
+    }
+    pub fn pg_close(req: u64, handle: u64) {
+        note(req, format!("close {handle}"));
+    }
+    pub fn ev_read(_: u32) -> Vec<u8> {
+        FAKE.with(|f| f.borrow().data.clone())
+    }
+    pub fn monotonic_ms() -> u64 {
+        FAKE.with(|f| f.borrow().now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host::FAKE;
+    use super::*;
+    use crate::json;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// What the host heard since the last time.
+    fn said() -> Vec<String> {
+        FAKE.with(|f| std::mem::take(&mut f.borrow_mut().said))
+    }
+
+    /// Ticket `t` is done, with `data`.
+    fn done(t: u64, data: &str) {
+        FAKE.with(|f| f.borrow_mut().data = data.into());
+        on_event(t, data.len() as u32);
+    }
+
+    /// Poll `f` once, then drop it.
+    async fn poll_once<F: Future>(f: F) {
+        let mut f = Box::pin(f);
+        std::future::poll_fn(|cx| {
+            let _ = f.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    #[test]
+    fn requests_take_turns_and_leave_nothing() {
+        for req in 1..=3u64 {
+            on_request(req, async move {
+                sleep(req * 10).await;
+                format!("200 {req}")
+            });
+        }
+        assert_eq!(said(), ["1 timer 10", "2 timer 20", "3 timer 30"]);
+        assert_eq!(held(), (3, 3, 3));
+        // Answered in the order their waits end, not the order they came.
+        done(3, "");
+        done(1, "");
+        done(2, "");
+        assert_eq!(said(), ["3 respond 200 3", "1 respond 200 1", "2 respond 200 2"]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[test]
+    fn joined_waits_all_start_at_once() {
+        on_request(1, async {
+            let (a, b) = join(call(&json!({ "to": "a" })), pg::query("main", "SELECT 1", &[])).await;
+            let all = join_all((1..=3).map(|ms| async move {
+                sleep(ms).await;
+                ms
+            }))
+            .await;
+            format!("200 {a} {b:?} {all:?}")
+        });
+        assert_eq!(said(), ["1 call {\"to\":\"a\"}", "1 query 0 {\"db\":\"main\",\"q\":\"SELECT 1\",\"p\":[]}"]);
+        done(2, "{\"rows\":[[1]]}");
+        assert_eq!(said(), [""; 0]);
+        done(1, "{\"status\":200}");
+        assert_eq!(said(), ["1 timer 1", "1 timer 2", "1 timer 3"]);
+        for t in [5, 3, 4] {
+            done(t, "");
+        }
+        assert_eq!(said(), ["1 respond 200 {\"status\":200} Ok([[Number(1)]]) [1, 2, 3]"]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[test]
+    fn work_goes_on_after_the_answer() {
+        on_request(1, async {
+            spawn(async {
+                sleep(5).await;
+                send(&json!("later"));
+            });
+            "200 now"
+        });
+        assert_eq!(said(), ["1 respond 200 now", "1 timer 5"]);
+        done(1, "");
+        assert_eq!(said(), ["1 send \"later\""]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_long_sleep_is_several_timers() {
+        on_request(1, async {
+            sleep(45_000).await;
+            "200 "
+        });
+        done(1, "");
+        done(2, "");
+        assert_eq!(said(), ["1 timer 30000", "1 timer 15000", "1 respond 200 "]);
+    }
+
+    #[test]
+    fn a_dropped_wait_and_an_unknown_ticket_are_ignored() {
+        on_request(1, async {
+            poll_once(sleep(100)).await;
+            "200 "
+        });
+        assert_eq!(said(), ["1 timer 100", "1 respond 200 "]);
+        assert_eq!(held(), (0, 0, 0));
+        done(1, "");
+        done(99, "x");
+        assert_eq!(said(), [""; 0]);
+    }
+
+    #[test]
+    fn a_session_closes_however_it_ends() {
+        // Dropped, after its statements.
+        on_request(1, async {
+            let mut s = pg::open("main").await.unwrap();
+            let r = s.query("BEGIN", &[]).await;
+            format!("200 {r:?}")
+        });
+        done(1, "{\"handle\":7}");
+        done(2, "{\"error\":\"no\",\"code\":\"25000\"}");
+        assert_eq!(said(), ["1 open {\"db\":\"main\"}", "1 query 7 {\"q\":\"BEGIN\",\"p\":[]}", "1 close 7", "1 respond 200 Err(\"25000 no\")"]);
+        // Its `open` dropped before the connection came: closed when it does.
+        on_request(2, async {
+            poll_once(pg::open("main")).await;
+            "200 "
+        });
+        said();
+        assert_eq!(held(), (0, 1, 1));
+        done(3, "{\"handle\":8}");
+        assert_eq!(said(), ["2 close 8"]);
+        assert_eq!(held(), (0, 0, 0));
+        // Refused.
+        on_request(3, async { pg::open("main").await.err().unwrap() });
+        done(4, "{\"error\":\"timeout\"}");
+        assert_eq!(said()[1..], ["3 respond timeout"]);
+    }
+
+    /// The data came, but the task never looked: two waits end in one go,
+    /// and the first ends the request.
+    #[test]
+    fn a_connection_that_came_unseen_is_closed() {
+        on_request(1, async {
+            let mut open = Box::pin(pg::open("main"));
+            let mut nap = Box::pin(sleep(1));
+            std::future::poll_fn(|cx| {
+                if nap.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(());
+                }
+                if FAKE.with(|f| f.borrow().tickets) < 2 {
+                    let _ = open.as_mut().poll(cx);
+                }
+                Poll::Pending
+            })
+            .await;
+            "200 "
+        });
+        done(2, "{\"handle\":9}");
+        said();
+        done(1, "");
+        assert_eq!(said(), ["1 close 9", "1 respond 200 "]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_request_the_host_dropped_is_forgotten() {
+        struct Gone(Rc<Cell<u32>>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let gone = Rc::new(Cell::new(0));
+        // One it no longer knows when it asks again.
+        let g = Gone(gone.clone());
+        on_request(1, async move {
+            let _g = g;
+            sleep(1).await;
+            sleep(2).await;
+            "200 "
+        });
+        FAKE.with(|f| f.borrow_mut().gone.push(1));
+        done(1, "");
+        assert_eq!((gone.get(), held()), (1, (0, 0, 0)));
+        // One whose ticket never comes: gone with the next request, 60 s on.
+        let g = Gone(gone.clone());
+        on_request(2, async move {
+            let _g = g;
+            poll_once(pg::open("main")).await;
+            sleep(1).await;
+            "200 "
+        });
+        FAKE.with(|f| f.borrow_mut().now = 60_000);
+        on_request(3, async { "200 " });
+        assert_eq!((gone.get(), held()), (1, (1, 2, 1)));
+        FAKE.with(|f| f.borrow_mut().now = 60_001);
+        on_request(4, async { "200 " });
+        assert_eq!((gone.get(), held()), (2, (0, 0, 0)));
+    }
+
+    #[test]
+    fn what_the_host_would_crash_on_is_an_error() {
+        on_request(1, async {
+            let big = "x".repeat(MAX_ASK);
+            let one = pg::query("main", &big, &[]).await.unwrap_err();
+            assert!(!send(&json!(big)));
+            let some = "x".repeat(MAX_ASK - 100);
+            let all = join_all((0..17).map(|_| call(&json!(some)))).await;
+            format!("200 {one} {}", all[16])
+        });
+        assert_eq!(said().len(), 15);
+        for t in 1..=15 {
+            done(t, "{}");
+        }
+        assert_eq!(said(), ["1 respond 200 too large: a statement or a message is at most 1 MB {\"error\":\"too much at once: 16 MB of statements, messages, and answers\"}"]);
+        on_request(2, async { "x".repeat(17 << 20) });
+        assert_eq!(said(), ["2 respond 500 {\"error\":\"the answer is too large\"}"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "inside a cell_async! handler")]
+    fn outside_a_handler_it_says_so() {
+        send(&json!(1));
+    }
+}
