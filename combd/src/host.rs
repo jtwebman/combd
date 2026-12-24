@@ -95,6 +95,12 @@ pub enum DbOp {
     Query(u64, Vec<u8>),
     /// Done with a handle: it rolls back, releases its locks, and goes back.
     Close(u64),
+    /// Streams (`stream_mb`): the next bytes of the request, at most this many.
+    BodyRead(usize),
+    /// The answer's status and headers, sent now, as `handle` returns them.
+    AnswerStart(Vec<u8>),
+    /// More of the answer's body.
+    AnswerWrite(Vec<u8>),
 }
 
 /// A WebSocket action a cell asked for.
@@ -322,6 +328,32 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 "pg_query" => DbOp::Query(arg(0)?, req(arg(1)?, arg(2)?)?),
                 "call" => DbOp::Call(req(arg(0)?, arg(1)?)?),
                 _ => DbOp::Close(arg(0)?),
+            });
+            0 // the real result comes when the host is done
+        }
+        // Streams, for a process with `stream_mb`. Each waits as a query
+        // does. `body_read(cap)`: how many bytes came (`pg_read` copies them
+        // out), 0 at the body's end, -1 if it was cut off. `answer_start(ptr,
+        // len)`, then `answer_write(ptr, len)` as often as it takes; -1: the
+        // client is gone.
+        ("combd", name @ ("body_read" | "answer_start" | "answer_write")) => {
+            if !st.can_park {
+                return Err(format!("{name}: this engine can't wait on the host yet"));
+            }
+            // A stream may go on for as long as bytes move, so its host time
+            // starts over (a worker's: an object's transaction is limited).
+            if st.db.is_none() {
+                st.host_time = Duration::ZERO;
+            }
+            st.pending = Some(if name == "body_read" {
+                DbOp::BodyRead(arg(0)? as u32 as usize)
+            } else {
+                let len = arg(1)? as u32;
+                if len > 1 << 20 {
+                    return Err(format!("{name}: more than 1 MiB at once"));
+                }
+                let b = mem.read(arg(0)? as u32, len).ok_or_else(|| format!("{name}: bad pointer"))?;
+                if name == "answer_start" { DbOp::AnswerStart(b) } else { DbOp::AnswerWrite(b) }
             });
             0 // the real result comes when the host is done
         }

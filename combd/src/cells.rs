@@ -5,6 +5,7 @@
 //! the child's. Settings stay in `http::Config` until then: the child will
 //! get its own over the socket.
 
+use crate::stream;
 use crate::app::{App, ForCells, Sleep};
 use crate::engine::{CellVm, Engine, Outcome};
 use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
@@ -356,6 +357,30 @@ struct Task<E: Engine> {
     more: Vec<Origin>,
 }
 
+/// A worker's request whose bodies are streams (`stream_mb`).
+struct Flow<E: Engine> {
+    /// The request's body, from the node; the answer's, to it.
+    rx: stream::Rx,
+    tx: stream::Tx,
+    /// `answer_start` was called: what `handle` returns isn't the answer.
+    started: bool,
+    /// The client is gone.
+    gone: bool,
+    crashed: bool,
+    /// Its cell, waiting (and as `park`'s `interp`).
+    wait: Option<(Task<E>, bool, Want)>,
+}
+
+/// What a stream's cell waits to do.
+enum Want {
+    Read(usize),
+    /// These bytes, of which this many have gone.
+    Write(Vec<u8>, usize),
+}
+
+/// A stream call's -1.
+const GONE: u64 = u32::MAX as u64;
+
 /// A Durable Object in memory.
 struct Object<E: Engine> {
     /// The warm cell, when no request is using it. `None` after a crash.
@@ -504,6 +529,8 @@ pub(crate) struct CellLoop<'a, E: Engine> {
     /// handles cells on this loop hold.
     parked: HashMap<u64, (Task<E>, bool)>,
     next_park: u64,
+    /// Requests whose bodies are streams, by token.
+    flows: HashMap<u64, Flow<E>>,
     /// The cells': each handle's object (it outlives requests), or `None`
     /// for a stateless request's (it closes when the request ends), and
     /// how long it may sit unused.
@@ -555,6 +582,7 @@ impl<'a, E: Engine> CellLoop<'a, E> {
             ws_lost: Default::default(),
             parked: HashMap::new(),
             next_park: 0,
+            flows: HashMap::new(),
             pg_of: HashMap::new(),
             ev_mode: vec![],
             ev: vec![],
@@ -816,7 +844,12 @@ impl<E: Engine> CellLoop<'_, E> {
         match origin {
             Origin::Token(token) => {
                 self.cancelled.remove(&token);
-                self.up(Up::Answer { token, reply })
+                match self.flows.remove(&token) {
+                    // Its answer went as it was written: this is its end. A
+                    // crash cuts it off, so the client can tell.
+                    Some(f) if f.started => self.up(Up::AnswerEnd { token, end: if f.crashed { stream::End::Cut } else { stream::End::Whole } }),
+                    _ => self.up(Up::Answer { token, reply }),
+                }
             }
             Origin::Alarm { .. } | Origin::Fleet(_) | Origin::Ev | Origin::Discard | Origin::Tick => Ok(()),
             // Never: the node hands the cells tokens.
@@ -1125,6 +1158,9 @@ impl<E: Engine> CellLoop<'_, E> {
     /// a host call (the interpreter); else on its fiber (compiled).
     fn park(&mut self, t: Task<E>, op: crate::host::DbOp, interp: bool) {
         use crate::host::DbOp;
+        if matches!(op, DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_)) {
+            return self.flow_op(t, op, interp);
+        }
         // A call to another process: nothing to do with the database.
         if let DbOp::Call(msg) = op {
             self.next_park += 1;
@@ -1141,7 +1177,7 @@ impl<E: Engine> CellLoop<'_, E> {
             None => t.pg.contains(&h),
         };
         let ask = match op {
-            DbOp::Call(_) => unreachable!("handled above"),
+            DbOp::Call(_) | DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_) => unreachable!("handled above"),
             DbOp::Open(_) if t.obj.as_ref().is_some_and(|n| self.sessions.contains_key(n)) => {
                 return self.db_resume(t, interp, 0, fail("pg_open: a socket process uses pooled queries (pg_query with no handle)".into()));
             }
@@ -1203,6 +1239,81 @@ impl<E: Engine> CellLoop<'_, E> {
         self.db_resume(t, interp, value, out);
     }
 
+    /// A stream call of a request's cell. It waits in its `Flow` until
+    /// `flow_go` finds it can be done.
+    fn flow_op(&mut self, t: Task<E>, op: crate::host::DbOp, interp: bool) {
+        use crate::host::DbOp;
+        let token = match t.origin {
+            Origin::Token(k) if t.obj.is_none() => k,
+            _ => return self.db_resume(t, interp, GONE, vec![]),
+        };
+        // Not a stream's (no `stream_mb`), or called out of order.
+        let Some(f) = self.flows.get_mut(&token) else { return self.db_resume(t, interp, GONE, vec![]) };
+        let want = match op {
+            DbOp::BodyRead(cap) if cap > 0 => Want::Read(cap),
+            DbOp::AnswerWrite(b) if f.started => Want::Write(b, 0),
+            DbOp::AnswerStart(head) if !f.started && !f.gone => {
+                f.started = true;
+                let mut reply = Reply::from_cell(head);
+                reply.body.clear();
+                let _ = self.up(Up::AnswerStart { token, reply });
+                return self.db_resume(t, interp, 0, vec![]);
+            }
+            _ => return self.db_resume(t, interp, GONE, vec![]),
+        };
+        f.wait = Some((t, interp, want));
+        self.flow_go(token);
+    }
+
+    /// Something changed for a stream: if what its cell waits for can be
+    /// done now, do it, and the cell goes on.
+    fn flow_go(&mut self, token: u64) {
+        let Some(f) = self.flows.get_mut(&token) else { return };
+        let Some((t, interp, want)) = f.wait.take() else { return };
+        if f.gone {
+            return self.db_resume(t, interp, GONE, vec![]);
+        }
+        match want {
+            Want::Read(cap) => match f.rx.read(cap) {
+                stream::Got::Bytes(b, told) => {
+                    if told > 0 {
+                        let _ = self.up(Up::BodyMore { token, n: told });
+                    }
+                    self.db_resume(t, interp, b.len() as u64, b);
+                }
+                stream::Got::Wait => f.wait = Some((t, interp, Want::Read(cap))),
+                stream::Got::End(e) => self.db_resume(t, interp, if e == stream::End::Whole { 0 } else { GONE }, vec![]),
+            },
+            Want::Write(b, sent) => {
+                let n = f.tx.take(b.len() - sent);
+                let all = sent + n == b.len();
+                let bytes = b[sent..sent + n].to_vec();
+                let len = b.len() as u64;
+                if !all {
+                    f.wait = Some((t, interp, Want::Write(b, sent + n)));
+                    if n > 0 {
+                        let _ = self.up(Up::AnswerBytes { token, bytes });
+                    }
+                    return;
+                }
+                if n > 0 {
+                    let _ = self.up(Up::AnswerBytes { token, bytes });
+                }
+                self.db_resume(t, interp, len, vec![]);
+            }
+        }
+    }
+
+    /// The node's word on a stream. One that's done already is nothing.
+    fn flow_down(&mut self, token: u64, tell: impl FnOnce(&mut Flow<E>) -> Result<(), stream::Broken>) {
+        let Some(f) = self.flows.get_mut(&token) else { return };
+        if let Err(e) = tell(f) {
+            eprintln!("combd     bug: the node's side of a stream: {}", e.0);
+            f.gone = true;
+        }
+        self.flow_go(token);
+    }
+
     fn db_resume(&mut self, mut t: Task<E>, interp: bool, value: u64, out: Vec<u8>) {
         if interp {
             t.cell.st.pg_out = out;
@@ -1248,10 +1359,16 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             Down::Back { to: CallTo::Park(park), back } => self.db_done(park, back),
             Down::Back { to: CallTo::Ev(i, gen, ticket), back } => self.ev_done(i, gen, ticket, back),
-            // TODO(0.2 streams): the cells' side.
-            Down::Body { .. } | Down::BodyEnd { .. } | Down::AnswerMore { .. } => {}
+            Down::Body { token, bytes } => self.flow_down(token, |f| f.rx.came(&bytes)),
+            Down::BodyEnd { token, end } => self.flow_down(token, |f| f.rx.ended(end)),
+            Down::AnswerMore { token, n } => self.flow_down(token, |f| f.tx.more(n)),
             Down::Cancel(t) => {
                 self.cancelled.insert(t);
+                self.flow_down(t, |f| {
+                    // What it hasn't read goes now, not when it next asks.
+                    (f.gone, f.rx) = (true, stream::Rx::default());
+                    Ok(())
+                });
             }
             Down::Seal { name, act, image } => self.seal(name, act, image),
             Down::Restore { name, act, segs, image } => self.restore(name, act, segs, image),
@@ -1581,6 +1698,11 @@ impl<E: Engine> CellLoop<'_, E> {
                 Err(trap) => {
                     // Let it crash: this cell is dropped; the pool makes a fresh one when needed.
                     eprintln!("cell trapped: {trap}{}", said(&mut cell));
+                    if let Origin::Token(k) = origin {
+                        if let Some(f) = self.flows.get_mut(&k) {
+                            f.crashed = true;
+                        }
+                    }
                     Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
             }, vec![]));
@@ -2003,6 +2125,16 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// The cells' side of `run_cell`.
     fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq) -> std::io::Result<()> {
+        if self.app.procs[p].stream_max > 0 {
+            // ponytail: a waiting cell is parked, so only a plain worker
+            // streams; event cells need tickets for it.
+            if self.ev_mode[p] {
+                return self.answer(origin, Reply::new(500, "{\"error\":\"stream_mb: an event module can't stream yet\"}"));
+            }
+            if let Origin::Token(k) = origin {
+                self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, crashed: false, wait: None });
+            }
+        }
         if self.ev_mode[p] {
             return self.ev_request(origin, p, req);
         }
