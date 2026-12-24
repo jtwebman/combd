@@ -16,7 +16,7 @@ name = "x"
 engine = "interpreted"
 [http.web]
 module = "m"
-cron = ["* * * * *", "0 3 31 2 *"]
+cron = ["* * * * *", "0 3 29 2 *"]
 [durable.room]
 module = "m"
 [durable.mail]
@@ -32,10 +32,12 @@ consumer = "web"
 [durable.news]
 module = "combd:topic"
 subscribers = ["web", "room", "mail"]
+callers = ["web"]
 max_batch_size = 2
 [durable.live]
 module = "combd:topic"
 subscribers = ["room"]
+callers = ["web"]
 keep = false
 [durable.main]
 module = "combd:sql"
@@ -68,8 +70,10 @@ fn builtin_fuzz() {
     let dir = Dir::new();
     std::fs::create_dir_all(dir.0.join("migrations/main")).unwrap();
     std::fs::write(dir.0.join("migrations/main/1_t.sql"), "CREATE TABLE t (a)").unwrap();
+    std::fs::create_dir(dir.0.join("modules")).unwrap();
+    std::fs::write(manifest::module_path(&dir.0, "m"), b"").unwrap();
     std::fs::write(dir.0.join("combd.toml"), APP).unwrap();
-    let m = manifest::load(&dir.0).unwrap().unwrap();
+    let m = manifest::load(&dir.0).unwrap().unwrap().resolve(&Default::default()).unwrap();
     let mut objects: Vec<_> = m
         .processes
         .iter()
@@ -89,6 +93,8 @@ fn builtin_fuzz() {
         x ^= x << 17;
         (x % n.max(1) as u64) as usize
     };
+    // By object, and what was answered.
+    let mut seen = std::collections::BTreeMap::<(String, &str), u32>::new();
     let mut ok = 0;
     for i in 0..200_000 {
         let at = r(objects.len());
@@ -116,9 +122,22 @@ fn builtin_fuzz() {
             jobs::settle(&db, &jobs::done(id as u64, 200, ""), 0).unwrap();
             path = format!("/{id}");
         }
+        // Each request has its own, as a node gives it.
+        st.host_time = Default::default();
         let ask = Ask { method, rev: if r(9) == 0 { r(5) as u32 } else { *rev }, path: &path, body: &body };
         let begun = Instant::now();
         let said = (kind.run)(st, config, &ask);
+        let kind_of = match &said {
+            Ok(a) if a.starts_with(b"2") => "2xx",
+            Ok(_) => "refused",
+            Err(e) => {
+                if seen.get(&(name.clone(), "crashed")).is_none_or(|n| *n < 3) {
+                    eprintln!("{name}: {e}");
+                }
+                "crashed"
+            }
+        };
+        *seen.entry((name.clone(), kind_of)).or_default() += 1;
         let what = || format!("{i}: {name} {ask:?}: {said:?}");
         assert!(begun.elapsed() < Duration::from_secs(5), "{} took {:?}", what(), begun.elapsed());
         let db = db.lock().unwrap();
@@ -143,6 +162,11 @@ fn builtin_fuzz() {
             }
         }
         st.ws_out.clear();
+    }
+    eprintln!("{seen:?}");
+    for (name, ..) in &objects {
+        let n = seen.get(&(name.clone(), "2xx")).copied().unwrap_or(0);
+        assert!(n > 500, "{name}: only {n} got through");
     }
     // It gets past the door often enough to mean something.
     assert!(ok > 20_000, "{ok}");
