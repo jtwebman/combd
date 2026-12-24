@@ -6,7 +6,8 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
 
 ## 0.1.0, left over
 
-- Publish the draft release `v0.1.0` once its four binaries look right (JT).
+- Publish the draft release `v0.2.0` (JT). The Linux binaries of `v0.1.0` and
+  of `v0.2.0`'s first draft need glibc 2.39 (Ubuntu 24.04): built on 22.04 since.
 - The launch post (`launch/post.md`, JT): run the race against today's
   workerd first, and decide whether the X race goes in. Check its docs
   again then (2026-12-23: its cluster is experimental and runs one app, on
@@ -47,7 +48,7 @@ its own.
   push, doesn't.
 
 1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Left for later: an event module (`cell_async!`) can't stream yet.
-2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up). Its fuzzer (`fetch_fuzz`, in the full `check.sh`) has not been run yet. (Nor has `builtin_fuzz`, for the objects combd ships.)
+2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up).
 3. **Redis pool.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/redis.md`). Subscribing is its own piece (8). Left for later: Redis Cluster, a private CA, and a session from a handler that isn't async.
 4. **Full HTTP at the edge.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/processes.md`). Left for later: several ranges in one answer, and trusting a proxy's `x-forwarded-for` by its address.
 5. **Post-quantum TLS.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fleet.md`). Still to measure, with the other performance work: what a handshake costs, memory a connection, and the binary's size. Left for later: insisting on it for the bucket, Postgres, and Redis.
