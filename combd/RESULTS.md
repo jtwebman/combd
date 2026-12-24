@@ -3215,3 +3215,40 @@ The race itself didn't move with the fix (10,000 pages: 56% CPU, echo p50
 114 ms and p99 329 ms, against 55%, 121 and 368; 20,000 is at the limit
 either way): fsync is cheap in Docker's file system. On a real disk each
 of those was a write to it.
+
+## 0.2.0's TLS: what post-quantum key exchange costs (2026-12-24)
+
+`IMAGES="combd-010 combd-020" bench/tls/run.sh`: full handshakes, no
+resumption, on one CPU of the server's own, in Docker on the Mac.
+
+| | 0.1.0, X25519 | 0.2.0, X25519 | 0.2.0, X25519MLKEM768 |
+|---|---|---|---|
+| CPU for a handshake | 100-104 us | 96 us | 107-108 us |
+
+| | 0.1.0 | 0.2.0 |
+|---|---|---|
+| An idle TLS WebSocket | 12.0-12.2 KB | 12.4-12.6 KB |
+| The binary (Linux, ARM64) | 12.9 MB | 15.5 MB |
+
+A client that offers both costs about 12 us more than one that offers
+X25519 alone, and about 5% more than 0.1.0 did. A node does one handshake a
+connection, so it doesn't show. The binary grew by 2.6 MB for everything in
+0.2.0, the crypto library among it.
+
+## The CPU trial: encoders native and in a cell (2026-12-24)
+
+`bench/codec/run.sh`: the same Rust code built native and as a compiled CPU
+worker, on one CPU, one job at a time. The times include making the input
+(the sound 0.015 to 0.019 s, the photo 0.031 to 0.036 s).
+
+| Job | Native | Compiled cell | Compiled, no yield checks |
+|---|---|---|---|
+| A minute of stereo to AAC | 0.74 s | 2.00 s | 1.99 s |
+| A minute of stereo to FLAC | 0.16 s | 1.37 s | 1.15 s |
+| A 12 MP photo to a 1200-wide JPEG | 0.10 s | 0.18 s | 0.148 s |
+
+- **Native is 1.8 to 8.6 times as fast** (without the input's share, 2.1 for
+  the photo, 2.7 for AAC, and 9.4 for FLAC). So encoding goes to native
+  processes, after 0.2.0 (`backlog.md`).
+- **The yield checks aren't why.** Without them FLAC takes 16% less time and
+  the photo 18%. That's too little for code nothing can stop, so they stay.
