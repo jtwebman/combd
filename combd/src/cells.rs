@@ -1248,6 +1248,8 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             Down::Back { to: CallTo::Park(park), back } => self.db_done(park, back),
             Down::Back { to: CallTo::Ev(i, gen, ticket), back } => self.ev_done(i, gen, ticket, back),
+            // TODO(0.2 streams): the cells' side.
+            Down::Body { .. } | Down::BodyEnd { .. } | Down::AnswerMore { .. } => {}
             Down::Cancel(t) => {
                 self.cancelled.insert(t);
             }

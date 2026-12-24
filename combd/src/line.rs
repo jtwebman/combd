@@ -7,6 +7,7 @@
 //! wrote, so decoding never panics and never trusts a length: it's `None`
 //! for anything malformed.
 
+use crate::stream;
 use crate::msg::{CellReq, Reply};
 use crate::app::{ForCells, Pin, Proc, Prog, Sleep};
 use crate::engine::Kind;
@@ -94,6 +95,11 @@ pub enum Down {
     Deploy(ForCells),
     /// Someone asked for the stats page: the cells' counts, please.
     Stats,
+    /// More of a streamed request's body, and its end (`stream::Rx`).
+    Body { token: u64, bytes: Vec<u8> },
+    BodyEnd { token: u64, end: stream::End },
+    /// The client took this much of a streamed answer: room for more.
+    AnswerMore { token: u64, n: usize },
 }
 
 /// From the cells to the node. A request the node handed the cells
@@ -136,6 +142,13 @@ pub enum Up {
     DbClose(u64),
     /// The cells' counts, as asked (`Down::Stats`).
     Stats(crate::cells::Counts),
+    /// The cell read this much of its request's body: room for more.
+    BodyMore { token: u64, n: usize },
+    /// A streamed answer: its status and headers (the reply's body is
+    /// empty), then its bytes, then its end. `Cut`: its cell crashed.
+    AnswerStart { token: u64, reply: Reply },
+    AnswerBytes { token: u64, bytes: Vec<u8> },
+    AnswerEnd { token: u64, end: stream::End },
 }
 
 /// The most a message from the cells may be: a seal's changes, a restore's
@@ -502,6 +515,21 @@ impl Down {
                 w.for_cells(d);
             }
             Down::Stats => w.u8(16),
+            Down::Body { token, bytes } => {
+                w.u8(17);
+                w.u64(*token);
+                w.bytes(bytes);
+            }
+            Down::BodyEnd { token, end } => {
+                w.u8(18);
+                w.u64(*token);
+                w.end(*end);
+            }
+            Down::AnswerMore { token, n } => {
+                w.u8(19);
+                w.u64(*token);
+                w.u64(*n as u64);
+            }
         }
     }
 
@@ -523,6 +551,9 @@ impl Down {
             14 => Down::Session { name: r.str()?, sock: r.u64()?, proc: r.usize()? },
             15 => Down::Deploy(r.for_cells()?),
             16 => Down::Stats,
+            17 => Down::Body { token: r.u64()?, bytes: r.bytes()? },
+            18 => Down::BodyEnd { token: r.u64()?, end: r.end()? },
+            19 => Down::AnswerMore { token: r.u64()?, n: r.usize()? },
             _ => return None,
         };
         r.0.is_empty().then_some(m)
@@ -662,6 +693,26 @@ impl Up {
                     w.kind(*kind);
                 });
             }
+            Up::BodyMore { token, n } => {
+                w.u8(14);
+                w.u64(*token);
+                w.u64(*n as u64);
+            }
+            Up::AnswerStart { token, reply } => {
+                w.u8(15);
+                w.u64(*token);
+                w.reply(reply);
+            }
+            Up::AnswerBytes { token, bytes } => {
+                w.u8(16);
+                w.u64(*token);
+                w.bytes(bytes);
+            }
+            Up::AnswerEnd { token, end } => {
+                w.u8(17);
+                w.u64(*token);
+                w.end(*end);
+            }
         }
     }
 
@@ -704,6 +755,10 @@ impl Up {
                 let n = r.list(Rd::u64)?;
                 Up::Stats(crate::cells::Counts::from_numbers(&n, r.list(|r| Some((r.str()?, r.u64()?, r.u64()?, r.kind()?)))?)?)
             }
+            14 => Up::BodyMore { token: r.u64()?, n: r.usize()? },
+            15 => Up::AnswerStart { token: r.u64()?, reply: r.reply()? },
+            16 => Up::AnswerBytes { token: r.u64()?, bytes: r.bytes()? },
+            17 => Up::AnswerEnd { token: r.u64()?, end: r.end()? },
             _ => return None,
         };
         r.0.is_empty().then_some(m)
@@ -845,6 +900,9 @@ impl W<'_> {
         self.u64(d.as_secs());
         self.u32(d.subsec_nanos());
     }
+    fn end(&mut self, e: stream::End) {
+        self.bool(e == stream::End::Whole);
+    }
     fn kind(&mut self, k: Kind) {
         self.u8(matches!(k, Kind::Compiled) as u8);
     }
@@ -856,6 +914,7 @@ impl W<'_> {
         self.bool(p.durable);
         self.bool(p.socket);
         self.bool(p.fresh);
+        self.u64(p.stream_max);
         self.dur(p.hibernate);
         self.u8(match p.sleep {
             Sleep::Auto => 0,
@@ -1016,6 +1075,9 @@ impl<'a> Rd<'a> {
         // `Duration::new` panics past a second's nanoseconds.
         Some(Duration::new(secs, (nanos < 1_000_000_000).then_some(nanos)?))
     }
+    fn end(&mut self) -> Option<stream::End> {
+        Some(if self.bool()? { stream::End::Whole } else { stream::End::Cut })
+    }
     fn kind(&mut self) -> Option<Kind> {
         Some(if self.bool()? { Kind::Compiled } else { Kind::Interpreted })
     }
@@ -1028,6 +1090,7 @@ impl<'a> Rd<'a> {
             durable: self.bool()?,
             socket: self.bool()?,
             fresh: self.bool()?,
+            stream_max: self.u64()?,
             hibernate: self.dur()?,
             sleep: match self.u8()? {
                 0 => Sleep::Auto,
@@ -1095,6 +1158,10 @@ mod tests {
             Down::Deploy(ForCells { from: 1, progs: vec![], procs: vec![], tenants: vec![], legacy: true, gone: vec![] }),
             Down::Deploy(deploy()),
             Down::Stats,
+            Down::Body { token: 9, bytes: vec![0, 255] },
+            Down::BodyEnd { token: 9, end: stream::End::Whole },
+            Down::BodyEnd { token: 9, end: stream::End::Cut },
+            Down::AnswerMore { token: 9, n: 1 << 17 },
         ]
     }
 
@@ -1107,6 +1174,7 @@ mod tests {
             durable: !socket,
             socket,
             fresh: false,
+            stream_max: 5 << 20,
             hibernate: Duration::from_millis(2000),
             sleep: Sleep::App,
             wake_on_close: socket,
@@ -1158,6 +1226,11 @@ mod tests {
             Up::Db { to: CallTo::Park(3), proc: 1, ask: DbAsk::QueryOn(5, vec![1]) },
             Up::DbClose(6),
             Up::Stats(crate::cells::Counts { objects_live: 3, fsync_max_us: u64::MAX, procs: vec![("a/b/c".into(), 1, 2, Kind::Compiled)], ..Default::default() }),
+            Up::BodyMore { token: 9, n: 1 << 17 },
+            Up::AnswerStart { token: 9, reply: Reply::with_head(200, "content-type: audio/mpeg", "") },
+            Up::AnswerBytes { token: 9, bytes: vec![0, 255] },
+            Up::AnswerEnd { token: 9, end: stream::End::Whole },
+            Up::AnswerEnd { token: 9, end: stream::End::Cut },
         ]
     }
 

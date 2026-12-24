@@ -52,6 +52,9 @@ pub struct Proc {
     /// http: a fresh cell for every request, so nothing one leaves reaches
     /// the next (and no warm cache either).
     pub fresh: bool,
+    /// http, `stream_mb`: bodies go through as streams, a request's up to
+    /// this many bytes. 0: whole, as `Limits::max_body` allows.
+    pub stream_max: u64,
     pub hibernate: Duration,
     pub sleep: Sleep,
     /// A ws session hears its socket close (`WSCLOSE`); `on_close = "drop"`:
@@ -225,7 +228,7 @@ impl App {
 
     /// One program, the old routes.
     pub fn single(wasm: &[u8], max_concurrent: usize) -> App {
-        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), callers: vec![], owns: vec![] };
+        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), callers: vec![], owns: vec![] };
         let tenant = Tenant { org: String::new(), app: "main".into(), domains: vec![], environ: Arc::default(), pools: vec![], statics: None };
         let prog = Prog { wasm: wasm.into(), kind: None, what: "the module".into() };
         App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router::legacy(), by_hash: HashMap::new(), gone: vec![] }
@@ -329,6 +332,7 @@ impl App {
                     durable,
                     socket: p.settings["socket"].as_bool() == Some(true),
                     fresh: p.settings.get("fresh").and_then(serde_json::Value::as_bool) == Some(true),
+                    stream_max: p.settings.get("stream_mb").and_then(serde_json::Value::as_u64).unwrap_or(0) << 20,
                     hibernate: Duration::from_millis(n("hibernate_ms")),
                     wake_on_close: p.settings.get("on_close").and_then(serde_json::Value::as_str) != Some("drop"),
                     sleep: match p.settings.get("hibernate").and_then(serde_json::Value::as_str) {

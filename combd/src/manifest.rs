@@ -176,6 +176,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             timeout_ms = { type = "int", min = 1, max = 900000, default = 30000 }
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
+            "stream_mb?" = { type = "int", min = 1, max = 5120 }
             "memory_kb?" = { type = "int", min = 64, max = 4194304 }
             "#
         }
@@ -214,6 +215,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             scope = { type = "enum", values = ["zone", "region", "fleet"], default = "region" }
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
+            "stream_mb?" = { type = "int", min = 1, max = 5120 }
             durable = { type = "bool", default = false }
             socket = { type = "bool", default = false }
             hibernate_ms = { type = "int", min = 0, max = 86400000, default = 5000 }

@@ -2083,8 +2083,9 @@ worker takes the upload, and tells the object when it's done.
 **How a cell sees it.** Reading and writing are host calls that wait, as a
 Postgres query does: the cell is paused, and costs no CPU.
 - `body_read(ptr, cap) -> i32`: the next bytes of the request, 0 at its end,
-  -1 if it was cut off. A module that exports `combd_stream` starts when the
-  request's head is in; any other gets the whole body, as now.
+  -1 if it was cut off. A process with
+  `stream_mb` in the manifest (its limit too) starts when the request's head
+  is in; any other gets the whole body, by the same code as before.
 - `answer_start(ptr, len)`: the status and headers, sent now.
   `answer_write(ptr, len) -> i32`: more of the body; it waits while the
   client is behind, and says -1 when the client has gone.
@@ -2092,7 +2093,7 @@ Postgres query does: the cell is paused, and costs no CPU.
 
 **Limits.** Each stream holds at most 256 KB on the node and in the cell's
 process each; past it, the socket isn't read (TCP slows the sender) or the
-cell waits. A route says how much it takes (`max_body`), counted as it
+cell waits. A process says how much it takes (`stream_mb`), counted as it
 arrives. A stream that moves no bytes for 30 s ends. The bytes held by all
 streams count in the memory guard.
 

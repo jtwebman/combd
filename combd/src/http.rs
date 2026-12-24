@@ -2715,6 +2715,8 @@ impl Loop<'_> {
                 self.idle(names);
                 Ok(())
             }
+            // TODO(0.2 streams): the edge's side.
+            Up::BodyMore { .. } | Up::AnswerStart { .. } | Up::AnswerBytes { .. } | Up::AnswerEnd { .. } => Ok(()),
             Up::Behind(b) => {
                 if b != self.cells_behind {
                     self.cells_behind = b;
