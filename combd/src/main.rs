@@ -4437,13 +4437,13 @@ callers = ["api"]
         // Only its domains: an unknown host, or another app's path, is a 404.
         assert_eq!(http_to(port, "nobody.test", "GET", "/env/TENANT", "").0, 404);
         assert_eq!(http_to(port, "x", "GET", "/room/r1/count", "").0, 404);
-        // Fairness: acme floods with 100 slow requests while globex sends 6.
-        // Shared by request, globex would finish with everyone else; shared
-        // by org, its batch is done long before acme's.
+        // Fairness: acme floods with 100 slow requests, then globex sends 6.
+        // Shared by request, all of them move together, and acme's (which
+        // came first) are done first; shared by org, globex's 6 are done
+        // while acme's are still on their way. Counted, not timed: a busy
+        // machine slows both alike.
         let mut n = 20;
         loop {
-            // The best of three: one slow answer on a busy machine would settle
-            // for less work, and then any stall outweighs it.
             let best = (0..3).map(|_| {
                 let t = Instant::now();
                 assert_eq!(http_to(port, &host("acme", "shop"), "GET", &format!("/api/fib/{n}"), "").0, 200);
@@ -4454,24 +4454,38 @@ callers = ["api"]
             }
             n += 1;
         }
-        let start = Instant::now();
-        let batch = |h: String, count: usize| {
-            let path = format!("/api/fib/{n}");
-            std::thread::spawn(move || {
-                let hs: Vec<_> = (0..count).map(|_| {
-                    let (h, p) = (h.clone(), path.clone());
-                    std::thread::spawn(move || http_to(port, &h, "GET", &p, "").0)
-                }).collect();
-                assert!(hs.into_iter().all(|h| h.join().unwrap() == 200));
-                start.elapsed()
-            })
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        // Connected first: how soon the kernel gets to a connection isn't
+        // what's measured.
+        let t = Instant::now();
+        let dial = |count: usize| -> Vec<std::net::TcpStream> { (0..count).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect() };
+        let (acme, globex) = (dial(100), dial(6));
+        let dialed = t.elapsed();
+        let batch = |h: String, socks: Vec<std::net::TcpStream>| {
+            let done = Arc::new(AtomicUsize::new(0));
+            let hs: Vec<_> = socks.into_iter().map(|mut s| {
+                let (req, done) = (format!("GET /api/fib/{n} HTTP/1.1\r\nhost: {h}\r\nconnection: close\r\n\r\n"), done.clone());
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut out = vec![];
+                    s.write_all(req.as_bytes()).unwrap();
+                    s.read_to_end(&mut out).unwrap();
+                    assert!(out.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&out));
+                    done.fetch_add(1, Relaxed);
+                })
+            }).collect();
+            (hs, done)
         };
-        let acme = batch(host("acme", "shop"), 100);
+        let t = Instant::now();
+        let (acme, acme_done) = batch(host("acme", "shop"), acme);
         std::thread::sleep(Duration::from_millis(30));
-        let globex = batch(host("globex", "shop"), 6);
-        let (ta, tg) = (acme.join().unwrap(), globex.join().unwrap());
-        eprintln!("fairness: globex's 6 done in {tg:?}, acme's 100 in {ta:?}");
-        assert!(tg.as_secs_f64() < ta.as_secs_f64() * 0.6, "globex took {tg:?}, acme {ta:?}");
+        let (globex, _) = batch(host("globex", "shop"), globex);
+        globex.into_iter().for_each(|h| h.join().unwrap());
+        let before = acme_done.load(Relaxed);
+        acme.into_iter().for_each(|h| h.join().unwrap());
+        eprintln!("fairness: fib {n}, connected in {dialed:?}, answered in {:?}", t.elapsed());
+        eprintln!("fairness: {before} of acme's 100 were done before globex's 6");
+        assert!(before < 50, "{before} of acme's 100 were done before globex's 6");
     }
 
     /// A frame pushed to a socket process (`"ws"` with `"id"` or `"ids"`)
