@@ -331,6 +331,14 @@ impl<E: Engine> Cell<E> {
     }
 }
 
+/// An object whose app was taken down, or has no such process any more.
+fn gone_reply() -> Reply {
+    Reply::new(404, "{\"error\":\"no such process\"}")
+}
+
+/// How soon a due alarm of such an object is looked at again.
+const GONE_AGAIN_MS: i64 = 10_000;
+
 pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc: usize, environ: &Arc<Vec<Vec<u8>>>) -> std::io::Result<Cell<E>> {
     let mut vm = eng.spawn(&code.progs[app.procs[proc].prog]).map_err(std::io::Error::other)?;
     if let Some(pages) = app.procs[proc].memory_pages {
@@ -1562,7 +1570,7 @@ impl<E: Engine> CellLoop<'_, E> {
             Down::Drop { name } => self.drop_object(&name),
             Down::Health { pressure, disk_low } => (self.pressure, self.disk_low) = (pressure, disk_low),
             Down::Run { origin, name, req, new } => {
-                if session_sock(&name).is_some() && self.app.procs[self.app.object_proc(&name)].socket {
+                if session_sock(&name).is_some() && self.app.proc_of(&name).is_none_or(|p| p.socket) {
                     self.session_submit(origin, name, req);
                 } else {
                     self.arrive(origin, name, req, new);
@@ -1617,6 +1625,9 @@ impl<E: Engine> CellLoop<'_, E> {
     /// An event for a session: now, or after the ones ahead of it. One
     /// that's gone gets 410; only a socket starts one.
     fn session_submit(&mut self, origin: Origin, name: String, req: CellReq) {
+        if self.app.object_proc(&name).is_none() {
+            self.remove_session(&name); // its app's gone
+        }
         let Some(s) = self.sessions.get_mut(&name) else {
             let _ = self.answer(origin, Reply::new(410, "{\"error\":\"that session is gone\"}"));
             return;
@@ -1710,7 +1721,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// Begin one event on a session: its warm cell, or a fresh one.
     fn run_session(&mut self, name: &str, origin: Origin, mut req: CellReq, mut ws_in: Vec<u8>) -> Result<(), Reply> {
         let (eng, app, code) = (self.eng, self.app.clone(), self.code.clone());
-        let proc = app.object_proc(name);
+        let Some(proc) = app.object_proc(name) else { return Err(gone_reply()) };
         if let Some(rest) = req.after("do WSBIN ") {
             let (sock, b64) = rest.split_once(' ').unwrap_or((rest, ""));
             ws_in = crate::ws::unbase64(b64).unwrap_or_default();
@@ -2017,7 +2028,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A request the host answers by itself, with no cell: a message's
     /// answer or repeat, or messages that are due. Its transaction is open.
     fn finish_alone(&mut self, name: &str, origin: Origin, reply: Reply) {
-        let proc = self.app.object_proc(name);
+        let Some(proc) = self.app.object_proc(name) else { return };
         let Some(o) = self.objects.get_mut(name) else { return };
         let mut ws = vec![];
         let db = o.db.lock().unwrap();
@@ -2333,7 +2344,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// all of them framed, and the others' origins. Else `first` alone.
     /// WebSocket events, alarms, and beats go one at a time.
     fn batch_after(&mut self, name: &str, origin: Origin, first: CellReq) -> (CellReq, Vec<Origin>) {
-        let max = self.app.procs[self.app.object_proc(name)].batch;
+        let max = self.app.proc_of(name).map_or(1, |p| p.batch);
         let plain = |o: &Origin, r: &CellReq| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.method(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") && jobs::note_of(r).is_none();
         let Some(o) = self.objects.get_mut(name) else { return (first, vec![]) };
         let takes = max > 1 && plain(&origin, &first) && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) && o.cell.as_mut().is_some_and(|c| c.vm.has_export("handle_batch"));
@@ -2520,7 +2531,10 @@ impl<E: Engine> CellLoop<'_, E> {
     /// `session_submit`): its mailbox, its storage opened if it isn't yet,
     /// then now or after the ones ahead of it.
     fn arrive(&mut self, origin: Origin, name: String, req: CellReq, new: bool) {
-        if new && self.objects.get(&name).is_some_and(|o| o.waiting.len() >= self.app.procs[self.app.object_proc(&name)].mailbox) {
+        let Some(mailbox) = self.app.proc_of(&name).map(|p| p.mailbox) else {
+            return self.nobodys(&name, origin);
+        };
+        if new && self.objects.get(&name).is_some_and(|o| o.waiting.len() >= mailbox) {
             return match origin {
                 // The core's: it ran, refused, and changed nothing.
                 Origin::Fleet(req) => {
@@ -2574,6 +2588,23 @@ impl<E: Engine> CellLoop<'_, E> {
         }
     }
 
+    /// A request for an object whose app or process is gone: refused, its
+    /// storage untouched. A due alarm is looked at again in a while, as the
+    /// app may be back.
+    fn nobodys(&mut self, name: &str, origin: Origin) {
+        match origin {
+            // (Not here any more: dropped while it waited; the core failed it.)
+            Origin::Fleet(_) if !self.objects.contains_key(name) => {}
+            Origin::Fleet(req) => {
+                let _ = self.up(Up::Ran { name: name.to_string(), req, reply: gone_reply(), wrote: None, ws: vec![], rest: vec![] });
+            }
+            Origin::Alarm { .. } => self.alarms.push(Reverse((now_ms() + GONE_AGAIN_MS, name.to_string()))),
+            o => {
+                let _ = self.answer(o, gone_reply());
+            }
+        }
+    }
+
     /// Begin one request on an object: its warm cell (or a fresh one), inside
     /// a transaction. `Ok(No)`: nothing to run (a stale alarm).
     /// `more`: a batch, the requests after the first (`req` holds them all,
@@ -2581,7 +2612,14 @@ impl<E: Engine> CellLoop<'_, E> {
     fn run_object(&mut self, name: &str, origin: Origin, mut req: CellReq, more: Vec<Origin>) -> Result<Runs, Reply> {
         let (eng, app, code) = (self.eng, self.app.clone(), self.code.clone());
         let ticking = self.ticks.contains_key(name);
-        let proc = app.object_proc(name);
+        // (Its app went while the request waited its turn.)
+        let Some(proc) = app.object_proc(name) else {
+            for o in more {
+                self.nobodys(name, o);
+            }
+            self.nobodys(name, origin);
+            return Ok(Runs::Done);
+        };
         let environ = self.environ_for(proc);
         // WebSocket events say what they are in their text, the same here
         // and when forwarded from the node that holds the connection.

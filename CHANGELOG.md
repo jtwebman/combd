@@ -81,6 +81,10 @@
   and which apps may use it (`COMBD_SIDECARS`). It has the limits of any
   other request, and its redirects stay there. In `combd-sdk`:
   `Fetch::sidecar`.
+- **Security fix:** an object whose app was taken down (or whose process was
+  removed) ran on the node's first process instead, which can be another
+  app's: a leftover alarm was enough. Now nothing runs on it, its storage
+  stays as it was, and its alarm fires once the app is back.
 
 ## 0.1.0 (2026-12-23)
 

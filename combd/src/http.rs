@@ -2228,7 +2228,7 @@ impl Loop<'_> {
         }
         self.anchored.clear();
         let app = &self.app;
-        let session = |name: &str| session_sock(name).is_some() && app.procs.get(app.object_proc(name)).is_some_and(|p| p.socket);
+        let session = |name: &str| session_sock(name).is_some() && app.proc_of(name).is_some_and(|p| p.socket);
         let sessions: Vec<(String, u64)> = self.local_socks.iter().filter_map(|(&sock, &who)| self.conns.get(who.0)?.as_ref().filter(|c| c.gen == who.1)?.ws.as_ref().filter(|w| session(&w.obj)).map(|w| (w.obj.clone(), sock))).collect();
         for (name, sock) in sessions {
             self.ws_frame(&name, sock, 8, &crate::ws::encode(8, &crate::ws::RESTART.to_be_bytes()))?;
@@ -2621,7 +2621,7 @@ impl Loop<'_> {
                 continue;
             }
             if let WsOut::Message(m) = &out {
-                if let Err(e) = self.start_call(self.app.object_proc(name), m, None, "") {
+                if let Err(e) = self.call_from(name, m, None, "") {
                     eprintln!("send from {name}: {e}");
                 }
                 continue;
@@ -3775,10 +3775,16 @@ impl Loop<'_> {
     /// A durable send goes to its process, with what lets a receiving object
     /// tell a repeat (`jobs.rs`).
     fn job_send(&mut self, name: &str, j: crate::jobs::Job) -> std::io::Result<()> {
-        if let Err(e) = self.start_call(self.app.object_proc(name), &j.msg, Some(Asker::Job(name.to_string(), j.id)), &j.head(name)) {
+        if let Err(e) = self.call_from(name, &j.msg, Some(Asker::Job(name.to_string(), j.id)), &j.head(name)) {
             self.job_answered(name.to_string(), j.id, 0, &e);
         }
         Ok(())
+    }
+
+    /// A call from object `name` (`start_call`), if its app is still here.
+    fn call_from(&mut self, name: &str, msg: &[u8], to: Option<Asker>, head: &str) -> Result<(), String> {
+        let from = self.app.object_proc(name).ok_or("its app is gone")?;
+        self.start_call(from, msg, to, head)
     }
 
     /// What came of it goes to its object, wherever that runs now.
@@ -3813,7 +3819,7 @@ impl Loop<'_> {
         if self.line.is_none() && !matches!(origin, Origin::Fleet(_)) {
             return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
         }
-        if session_sock(&name).is_some() && self.app.procs.get(self.app.object_proc(&name)).is_some_and(|p| p.socket) {
+        if session_sock(&name).is_some() && self.app.proc_of(&name).is_some_and(|p| p.socket) {
             let origin = self.tok(origin);
             return self.down(Down::Run { origin, name, req, new: false });
         }
@@ -3832,7 +3838,7 @@ impl Loop<'_> {
             // Pinned, and this node isn't in its regions: there, if one is
             // up and it isn't running here (a fallback during an outage).
             // With no fallback, a node outside never claims it.
-            if let Some(pin) = self.app.procs.get(self.app.object_proc(&name)).and_then(|p| p.pin.clone()) {
+            if let Some(pin) = self.app.proc_of(&name).and_then(|p| p.pin.clone()) {
                 let f = &self.sh.fleet.as_ref().unwrap().cfg;
                 let all: Vec<own::Node> = f.peers.keys().copied().chain([f.node]).collect::<BTreeSet<_>>().into_iter().collect();
                 let ok = crate::fleet::pinned(&f.regions, &f.areas, &all, &pin.places);
@@ -3853,7 +3859,7 @@ impl Loop<'_> {
             }
             // Spread: a new object starts where its name says, not here.
             // (A name with no app here, as before any deploy: no process to ask.)
-            if let (0, Some(scope)) = (hops, self.app.procs.get(self.app.object_proc(&name)).and_then(|p| p.spread)) {
+            if let (0, Some(scope)) = (hops, self.app.proc_of(&name).and_then(|p| p.spread)) {
                 let f = &self.sh.fleet.as_ref().unwrap().cfg;
                 let all: Vec<own::Node> = f.peers.keys().copied().chain([f.node]).collect::<BTreeSet<_>>().into_iter().collect();
                 let among = crate::fleet::among(&f.regions, f.node, &all, scope);
@@ -3975,7 +3981,7 @@ impl Loop<'_> {
                     Origin::Alarm { .. } | Origin::Fleet(_) | Origin::Tick => None,
                     _ => Some(f.cfg.node),
                 };
-                if let Some(n) = via.filter(|_| f.cfg.place_ms > 0 && self.app.procs.get(self.app.object_proc(&name)).is_some_and(|p| p.nearest && p.spread.is_none())) {
+                if let Some(n) = via.filter(|_| f.cfg.place_ms > 0 && self.app.proc_of(&name).is_some_and(|p| p.nearest && p.spread.is_none())) {
                     *self.traffic.entry(name.clone()).or_default().entry(n).or_default() += 1;
                 }
                 self.submit(Origin::Fleet(req), name, cell_req);
@@ -4192,7 +4198,7 @@ impl Loop<'_> {
         let mut picks = HashMap::new();
         let names: Vec<String> = self.owned.keys().cloned().collect();
         for name in names {
-            let Some(p) = app.procs.get(app.object_proc(&name)) else { continue };
+            let Some(p) = app.proc_of(&name) else { continue };
             let by = traffic.get(&name).cloned().unwrap_or_default();
             let (obj, core) = (own::obj_id(&name), self.core.as_ref().unwrap());
             // Where combd's own placement would have it.
@@ -4246,6 +4252,12 @@ impl Loop<'_> {
         let next_alarm = &self.sh.fleet.as_ref().unwrap().next_alarm;
         next_alarm.fetch_min(next.unwrap_or(i64::MAX), Relaxed);
         for (name, at) in due {
+            // Its app was taken down: not worth claiming it for. Look again
+            // later, as the app may be back.
+            if self.app.object_proc(&name).is_none() {
+                next_alarm.fetch_min(now + 60_000, Relaxed);
+                continue;
+            }
             let e = self.alarm_fire.entry(name.clone()).or_insert((at, 0, 0));
             if e.0 == at && now < e.2 {
                 next_alarm.fetch_min(e.2, Relaxed); // fired recently; let it run, look again after

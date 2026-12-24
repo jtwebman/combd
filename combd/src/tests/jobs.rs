@@ -161,3 +161,44 @@ fn a_message_outlives_its_node_in_a_fleet() {
     t.join().unwrap();
     becomes(b, "b", json!([["late", 1], ["now", 1]]));
 }
+
+/// An app taken down leaves its objects' storage behind, alarms and all.
+/// Nobody else's code runs on it, and when the app is back, so are they.
+#[test]
+fn an_app_taken_down_leaves_its_objects_alone() {
+    let root = store::tempdir::Dir::new();
+    // The first app, whose first process is the node's first.
+    let make = |name: &str| {
+        let d = root.0.join(name);
+        std::fs::create_dir_all(d.join("modules")).unwrap();
+        std::fs::copy(GUEST, manifest::module_path(&d, "m")).unwrap();
+        std::fs::write(d.join("combd.toml"), format!("[app]\nname = \"{name}\"\ndomains = [\"{name}.test\"]\n[durable.room]\nmodule = \"m\"\nroutes = [\"/room/:id/*\"]\n")).unwrap();
+        d
+    };
+    let (a, b) = (make("aa"), make("bb"));
+    let eng = interp::Interp { max_pages: 16384 };
+    let (first, _) = http::load_app(&eng, &a).unwrap();
+    let live = std::sync::Arc::new(http::Live::new(first));
+    http::deploy_dir(&eng, &live, "local", &b).unwrap();
+    let data = store::tempdir::Dir::new();
+    let port = free_ports(1)[0];
+    let (l2, c) = (live.clone(), cfg(&data.0, 1));
+    std::thread::spawn(move || http::serve_live(&interp::Interp { max_pages: 16384 }, &l2, port, c));
+    assert!(eventually(2000, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()));
+    let to_b = |method: &str, path: &str, body: &str| ask(port, &format!("{method} {path} HTTP/1.1\r\nhost: bb.test\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()));
+    let r = to_b("POST", "/room/x/alarm", "1500");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    let next = live.now().with_apps(&[], &[("local".into(), "bb".into())]).unwrap();
+    live.swap(next);
+    std::thread::sleep(Duration::from_millis(3500));
+    let path = store::path_for(&data.0.join("objects"), "local/bb/room/x");
+    let fired = || {
+        let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.query_row("SELECT v FROM kv WHERE k = 'alarms'", [], |r| r.get::<_, i64>(0)).unwrap_or(0)
+    };
+    assert_eq!(fired(), 0, "another app's code ran on it");
+    assert!(to_b("GET", "/room/x/alarms", "").starts_with("HTTP/1.1 404"));
+    // Back: its alarm is still there, and it's late.
+    http::deploy_dir(&eng, &live, "local", &b).unwrap();
+    assert!(eventually(15_000, || to_b("GET", "/room/x/alarms", "").contains("\"fired\":1")), "{}", to_b("GET", "/room/x/alarms", ""));
+}

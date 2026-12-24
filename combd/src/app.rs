@@ -499,15 +499,21 @@ impl App {
     }
 
     /// The process an object belongs to: `<org>/<app>/<process>/<id>`, or 0
-    /// (no manifest).
-    pub fn object_proc(&self, obj: &str) -> usize {
+    /// (no manifest). `None`: its app was taken down, or has no such process
+    /// any more. Nothing runs on it then: no other process may stand in.
+    pub fn object_proc(&self, obj: &str) -> Option<usize> {
         if self.router.legacy {
-            return 0;
+            return Some(0);
         }
         let mut parts = obj.splitn(4, '/');
-        let (Some(org), Some(app), Some(proc)) = (parts.next(), parts.next(), parts.next()) else { return 0 };
+        let (Some(org), Some(app), Some(proc)) = (parts.next(), parts.next(), parts.next()) else { return None };
         let tenant = self.tenants.iter().enumerate().position(|(i, t)| t.org == org && t.app == app && !self.gone.contains(&i));
-        tenant.and_then(|t| self.proc_in(t, proc)).unwrap_or(0)
+        tenant.and_then(|t| self.proc_in(t, proc))
+    }
+
+    /// The same, as the process itself.
+    pub fn proc_of(&self, obj: &str) -> Option<&Proc> {
+        self.procs.get(self.object_proc(obj)?)
     }
 
     /// The name an object of process `proc` goes by.
