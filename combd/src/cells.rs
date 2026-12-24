@@ -390,6 +390,9 @@ struct Task<E: Engine> {
     cell: Cell<E>,
     /// The Durable Object it runs in, if any.
     obj: Option<String>,
+    /// And the storage that object had as this began (`outlived`). The cell
+    /// can't be asked: a compiled one's state is on its fiber while it waits.
+    db: std::sync::Weak<std::sync::Mutex<Db>>,
     /// A WebSocket handshake (it joins the object's list if the answer is
     /// 101), and gone sockets this request takes off the list.
     ws_open: Option<u64>,
@@ -1044,7 +1047,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 cell.vm.begin("on_event", &[ticket, n])
             }
         };
-        let t = Task { origin: Origin::Ev, cell, obj: None, ws_open: None, ws_drop: vec![], pg: vec![], ev: Some(i), more: vec![] };
+        let t = Task { origin: Origin::Ev, cell, obj: None, db: Default::default(), ws_open: None, ws_drop: vec![], pg: vec![], ev: Some(i), more: vec![] };
         match started {
             Ok(()) => self.tasks.push_back(t),
             Err(e) => {
@@ -1365,10 +1368,9 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// Its object was dropped while it ran, and may be here again, restored:
     /// another database, which this one has no part in.
-    fn outlived(&self, t: &mut Task<E>) -> bool {
+    fn outlived(&self, t: &Task<E>) -> bool {
         let Some(name) = t.obj.as_ref().filter(|_| !self.app.procs[t.cell.proc].socket) else { return false };
-        let now = self.objects.get(name).map(|o| Arc::as_ptr(&o.db));
-        now != t.cell.host().db.as_ref().map(Arc::as_ptr)
+        self.objects.get(name).is_none_or(|o| !std::ptr::eq(Arc::as_ptr(&o.db), t.db.as_ptr()))
     }
 
     /// The end of such a request: its cell goes, and its transaction with it.
@@ -1406,7 +1408,7 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             return;
         };
-        let gone = match &mut w {
+        let gone = match &w {
             Waiter::Here(t, _) => self.outlived(t),
             Waiter::Job(_) => false,
         };
@@ -1830,7 +1832,7 @@ impl<E: Engine> CellLoop<'_, E> {
         s.busy = true;
         s.last_used = Instant::now();
         s.running = req.method().to_string();
-        self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
+        self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), db: Default::default(), ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
         Ok(())
     }
 
@@ -1924,8 +1926,8 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A cell that trapped is never used again. Its memory is half an
     /// operation, and the guard-page AOT tier doesn't promise it's exact
     /// at a trap either (LLVM may drop a store around a load that faults).
-    fn finish_task(&mut self, mut t: Task<E>, answer: Result<Vec<u8>, String>) -> Option<(Reply, Vec<WsOut>)> {
-        if self.outlived(&mut t) {
+    fn finish_task(&mut self, t: Task<E>, answer: Result<Vec<u8>, String>) -> Option<(Reply, Vec<WsOut>)> {
+        if self.outlived(&t) {
             return self.finish_outlived(t);
         }
         let Task { mut cell, obj, origin, ws_open, ws_drop, pg, more, .. } = t;
@@ -2535,7 +2537,7 @@ impl<E: Engine> CellLoop<'_, E> {
             eprintln!("cell trapped starting a request: {trap}");
             return self.answer(origin, Reply::new(500, ""));
         }
-        self.tasks.push_back(Task { origin, cell, obj: None, ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
+        self.tasks.push_back(Task { origin, cell, obj: None, db: Default::default(), ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
         Ok(())
     }
 
@@ -2889,7 +2891,8 @@ impl<E: Engine> CellLoop<'_, E> {
             return Err(Reply::new(500, ""));
         }
         o.busy = true;
-        self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), ws_open, ws_drop, pg: vec![], ev: None, more });
+        let db = Arc::downgrade(&self.objects[name].db);
+        self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), db, ws_open, ws_drop, pg: vec![], ev: None, more });
         Ok(Runs::Yes)
     }
 

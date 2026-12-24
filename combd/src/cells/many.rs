@@ -175,7 +175,7 @@ impl<E: Engine> CellLoop<'_, E> {
             return false;
         }
         o.busy = true;
-        self.tasks.push_back(Task { origin: Origin::Ev, cell, obj: Some(name.to_string()), ws_open: None, ws_drop, pg: vec![], ev: Some(m.gen as usize), more: vec![] });
+        self.tasks.push_back(Task { origin: Origin::Ev, cell, obj: Some(name.to_string()), db: Arc::downgrade(&o.db), ws_open: None, ws_drop, pg: vec![], ev: Some(m.gen as usize), more: vec![] });
         true
     }
 
