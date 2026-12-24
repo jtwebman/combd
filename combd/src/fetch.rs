@@ -9,8 +9,15 @@
 //! address is checked after DNS and connected to as checked, so a name can't
 //! change in between; and all of it again on every redirect.
 //!
-//! A request is `{"method"?, "url", "headers"?, "timeout_ms"?, "redirects"?}`,
-//! a newline, and the body's bytes. An answer is `{"status", "headers",
+//! A sidecar is a service the node's owner runs for apps (`COMBD_SIDECARS`).
+//! An app asks for it by name, never by address, and gets one the owner lets
+//! it use and its manifest lists (`fetch = ["sidecar:recommender"]`). The
+//! name is a field of its own, not part of the URL, so no link that people
+//! give an app, and no redirect, can lead to a sidecar.
+//!
+//! A request is `{"method"?, "url", "headers"?, "timeout_ms"?, "redirects"?,
+//! "sidecar"?}`, a newline, and the body's bytes. (With `sidecar`, the URL is
+//! only a path.) An answer is `{"status", "headers",
 //! "url"}`, a newline, and the body's; or `{"error", "kind", "sent"}` alone.
 //! `kind`: `bad` (the request makes no sense), `denied`, `busy` (a cap),
 //! `timeout`, or `failed`. `sent`: some of it went out, so the other end may
@@ -53,6 +60,13 @@ pub enum Rule {
     Host { name: String, sub: bool, port: Option<u16> },
     /// `10.0.0.5`, `10.0.0.0/8`: any port.
     Net(IpAddr, u8),
+    /// `sidecar:recommender`: what the node's owner named so.
+    Sidecar(String),
+}
+
+/// A letter first: `sidecar:9000` is a host and its port.
+fn sidecar_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase()) && crate::manifest::ident(s)
 }
 
 pub fn rule(s: &str) -> Result<Rule, String> {
@@ -62,7 +76,10 @@ pub fn rule(s: &str) -> Result<Rule, String> {
     if let Some((ip, bits)) = net(s) {
         return Ok(Rule::Net(ip, bits));
     }
-    let want = "want a host (api.example.com, *.example.com, or with a port, api.example.com:8443), an address (10.0.0.5, 10.0.0.0/8), or * for any";
+    if let Some(n) = s.strip_prefix("sidecar:").filter(|n| sidecar_name(n)) {
+        return Ok(Rule::Sidecar(n.into()));
+    }
+    let want = "want a host (api.example.com, *.example.com, or with a port, api.example.com:8443), an address (10.0.0.5, 10.0.0.0/8), a sidecar (sidecar:name), or * for any";
     let (host, port) = match s.rsplit_once(':') {
         Some((h, p)) => (h, Some(port_of(p).ok_or(want)?)),
         None => (s, None),
@@ -263,6 +280,9 @@ impl Url {
 #[derive(Debug)]
 struct Ask {
     method: String,
+    /// The sidecar to ask. `url` is then where that is, which the app isn't
+    /// told.
+    sidecar: Option<String>,
     url: Url,
     headers: Vec<(String, String)>,
     timeout: Duration,
@@ -290,7 +310,17 @@ impl Ask {
             None => "GET",
             Some(m) => m.as_str().filter(|m| ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(m)).ok_or("the method isn't one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")?,
         };
-        let url = Url::parse(v["url"].as_str().ok_or("no \"url\"")?)?;
+        let url = v["url"].as_str().ok_or("no \"url\"")?;
+        let sidecar = match v.get("sidecar") {
+            None => None,
+            Some(n) => Some(n.as_str().filter(|n| sidecar_name(n)).ok_or("sidecar: want a name, like recommender")?.to_string()),
+        };
+        let url = match sidecar {
+            None => Url::parse(url)?,
+            // (Its host is put in by `find`.)
+            Some(_) if url.starts_with('/') => Url::parse(&format!("http://sidecar{url}"))?,
+            Some(_) => return Err("a sidecar's URL is only a path, from its /".into()),
+        };
         if body.len() > MAX_BODY {
             return Err(format!("the body is over {} MB", MAX_BODY >> 20));
         }
@@ -315,7 +345,12 @@ impl Ask {
         }
         let number = |k: &str, or: u64| v.get(k).map_or(Ok(or), |n| n.as_u64().ok_or(format!("{k}: want a whole number")));
         let timeout = Duration::from_millis(number("timeout_ms", TIMEOUT.as_millis() as u64)?).min(MAX_TIMEOUT);
-        Ok(Ask { method: method.into(), url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body })
+        Ok(Ask { method: method.into(), sidecar, url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body })
+    }
+
+    /// What errors call the other end.
+    fn at(&self) -> String {
+        self.sidecar.as_ref().map_or_else(|| self.url.authority(), |n| format!("sidecar {n}"))
     }
 
     fn head(&self) -> String {
@@ -339,9 +374,14 @@ impl Ask {
             return Ok(false);
         }
         let Some((_, to)) = a.headers.iter().find(|(k, _)| k == "location") else { return Ok(false) };
-        let to = self.url.join(to).map_err(|e| Failed::new("failed", format!("{} redirects somewhere combd won't go: {e}", self.url.authority())))?;
+        let to = self.url.join(to).map_err(|e| Failed::new("failed", format!("{} redirects somewhere combd won't go: {e}", self.at())))?;
+        // Asked for by name, so that's all it gets. (Where to isn't said:
+        // it may be the owner's network.)
+        if self.sidecar.is_some() && !self.url.same_origin(&to) {
+            return Err(Failed::new("denied", format!("{} redirects to somewhere else", self.at())));
+        }
         if self.url.tls && !to.tls {
-            return Err(Failed::new("denied", format!("{} redirects from https to http", self.url.authority())));
+            return Err(Failed::new("denied", format!("{} redirects from https to http", self.at())));
         }
         if a.status == 303 && self.method != "HEAD" || matches!(a.status, 301 | 302) && self.method == "POST" {
             self.method = "GET".into();
@@ -416,9 +456,32 @@ struct Used {
     apps: HashMap<String, Use>,
 }
 
+/// A service the node's owner lets apps use.
+struct Sidecar {
+    url: Url,
+    /// `org/app`, `org/*`, or `*`.
+    apps: Vec<String>,
+}
+
+/// `http://127.0.0.1:9000 acme/shop acme/blog`
+fn sidecar(s: &str) -> Result<Sidecar, String> {
+    let mut words = s.split_whitespace();
+    let url = Url::parse(words.next().unwrap_or(""))?;
+    if url.path != "/" {
+        return Err("its address can't have a path".into());
+    }
+    let apps: Vec<String> = words.map(String::from).collect();
+    let part = |p: &str| !p.is_empty() && !p.contains(['*', '/', ',']);
+    if apps.is_empty() || !apps.iter().all(|a| a == "*" || a.split_once('/').is_some_and(|(o, a)| part(o) && (a == "*" || part(a)))) {
+        return Err("after its address, want the apps that may use it (org/app, org/*, or * for all), with spaces between".into());
+    }
+    Ok(Sidecar { url, apps })
+}
+
 pub struct Fetcher {
     /// What the node's owner allows beyond the public internet.
     owner: Vec<Net>,
+    sidecars: HashMap<String, Sidecar>,
     limits: Limits,
     used: Mutex<Used>,
     tls: Arc<rustls::ClientConfig>,
@@ -468,7 +531,38 @@ impl Fetcher {
         let n = |k: &str, or: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
         let d = Limits::default();
         let limits = Limits { per_app: n("COMBD_FETCH_PER_APP", d.per_app), per_node: n("COMBD_FETCH_MAX", d.per_node), rate: n("COMBD_FETCH_RATE", d.rate as usize) as u32, bytes: n("COMBD_FETCH_MB", d.bytes >> 20) << 20, pq: crate::tls::pq().fetch };
-        Fetcher::new(&std::env::var("COMBD_FETCH_ALLOW").unwrap_or_default(), limits)
+        let v = |k: &str| std::env::var(k).unwrap_or_default();
+        Fetcher::new(&v("COMBD_FETCH_ALLOW"), limits).sidecars(&v("COMBD_SIDECARS"))
+    }
+
+    /// `list`: `<name>=<address> <app>...`, with `;` between. A bad one is
+    /// left out, with a warning that doesn't repeat it (someone may have put
+    /// a password there).
+    pub fn sidecars(mut self, list: &str) -> Fetcher {
+        for (i, s) in list.split(';').enumerate().filter(|(_, s)| !s.trim().is_empty()) {
+            let got = match s.split_once('=').map(|(n, rest)| (n.trim(), rest)) {
+                Some((n, _)) if self.sidecars.contains_key(n) => Err("its name is taken".into()),
+                Some((n, rest)) if sidecar_name(n) => sidecar(rest).map(|s| (n.to_string(), s)),
+                _ => Err("want name=address, the name in lower case".into()),
+            };
+            match got {
+                Ok((n, s)) => {
+                    self.sidecars.insert(n, s);
+                }
+                Err(e) => eprintln!("combd     COMBD_SIDECARS: number {} is left out: {e}", i + 1),
+            }
+        }
+        self
+    }
+
+    /// Where the sidecar it asks for is, if it's there for `app`.
+    fn find(&self, app: &str, ask: &mut Ask) -> Result<(), Failed> {
+        let Some(n) = &ask.sidecar else { return Ok(()) };
+        let may = |s: &&Sidecar| s.apps.iter().any(|a| a.strip_suffix('*').map_or(a == app, |org| app.starts_with(org)));
+        // One answer for "none" and "not yours": other apps' aren't its business.
+        let s = self.sidecars.get(n).filter(may).ok_or_else(|| Failed::new("denied", format!("this node has no sidecar {n} for {app}: its owner says which there are, in COMBD_SIDECARS")))?;
+        ask.url = Url { path: std::mem::take(&mut ask.url.path), ..s.url.clone() };
+        Ok(())
     }
 
     /// `allow`: networks, with commas between. A bad one is left out (so it
@@ -487,7 +581,7 @@ impl Fetcher {
             })
             .collect();
         let tls = if limits.pq { Arc::new(crate::tls::client(true).with_root_certificates(crate::s3::roots()).with_no_client_auth()) } else { crate::s3::tls_config() };
-        Fetcher { owner, limits, used: Mutex::default(), tls }
+        Fetcher { owner, sidecars: HashMap::new(), limits, used: Mutex::default(), tls }
     }
 
     fn slot(self: &Arc<Self>, app: &str) -> Result<Slot, Failed> {
@@ -520,8 +614,9 @@ impl Fetcher {
     // ponytail: a thread and a connection for each; keep connections, and one
     // loop for all, when a measurement asks for it.
     pub fn start(self: &Arc<Self>, app: &str, rules: Vec<Rule>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) {
-        let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|ask| {
-            allowed(&rules, &ask.url)?;
+        let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|mut ask| {
+            allowed(&rules, &ask)?;
+            self.find(app, &mut ask)?;
             let slot = self.slot(app)?;
             slot.hold(ask.body.len())?;
             Ok((ask, slot))
@@ -550,11 +645,11 @@ impl Fetcher {
     }
 }
 
-fn allowed(rules: &[Rule], u: &Url) -> Result<(), Failed> {
-    if listed(rules, u) {
+fn allowed(rules: &[Rule], ask: &Ask) -> Result<(), Failed> {
+    if ask.sidecar.as_ref().map_or_else(|| listed(rules, &ask.url), |n| rules.contains(&Rule::Sidecar(n.clone()))) {
         return Ok(());
     }
-    Err(Failed::new("denied", format!("{} isn't in the process's `fetch` list", u.authority())))
+    Err(Failed::new("denied", format!("{} isn't in the process's `fetch` list", ask.at())))
 }
 
 // ---- Making it ----
@@ -565,15 +660,26 @@ fn run(slot: &Arc<Slot>, rules: &[Rule], mut ask: Ask, until: Instant) -> Result
         let a = once(slot, rules, &ask, until).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
         sent = true;
         if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
-            return Ok(pack(&ask.url, a));
+            return Ok(pack(&ask, a));
         }
-        allowed(rules, &ask.url).map_err(|e| Failed { sent, why: format!("a redirect: {}", e.why), ..e })?;
+        allowed(rules, &ask).map_err(|e| Failed { sent, why: format!("a redirect: {}", e.why), ..e })?;
     }
     Err(Failed { sent, ..Failed::new("failed", "too many redirects") })
 }
 
-fn pack(url: &Url, a: Answer) -> Vec<u8> {
-    let mut out = json!({ "status": a.status, "headers": a.headers, "url": url.text() }).to_string().into_bytes();
+fn pack(ask: &Ask, mut a: Answer) -> Vec<u8> {
+    let mut url = ask.url.text();
+    if let Some(n) = &ask.sidecar {
+        url = format!("sidecar:{n}{}", ask.url.path);
+        // Many servers write their whole address here. The app gets a path,
+        // which it can ask the sidecar for.
+        for (_, to) in a.headers.iter_mut().filter(|(k, _)| k == "location") {
+            if let Some(u) = ask.url.join(to).ok().filter(|u| u.same_origin(&ask.url)) {
+                *to = u.path;
+            }
+        }
+    }
+    let mut out = json!({ "status": a.status, "headers": a.headers, "url": url }).to_string().into_bytes();
     out.push(b'\n');
     out.extend_from_slice(&a.body);
     out
@@ -581,8 +687,10 @@ fn pack(url: &Url, a: Answer) -> Vec<u8> {
 
 /// Where the URL's host is, each address checked. DNS has no time limit of
 /// its own, so it's asked on a thread that can be left behind; that one keeps
-/// its slot, so they can't pile up.
-fn addresses(slot: &Arc<Slot>, rules: &[Rule], u: &Url, until: Instant) -> Result<Vec<SocketAddr>, Failed> {
+/// its slot, so they can't pile up. A sidecar's address is the owner's word:
+/// it's not checked.
+fn addresses(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<Vec<SocketAddr>, Failed> {
+    let (u, at) = (&ask.url, ask.at());
     let all: Vec<IpAddr> = match &u.host {
         Host::Ip(ip) => vec![*ip],
         Host::Name(n) => {
@@ -598,17 +706,17 @@ fn addresses(slot: &Arc<Slot>, rules: &[Rule], u: &Url, until: Instant) -> Resul
             }
             match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Ok(a)) => a,
-                Ok(Err(_)) => return Err(Failed::new("failed", format!("{n}: no such host, or DNS didn't answer"))),
-                Err(_) => return Err(Failed::new("timeout", format!("{n}: DNS took too long"))),
+                Ok(Err(_)) => return Err(Failed::new("failed", format!("{at}: no such host, or DNS didn't answer"))),
+                Err(_) => return Err(Failed::new("timeout", format!("{at}: DNS took too long"))),
             }
         }
     };
-    let mut ok: Vec<SocketAddr> = all.iter().filter(|&&ip| open_to(rules, &slot.f.owner, ip, u.port)).map(|&ip| (v4(ip), u.port).into()).collect();
+    let mut ok: Vec<SocketAddr> = all.iter().filter(|&&ip| ask.sidecar.is_some() || open_to(rules, &slot.f.owner, ip, u.port)).map(|&ip| (v4(ip), u.port).into()).collect();
     ok.dedup();
     ok.truncate(MAX_TRIED);
     if ok.is_empty() {
         // Which address isn't said: a name's private address is news.
-        return Err(Failed::new("denied", format!("{} isn't on the public internet: its network must be in the `fetch` list, and in the node's COMBD_FETCH_ALLOW", u.authority())));
+        return Err(Failed::new("denied", format!("{at} isn't on the public internet: its network must be in the `fetch` list, and in the node's COMBD_FETCH_ALLOW")));
     }
     Ok(ok)
 }
@@ -653,14 +761,16 @@ impl<T: Read + Write> Both for T {}
 
 /// One request and its answer, on a connection of its own.
 fn once(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<Answer, Failed> {
-    let at = ask.url.authority();
+    let at = ask.at();
     let fail = |what: &str, e: &std::io::Error| match e.kind() {
         ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
+        // (TLS's own words have the names a certificate is for.)
+        _ if what == "TLS" && ask.sidecar.is_some() => Failed::new("failed", format!("{at}: TLS failed: is its certificate one the node trusts?")),
         _ => Failed::new("failed", format!("{at}: {what}: {e}")),
     };
     let mut last = None;
     let mut s = None;
-    for a in addresses(slot, rules, &ask.url, until)? {
+    for a in addresses(slot, rules, ask, until)? {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;

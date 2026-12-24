@@ -1468,6 +1468,7 @@ mod tests {
     use std::sync::Arc;
 
     mod sdk;
+    mod sidecar;
 
     const REQS: [&str; 5] = ["hello", "fib 20", "sieve 10000", "sort 5000", "nope"];
 

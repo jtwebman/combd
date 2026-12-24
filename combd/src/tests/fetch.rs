@@ -131,7 +131,10 @@ fn the_list_says_which_hosts() {
     assert!(ok(&["*"], "https://any.thing:9999/") && ok(&["*"], "http://1.1.1.1/"));
     assert!(ok(&["10.0.0.0/8"], "http://10.9.9.9:81/") && !ok(&["10.0.0.0/8"], "http://11.0.0.1/") && !ok(&["10.0.0.0/8"], "http://ten.example/"));
     assert!(ok(&["10.0.0.5"], "http://[::ffff:10.0.0.5]/"), "one address, however it's written");
-    for bad in ["", "**", "*.", "a.*.com", "*a.com", "https://a.com", "a.com/x", "a.com:0", "a.com:x", "10.0.0.0/33", "10.0/8", "127.1", "a b", "10.0.0.5:80"] {
+    assert!(ok(&["sidecar:9000"], "http://sidecar:9000/"), "a host and its port");
+    assert_eq!(rule("sidecar:rec"), Ok(Rule::Sidecar("rec".into())));
+    assert!(!ok(&["sidecar:rec"], "http://rec/") && !ok(&["sidecar:rec"], "http://sidecar/"), "not a host");
+    for bad in ["sidecar:", "sidecar:Rec", "sidecar:a.b", "sidecar:*", "sidecar://rec", "sidecar:rec:80", "", "**", "*.", "a.*.com", "*a.com", "https://a.com", "a.com/x", "a.com:0", "a.com:x", "10.0.0.0/33", "10.0/8", "127.1", "a b", "10.0.0.5:80"] {
         assert!(rule(bad).is_err(), "{bad:?} was taken");
     }
 }

@@ -76,6 +76,11 @@
   model-checked (`spec/Jobs.tla`).
 - If an object's commit fails on a single node, what its request would have
   sent (WebSocket messages, `send`s) is no longer sent.
+- Sidecars: a process may call a service that runs beside the node, by name
+  (`fetch = ["sidecar:recommender"]`). Only the node's owner says where it is
+  and which apps may use it (`COMBD_SIDECARS`). It has the limits of any
+  other request, and its redirects stay there. In `combd-sdk`:
+  `Fetch::sidecar`.
 
 ## 0.1.0 (2026-12-23)
 

@@ -22,6 +22,7 @@ fetch = ["api.stripe.com", "*.example.com"]
 | `*.example.com` | Every host under it, not `example.com` itself. |
 | `*` | Any host on the internet, on any port. |
 | `10.0.0.5`, `10.0.0.0/8` | An address or a network, on any port. |
+| `sidecar:recommender` | A [sidecar](#sidecars), by its name. |
 
 `http`, `ws`, and `durable` processes each have their own list.
 
@@ -40,6 +41,59 @@ To reach one, two people have to agree:
 The address is checked after DNS, and that same address is connected to. All
 of it is checked again on every redirect. On the node's own public address,
 only ports 80 and 443 are open to cells.
+
+## Sidecars
+
+A sidecar is a service that runs beside the node, on the same machine or a
+private network, for apps to use: a recommender, a codec, a model. The
+node's owner says where it is and which apps may use it. An app knows only
+its name.
+
+The owner sets `COMBD_SIDECARS`, each as `<name>=<address> <app>...`, with
+`;` between:
+
+```sh
+COMBD_SIDECARS="recommender=http://127.0.0.1:9000 acme/shop acme/blog; codec=http://10.0.0.7:9100 acme/*"
+```
+
+An app is `org/app`, `org/*` for all of an organization's, or `*` for every
+app. (`combd dev` runs yours as `local/<app>`.) A name starts with a
+lowercase letter. An address is `http://` or `https://`, a host, and a port,
+with no path. One with a mistake is left out, with a warning in the log.
+
+The process lists it:
+
+```toml
+fetch = ["sidecar:recommender"]
+```
+
+and asks by name, with only a path for a URL:
+
+```rust
+let answer = Fetch::post("/rank").sidecar("recommender").json(&query).send()?;
+```
+
+- Everything else is as for any other request: the same
+  [limits](#limits), timeouts, and errors. `*` in a `fetch` list doesn't
+  cover sidecars, and a sidecar in it doesn't open its address.
+- The name isn't part of the URL, so a link that people give your app can't
+  lead to a sidecar, and neither can a redirect from another site.
+- Redirects are followed only within the sidecar. One to anywhere else is
+  `Denied`; with `redirects(0)` you get it as the answer.
+- combd's errors name the sidecar, never its address. What the sidecar
+  itself writes in an answer reaches the app, less its own address in a
+  `location`.
+- Each node has its own `COMBD_SIDECARS`. An app's processes run on any
+  node, so set it on every one. On a node without the sidecar, or where the
+  app may not use it, the request fails with `Denied`, `this node has no
+  sidecar recommender for acme/shop`.
+
+For the owner: an app can send a sidecar any path, header, and body, so
+don't choose one that trusts whoever reaches it with more than the app
+should have. combd doesn't tell it which app is asking. One app can have
+`COMBD_FETCH_PER_APP` requests there at once from each node, so a sidecar
+that does few at a time needs a line of its own. If the address is a name,
+DNS says where it goes, each time.
 
 ## In Rust
 

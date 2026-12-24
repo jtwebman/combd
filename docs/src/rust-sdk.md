@@ -159,7 +159,9 @@ An HTTP request to a host in the process's `fetch` list:
 let page = Fetch::get("https://example.com/").send()?;
 ```
 
-In an async handler, `.wait().await?`. See
+In an async handler, `.wait().await?`. A
+[sidecar](fetch.md#sidecars) goes by name:
+`Fetch::get("/rank").sidecar("recommender")`. See
 [HTTP requests to the outside](fetch.md).
 
 ## `alarm`

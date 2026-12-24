@@ -70,7 +70,7 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `call(ptr, len) -> u32` | Ask another process, in JSON, and wait. Returns the answer's length. `pg_read` copies it. |
 | `send(ptr, len) -> u32` | Tell another process, if this request succeeds. 1 queued, 0 too much queued. |
 | `send_durable(ptr, len) -> i64` | An object's only: a [durable send](processes.md#durable-sends). Returns its id, or 0 if too many wait. |
-| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
+| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
 | `pg_open(ptr, len) -> u64` | Lease a Postgres connection with `{"db": "<pool>"}`. Returns a handle, or 0 with why in `pg_read`. |
 | `pg_query(handle: u64, ptr, len) -> u32` | One statement, `{"db", "q", "p"}`, on a handle, or pooled with handle 0. Returns the answer's length. |
 | `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. |

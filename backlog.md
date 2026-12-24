@@ -71,7 +71,7 @@ its own.
    - **Later, not 0.2:** Google Pub/Sub (fits as is); RabbitMQ, Kafka, NATS, and MQTT, which need raw TCP from a cell and their own security design. Check the contract on paper against RabbitMQ now.
    - Caps on subscribers, message size, calls in flight, and stored backlog; at a cap, the source stops pulling. The simulator covers moves, crashes, and duplicates.
 9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8.
-10. **Sidecars.** Same path as outbound HTTP, but the node's operator allows the address, never the app. Covers the recommender, and codecs if 6 says so.
+10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, telling a sidecar which app asks, and a private CA. What 2 left for later goes for these too.
 11. **Environments.** Staging and production of one app, each with its own domains, vars, secrets, and objects.
 
 ## Later

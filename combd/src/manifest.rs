@@ -643,7 +643,7 @@ fn shape(r: &Route) -> String {
     format!("{}/{}", r.host.as_deref().unwrap_or(""), segs.join("/"))
 }
 
-fn ident(s: &str) -> bool {
+pub(crate) fn ident(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
