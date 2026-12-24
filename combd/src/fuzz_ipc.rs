@@ -283,9 +283,10 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
         12 => Up::Anchor { name: name(r), on: r.chance(0.5) },
         13 => Up::Behind(r.chance(0.5)),
         14 => {
-            let ask = match r.below(3) {
+            let ask = match r.below(4) {
                 0 => DbAsk::Open(text(r).into_bytes()),
                 1 => DbAsk::Query(text(r).into_bytes()),
+                2 => DbAsk::Fetch(text(r).into_bytes()),
                 _ => DbAsk::QueryOn(num(r), text(r).into_bytes()),
             };
             Up::Db { to: pick(r, &seen.calls, call_to), proc: proc(r), ask }

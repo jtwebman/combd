@@ -3,7 +3,7 @@
 //! that goes wrong; and `object`, a durable object with WebSockets and a
 //! beat. For an app to read, see examples/quotes and examples/chat.
 
-use combd_sdk::{cell_async, json, sql, task, tick_every, ws, Request, Response, Value};
+use combd_sdk::{cell_async, fetch, json, sql, task, tick_every, ws, Request, Response, Value};
 use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
@@ -81,6 +81,17 @@ async fn worker(req: Request<'_>) -> Response {
             task::sleep(10).await;
             ok(json!({}))
         }
+        // The body says what to ask of the outside; `n` times at once.
+        ("POST", "fetch") => {
+            let v = req.json();
+            let all = task::join_all((0..num(1)).map(|_| asked(&v).wait())).await;
+            told(all.into_iter().last().unwrap())
+        }
+        // A long wait nobody wants any more.
+        ("GET", "quit") => {
+            start_and_drop(task::sleep(num(1))).await;
+            ok(json!({}))
+        }
         ("GET", "panic") => {
             task::sleep(num(1)).await;
             panic!("as it was told to");
@@ -99,6 +110,19 @@ async fn worker(req: Request<'_>) -> Response {
         // of these meet. A failure drops the session, which rolls it back.
         ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
         _ => Response::text(404, "not found"),
+    }
+}
+
+fn asked(v: &Value) -> fetch::Fetch {
+    let text = |k: &str| v[k].as_str().unwrap_or("");
+    fetch::Fetch::new(text("method"), text("url")).header("x-key", "k").body(text("body")).timeout_ms(v["timeout_ms"].as_u64().unwrap_or(20_000))
+}
+
+/// The answer as it came, or why there's none.
+fn told(r: Result<fetch::Answer, fetch::Error>) -> Response {
+    match r {
+        Ok(a) => Response::bytes(a.status, "x/y", a.body),
+        Err(e) => Response::json(599, &json!({ "kind": format!("{:?}", e.kind), "sent": e.sent, "error": e.message })),
     }
 }
 
@@ -137,6 +161,12 @@ fn object(req: Request) -> Response {
         return socket(event);
     }
     match (req.method, req.route()) {
+        ("POST", "/fetch") => {
+            // Its writes from before the wait are kept with the rest.
+            sql::run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)", &[]).unwrap();
+            sql::run("INSERT OR REPLACE INTO kv VALUES ('asked', 1)", &[]).unwrap();
+            told(asked(&req.json()).send())
+        }
         ("GET", "/kv") => Response::json(200, &json!(sql::run("SELECT k, v FROM kv ORDER BY k", &[]).unwrap_or_default())),
         ("POST", "/say") => match ws::broadcast(req.body, None) {
             Ok(n) => Response::json(200, &json!({ "sent": n })),

@@ -358,7 +358,7 @@ impl Egress {
 
 /// An IPv6 address that holds an IPv4 one (`::ffff:a.b.c.d`, NAT64's
 /// `64:ff9b::a.b.c.d`) as that IPv4 address.
-fn v4(ip: std::net::IpAddr) -> std::net::IpAddr {
+pub fn v4(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(a) if a.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => std::net::Ipv4Addr::from(u128::from(a) as u32).into(),
         std::net::IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, Into::into),
@@ -382,7 +382,7 @@ fn ordinary(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn within(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u8) -> bool {
+pub fn within(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u8) -> bool {
     match (ip, net) {
         (std::net::IpAddr::V4(a), std::net::IpAddr::V4(n)) => bits == 0 || u32::from(a) >> (32 - bits) == u32::from(n) >> (32 - bits),
         (std::net::IpAddr::V6(a), std::net::IpAddr::V6(n)) => bits == 0 || u128::from(a) >> (128 - bits) == u128::from(n) >> (128 - bits),

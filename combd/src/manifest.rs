@@ -101,6 +101,8 @@ pub struct Process {
     pub routes: Vec<Route>,
     /// Which processes may `call` or `send` to it.
     pub callers: Vec<String>,
+    /// The hosts it may reach over HTTP (`fetch`): none, unless it says.
+    pub fetch: Vec<crate::fetch::Rule>,
 }
 
 impl Process {
@@ -444,7 +446,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         let mut flat = BTreeMap::new();
         flatten("", p, &mut flat);
         let module = flat.remove("module").and_then(|k| k.as_str().map(String::from)).unwrap_or_default();
-        let (routes_v, callers_v) = (flat.remove("routes"), flat.remove("callers"));
+        let (routes_v, callers_v, fetch_v) = (flat.remove("routes"), flat.remove("callers"), flat.remove("fetch"));
         let callers = names_of(&format!("{at}.callers"), callers_v, &mut errs);
         if *ty == "pool" {
             if !POOLABLE.contains(&module.as_str()) {
@@ -453,6 +455,9 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             }
             if routes_v.is_some() {
                 errs.push(format!("{at}.routes: a pool is reached by its callers, not routes"));
+            }
+            if fetch_v.is_some() {
+                errs.push(format!("{at}.fetch: a pool makes no HTTP requests: it's for the app's own processes"));
             }
             if callers.is_empty() {
                 errs.push(format!("{at}.callers: required: which processes may use it"));
@@ -465,7 +470,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             check_settings(&at, &both, &flat, &names, &mut errs);
             let (mine, mut theirs): (BTreeMap<_, _>, BTreeMap<_, _>) = flat.into_iter().partition(|(k, _)| conn.contains_key(k));
             theirs.insert("member".into(), Json::String(pname.clone()));
-            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![] });
+            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![] });
             pools.insert(pname.clone(), Pool { settings: theirs, owners: callers });
             continue;
         }
@@ -505,10 +510,23 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         if flat.get("placement").and_then(Json::as_str) == Some("pin") && !flat.contains_key("pin") {
             errs.push(format!("{at}.pin: placement = \"pin\" needs it: which regions (or areas), e.g. pin = \"fra1\""));
         }
+        let mut fetch = vec![];
+        match fetch_v.as_ref().map(|v| v.as_array().and_then(|a| a.iter().map(Json::as_str).collect::<Option<Vec<_>>>())) {
+            None => {}
+            Some(None) => errs.push(format!("{at}.fetch: want a list of hosts, like [\"api.example.com\"]")),
+            Some(Some(list)) => {
+                for h in list {
+                    match crate::fetch::rule(h) {
+                        Ok(r) => fetch.push(r),
+                        Err(e) => errs.push(format!("{at}.fetch: {h:?}: {e}")),
+                    }
+                }
+            }
+        }
         // How it runs, as the host reads it.
         flat.insert("durable".into(), Json::Bool(durable));
         flat.insert("socket".into(), Json::Bool(*ty == "ws"));
-        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers });
+        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch });
     }
     // Nothing declared that nothing can reach.
     for (n, (ty, _)) in &procs {
@@ -1133,6 +1151,21 @@ pool:
     /// Manifests are anyone's text: damaged at random, in all three formats,
     /// the parse and every check (and resolving it) must never panic.
     /// `placement = "pin"` says where: without a `pin`, it's refused.
+    #[test]
+    fn the_fetch_list_is_each_processs_own() {
+        let m = |http: &str, pool: &str| {
+            let t = format!("[app]\nname = \"a\"\n[http.api]\nmodule = \"m\"\nroutes = [\"/*\"]\n{http}\n[http.other]\nmodule = \"m\"\nroutes = [\"/o\"]\n[pool.main]\nmodule = \"combd:postgres\"\nurl = \"postgres://h/d\"\ncallers = [\"api\"]\n{pool}");
+            from_tree(&tree_of("toml", &t).unwrap(), &|_| true)
+        };
+        let ok = m("fetch = [\"a.com\", \"*\"]", "").unwrap();
+        assert_eq!(ok.processes["api"].fetch, [crate::fetch::rule("a.com").unwrap(), crate::fetch::Rule::Any]);
+        assert!(ok.processes["other"].fetch.is_empty(), "nothing unless it says");
+        for (http, pool, why) in [("fetch = \"*\"", "", "want a list"), ("fetch = [1]", "", "want a list"), ("fetch = [\"https://a.com\"]", "", "http.api.fetch: \"https://a.com\""), ("", "fetch = [\"*\"]", "a pool makes no HTTP requests")] {
+            let errs = m(http, pool).unwrap_err().join("; ");
+            assert!(errs.contains(why), "{http} {pool}: {errs}");
+        }
+    }
+
     #[test]
     fn a_pin_placement_needs_its_regions() {
         let m = |extra: &str| from_tree(&tree_of("toml", &format!("[app]\nname = \"a\"\n[durable.room]\nmodule = \"m\"\nroutes = [\"/r/:id/*\"]\nplacement = \"pin\"\n{extra}")).unwrap(), &|_| true);

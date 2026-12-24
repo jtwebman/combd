@@ -21,6 +21,14 @@
   dropped), and `call` are awaitable, one after another or joined, and work
   can go on after the answer. `examples/quotes` asks three slow services at
   once.
+- HTTP requests to the outside (`fetch`, `fetch_async`): a process reaches
+  the hosts its `fetch` list names, `*` for the whole internet, and none by
+  default. Private networks and cloud metadata take the node's owner too
+  (`COMBD_FETCH_ALLOW`), checked after DNS and on every redirect. Capped in
+  time, size, number, and rate. In `combd-sdk`: `fetch::Fetch`, and
+  `examples/preview`.
+- A wait an async handler drops is cancelled (`cancel_async`), where it held
+  its request's place until it ran out.
 - WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed
   events; accept or refuse; send, close, list, and broadcast, to all or all
   but one. And `tick_every`. `examples/chat` is a chat, one object per room.

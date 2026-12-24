@@ -326,7 +326,14 @@ impl<F> Drop for Wait<F> {
     fn drop(&mut self) {
         let Some((ticket, req)) = self.on else { return };
         let was = core(|c| c.tickets.remove(&ticket));
-        let Some(cleanup) = self.late else { return };
+        let Some(cleanup) = self.late else {
+            // The host needn't keep a place for it. (If it's back already,
+            // or its request is over, there's nothing to cancel.)
+            if matches!(was, Some(Ticket::For(_))) {
+                host::cancel(req, ticket);
+            }
+            return;
+        };
         match was {
             // Here already, and never looked at.
             Some(Ticket::Back(data)) => cleanup(req, &data),
@@ -366,6 +373,15 @@ pub async fn sleep(ms: u64) {
             return;
         }
     }
+}
+
+/// [`Fetch::wait`](crate::fetch::Fetch::wait)'s: `msg` is within the host's
+/// limit for one.
+pub(crate) async fn ask_fetch(msg: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !spend(msg.len()) {
+        return Err("too much at once: 16 MB of requests, statements, messages, and answers".into());
+    }
+    Ok(Wait::new(move |req| host::fetch(req, &msg)).await)
 }
 
 /// Ask another process, as [`crate::call`] does, letting other requests run
@@ -564,6 +580,8 @@ mod host {
         fn respond_(req: u64, ptr: *const u8, len: u32) -> u32;
         fn timer_async(req: u64, ms: u64) -> u64;
         fn call_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn fetch_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn cancel_async(req: u64, ticket: u64) -> u32;
         fn send_async(req: u64, ptr: *const u8, len: u32) -> u32;
         fn pg_open_async(req: u64, ptr: *const u8, len: u32) -> u64;
         fn pg_query_async(req: u64, handle: u64, ptr: *const u8, len: u32) -> u64;
@@ -584,6 +602,12 @@ mod host {
     }
     pub fn call(req: u64, msg: &str) -> u64 {
         unsafe { call_async(req, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn fetch(req: u64, msg: &[u8]) -> u64 {
+        unsafe { fetch_async(req, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn cancel(req: u64, ticket: u64) {
+        unsafe { cancel_async(req, ticket) };
     }
     pub fn send(req: u64, msg: &str) -> bool {
         unsafe { send_async(req, msg.as_ptr(), msg.len() as u32) == 1 }
@@ -624,6 +648,12 @@ mod host {
         none()
     }
     pub fn call(_: u64, _: &str) -> u64 {
+        none()
+    }
+    pub fn fetch(_: u64, _: &[u8]) -> u64 {
+        none()
+    }
+    pub fn cancel(_: u64, _: u64) {
         none()
     }
     pub fn send(_: u64, _: &str) -> bool {
@@ -691,6 +721,12 @@ mod host {
     }
     pub fn call(req: u64, msg: &str) -> u64 {
         ticket(req, format!("call {msg}"))
+    }
+    pub fn fetch(req: u64, msg: &[u8]) -> u64 {
+        ticket(req, format!("fetch {}", String::from_utf8_lossy(msg)))
+    }
+    pub fn cancel(req: u64, ticket: u64) {
+        note(req, format!("cancel {ticket}"));
     }
     pub fn send(req: u64, msg: &str) -> bool {
         note(req, format!("send {msg}"))
@@ -814,7 +850,7 @@ mod tests {
             poll_once(sleep(100)).await;
             "200 "
         });
-        assert_eq!(said(), ["1 timer 100", "1 respond 200 "]);
+        assert_eq!(said(), ["1 timer 100", "1 cancel 1", "1 respond 200 "]);
         assert_eq!(held(), (0, 0, 0));
         done(1, "");
         done(99, "x");

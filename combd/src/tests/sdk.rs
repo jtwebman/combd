@@ -14,12 +14,14 @@ name = "sdk"
 PG_URL = { secret = "pg-url", type = "url" }
 [http.worker]
 module = "guest"
-routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*"]
+routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*", "/fetch/*", "/quit/*"]
 max_concurrent = 1000
+fetch = ["127.0.0.1"]
 [durable.object]
 module = "guest"
 routes = ["/o/:id/*"]
 callers = ["worker"]
+fetch = ["127.0.0.1"]
 [pool.main]
 module = "combd:postgres"
 url = "$PG_URL"
@@ -120,6 +122,137 @@ fn async_work_after_the_answer_and_a_crash() {
     a.recv_text();
     assert_eq!(post(port, "/send", json!({ "to": "object", "id": "a", "path": "/say", "body": "by send" })).0, 202);
     assert_eq!(a.recv_text(), "by send");
+}
+
+/// One POST, on a connection of its own: its status, and its body's bytes.
+fn http_raw(port: u16, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+    write!(s, "POST {path} HTTP/1.1\r\nhost: a\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+    s.write_all(body).unwrap();
+    let mut all = vec![];
+    s.read_to_end(&mut all).unwrap();
+    let end = all.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
+    (String::from_utf8_lossy(&all[9..12]).parse().unwrap(), all.split_off(end))
+}
+
+/// A server on this machine that answers each request once `at_once` of them
+/// are there: bytes that aren't text, with the method, and the body it got.
+fn outside(at_once: usize) -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = vec![];
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let (mut got, mut b) = (vec![], [0; 4096]);
+            while !got.ends_with(b"~") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&got).to_string();
+            assert!(text.contains("\r\nx-key: k\r\n"), "{text}");
+            held.push((s, [&b"\0\xff\n"[..], text.split(' ').next().unwrap().as_bytes(), text.split("\r\n\r\n").nth(1).unwrap().as_bytes()].concat()));
+            if held.len() >= at_once {
+                for (mut s, body) in held.drain(..) {
+                    let _ = s.write_all(format!("HTTP/1.1 418 Tea\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes());
+                    let _ = s.write_all(&body);
+                }
+            }
+        }
+    });
+    port
+}
+
+/// `fetch`, from an async worker (many at once) and from an object (waiting),
+/// and what's refused.
+#[test]
+fn fetch_reaches_what_the_manifest_lists() {
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let raw = |path: &str, body: Value| http_raw(port, path, body.to_string().as_bytes());
+    let to = |n: usize| json!({ "method": "POST", "url": format!("http://127.0.0.1:{}/x", outside(n)), "body": "one~" });
+    // Thirty from one request get past only if they're all out at once.
+    let (code, body) = raw("/fetch/30", to(30));
+    assert_eq!((code, &body[..]), (418, &b"\0\xff\nPOSTone~"[..]));
+    let (code, body) = raw("/o/a/fetch", to(1));
+    assert_eq!((code, &body[..]), (418, &b"\0\xff\nPOSTone~"[..]));
+    assert_eq!(get(port, "/o/a/kv").1, json!([["asked", 1]]), "what it wrote before it waited");
+    for (path, url, kind) in [("/fetch/1", "https://example.com/", "Denied"), ("/o/a/fetch", "http://169.254.169.254/", "Denied"), ("/fetch/1", "nonsense", "Bad"), ("/o/a/fetch", "http://127.0.0.1:1/", "Failed")] {
+        let (code, r) = post(port, path, json!({ "method": "GET", "url": url }));
+        assert_eq!((code, r["kind"].as_str(), r["sent"].as_bool()), (599, Some(kind), Some(false)), "{url}: {r}");
+    }
+    // One that never answers ends at its time.
+    let mut slow = to(2);
+    slow["timeout_ms"] = json!(300);
+    let r = post(port, "/fetch/1", slow).1;
+    assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("Timeout"), Some(true)), "{r}");
+    assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
+}
+
+/// A module whose only wait is `fetch` (on the compiled engine, that alone
+/// must give it a fiber): it answers with what the host said.
+fn only_fetches<E: Engine + Sync + Send + 'static>(eng: E, wasm: Vec<u8>, more: &str)
+where
+    E::Program: Sync + Send,
+{
+    let app = store::tempdir::Dir::new();
+    std::fs::write(app.0.join("combd.toml"), format!("[app]\nname = \"f\"\n[http.main]\nmodule = \"f\"\nroutes = [\"/*\"]\n{more}")).unwrap();
+    std::fs::create_dir(app.0.join("modules")).unwrap();
+    std::fs::write(manifest::module_path(&app.0, "f"), wasm).unwrap();
+    let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
+    let data = store::tempdir::Dir::new();
+    let (port, _, _) = server_app(eng, http::Config { pg, ..cfg(&data.0, 1) }, move |_| a);
+    let r = get(port, "/").1;
+    assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("denied"), Some(false)), "nothing is listed: {r}");
+}
+
+fn fetch_guest() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+        (import "combd" "fetch" (func $fetch (param i32 i32) (result i32)))
+        (import "combd" "pg_read" (func $take (param i32 i32) (result i32)))
+        (memory (export "memory") 2)
+        (data (i32.const 0) "{\"url\":\"http://127.0.0.1/\"}200 ")
+        (func (export "alloc") (param i32) (result i32) (i32.const 8192))
+        (func (export "handle") (param i32 i32) (result i64)
+          (local $n i32)
+          (local.set $n (call $fetch (i32.const 0) (i32.const 27)))
+          (i32.store (i32.const 1024) (i32.load (i32.const 27)))
+          (drop (call $take (i32.const 1028) (local.get $n)))
+          (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.extend_i32_u (i32.add (local.get $n) (i32.const 4))))))"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_module_that_only_fetches() {
+    only_fetches(interp::Interp { max_pages: 16384 }, fetch_guest(), "");
+}
+
+/// Slow (it compiles), so: `--features aot-lite -- --ignored`.
+#[cfg(feature = "aot-lite")]
+#[test]
+#[ignore]
+fn a_module_that_only_fetches_compiled() {
+    let (wasm, dir) = (fetch_guest(), store::tempdir::Dir::new());
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    build::build(&wasm, &here.join("aot"), &here.join("target/aot-builds"), &dir.0.join(format!("{}.so", builds::module_id(&wasm))), None, None).unwrap();
+    only_fetches(both::Both { builds: Some(dir.0.clone()), ..both() }, wasm, "[modules.f]\nengine = \"compiled\"\n");
+}
+
+/// A wait nobody wants gives its place back at once: with room for one
+/// request, the next gets the same instance.
+#[test]
+fn a_dropped_wait_is_cancelled() {
+    let one = GUEST_SDK.replace("max_concurrent = 1000", "max_concurrent = 1");
+    let (port, _data) = app("guest-sdk", "guest", Some(&one));
+    assert_eq!(get(port, "/hits").1, json!({ "hits": 1 }));
+    assert_eq!(get(port, "/quit/30000").0, 200);
+    assert_eq!(get(port, "/hits").1, json!({ "hits": 2 }), "the timer still held the first instance");
 }
 
 #[test]

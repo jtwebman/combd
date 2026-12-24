@@ -132,6 +132,8 @@ pub(crate) const TICK: Duration = Duration::from_millis(100);
 
 pub struct Config {
     pub threads: usize,
+    /// Cells' HTTP requests to the outside.
+    pub fetch: Arc<crate::fetch::Fetcher>,
     pub data: PathBuf,
     /// Objects idle this long leave memory.
     pub idle: Duration,
@@ -320,6 +322,7 @@ impl Config {
     pub fn from_env() -> Config {
         let num = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         Config {
+            fetch: Arc::new(crate::fetch::Fetcher::from_env()),
             #[cfg(test)]
             disk_low_forced: Default::default(),
             #[cfg(test)]
@@ -2511,8 +2514,13 @@ impl Loop<'_> {
         if proc >= self.app.procs.len() {
             return self.db_failed(to, format!("no process {proc}"));
         }
+        if let DbAsk::Fetch(msg) = ask {
+            let p = &self.app.procs[proc];
+            return self.sh.cfg.fetch.start(&self.app.tenants[p.tenant].key(), p.fetch.clone(), msg, p.timeout, Box::new(move |a| reply(DbDone::Answer(a))));
+        }
         let Some(pools) = self.sh.pg.clone() else { return self.db_failed(to, "no database bindings are set up".into()) };
         let err = match ask {
+            DbAsk::Fetch(_) => unreachable!("above"),
             DbAsk::Open(r) => match binding(&r).filter(|b| pools.has(&self.app.pool_key(proc, b))) {
                 None => format!("{open}: name a database binding (\"db\")"),
                 Some(b) => match self.may_lease(proc, &b) {

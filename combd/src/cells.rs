@@ -991,6 +991,17 @@ impl<E: Engine> CellLoop<'_, E> {
                         ops.push((req, ticket, op));
                     }
                 }
+                EvAction::Cancel(req, ticket) => {
+                    // Its own requests' only. One that's back already (its
+                    // event waits its turn) isn't in `tickets` any more.
+                    if inst.tickets.get(&ticket) == Some(&req) {
+                        inst.tickets.remove(&ticket);
+                        ops.retain(|&(_, t, _)| t != ticket);
+                        if let Some(q) = inst.reqs.get_mut(&req) {
+                            q.open = q.open.saturating_sub(1);
+                        }
+                    }
+                }
                 EvAction::Send(m) => sends.push(m),
                 EvAction::PgClose(req, h) => {
                     if let Some(q) = inst.reqs.get_mut(&req) {
@@ -1028,6 +1039,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 let _ = self.up(Up::Call { to: Some(to), from: proc, msg });
                 return;
             }
+            AsyncOp::Fetch(r) => DbAsk::Fetch(r),
             AsyncOp::PgOpen(r) => DbAsk::Open(r),
             AsyncOp::PgQuery(0, r) => DbAsk::Query(r),
             AsyncOp::PgQuery(h, r) => {
@@ -1187,6 +1199,7 @@ impl<E: Engine> CellLoop<'_, E> {
             DbOp::Open(_) if t.obj.as_ref().is_some_and(|n| self.sessions.contains_key(n)) => {
                 return self.db_resume(t, interp, 0, fail("pg_open: a socket process uses pooled queries (pg_query with no handle)".into()));
             }
+            DbOp::Fetch(req) => DbAsk::Fetch(req),
             DbOp::Open(req) => DbAsk::Open(req),
             DbOp::Query(0, req) => DbAsk::Query(req),
             DbOp::Query(h, req) => {

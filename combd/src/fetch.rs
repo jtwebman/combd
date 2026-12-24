@@ -1,0 +1,827 @@
+//! Outbound HTTP: a cell asks (`fetch`), the node makes the request, and the
+//! cell sleeps until the answer is in, as with Postgres.
+//!
+//! An app reaches only what its manifest lists (`fetch = ["api.example.com",
+//! "*.example.com", "*"]`), and nothing by default. Whatever is listed, an
+//! address that isn't on the public internet (this machine, its private
+//! network, a cloud's metadata service) is refused, unless the manifest names
+//! that network *and* the node's owner allows it (`COMBD_FETCH_ALLOW`). The
+//! address is checked after DNS and connected to as checked, so a name can't
+//! change in between; and all of it again on every redirect.
+//!
+//! A request is `{"method"?, "url", "headers"?, "timeout_ms"?, "redirects"?}`,
+//! a newline, and the body's bytes. An answer is `{"status", "headers",
+//! "url"}`, a newline, and the body's; or `{"error", "kind", "sent"}` alone.
+//! `kind`: `bad` (the request makes no sense), `denied`, `busy` (a cap),
+//! `timeout`, or `failed`. `sent`: some of it went out, so the other end may
+//! have acted on it. Nothing here tries a request twice.
+
+use crate::pg::{v4, within};
+use crate::stream::Chunked;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A request's body and an answer's, each.
+pub const MAX_BODY: usize = 10 << 20;
+/// A whole request, as a cell hands it over.
+pub const MAX_ASK: usize = MAX_BODY + (64 << 10);
+const MAX_HEAD: usize = 64 << 10;
+const MAX_HEADERS: usize = 100;
+const MAX_URL: usize = 8 << 10;
+const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+const TIMEOUT: Duration = Duration::from_secs(30);
+const REDIRECTS: u64 = 5;
+const MAX_REDIRECTS: u64 = 10;
+/// Addresses of one name to try.
+const MAX_TRIED: usize = 4;
+
+// ---- What an app may reach ----
+
+type Net = (IpAddr, u8);
+
+/// One entry of a manifest's `fetch` list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rule {
+    /// `*`: any host on the internet, any port.
+    Any,
+    /// `example.com`, or with `sub`, `*.example.com` (what's under it, not
+    /// itself). On ports 80 and 443, or the one it names.
+    Host { name: String, sub: bool, port: Option<u16> },
+    /// `10.0.0.5`, `10.0.0.0/8`: any port.
+    Net(IpAddr, u8),
+}
+
+pub fn rule(s: &str) -> Result<Rule, String> {
+    if s == "*" {
+        return Ok(Rule::Any);
+    }
+    if let Some((ip, bits)) = net(s) {
+        return Ok(Rule::Net(ip, bits));
+    }
+    let want = "want a host (api.example.com, *.example.com, or with a port, api.example.com:8443), an address (10.0.0.5, 10.0.0.0/8), or * for any";
+    let (host, port) = match s.rsplit_once(':') {
+        Some((h, p)) => (h, Some(port_of(p).ok_or(want)?)),
+        None => (s, None),
+    };
+    let (sub, name) = host.strip_prefix("*.").map_or((false, host), |n| (true, n));
+    match host_of(name) {
+        Some(Host::Name(name)) => Ok(Rule::Host { name, sub, port }),
+        _ => Err(want.into()),
+    }
+}
+
+/// `10.0.0.0/8`, or one address.
+fn net(s: &str) -> Option<Net> {
+    let (ip, bits) = s.split_once('/').map_or((s, None), |(i, b)| (i, Some(b)));
+    let ip = v4(ip.parse().ok()?);
+    let most = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = match bits {
+        Some(b) => b.parse().ok().filter(|&b| b <= most)?,
+        None => most,
+    };
+    Some((ip, bits))
+}
+
+/// On the public internet, as far as an address can say. For IPv6, only what
+/// is given out for that (2000::/3), less what stands for something else.
+fn public(ip: IpAddr) -> bool {
+    match v4(ip) {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && o[1] & 0xc0 == 64) // carriers' NAT, and Alibaba's metadata
+                || (o[0] == 198 && o[1] & 0xfe == 18) // benchmarks
+                || matches!(o, [192, 0, 0 | 2, _] | [192, 88, 99, _] | [198, 51, 100, _] | [203, 0, 113, _]))
+        }
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            s[0] & 0xe000 == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x200) // Teredo and other special ones
+                && !(s[0] == 0x2001 && s[1] == 0xdb8) // documentation
+                && s[0] != 0x2002 // 6to4: an IPv4 address in disguise
+                && !(s[0] == 0x3fff && s[1] < 0x1000) // documentation
+        }
+    }
+}
+
+/// Is it an address of this machine? Only then can a socket be bound to it.
+fn own(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// May an app with `rules` ask for this host and port at all?
+fn listed(rules: &[Rule], u: &Url) -> bool {
+    rules.iter().any(|r| match (r, &u.host) {
+        (Rule::Any, _) => true,
+        (Rule::Net(n, bits), Host::Ip(ip)) => within(v4(*ip), *n, *bits),
+        (Rule::Host { name, sub, port }, Host::Name(h)) => {
+            let host = if *sub { h.strip_suffix(name.as_str()).is_some_and(|x| x.len() > 1 && x.ends_with('.')) } else { h == name };
+            host && port.map_or(u.port == 80 || u.port == 443, |p| p == u.port)
+        }
+        _ => false,
+    })
+}
+
+/// May it connect to this address, which its host turned out to be?
+fn open_to(rules: &[Rule], owner: &[Net], ip: IpAddr, port: u16) -> bool {
+    let ip = v4(ip);
+    let named = rules.iter().any(|r| matches!(r, Rule::Net(n, bits) if within(ip, *n, *bits)));
+    if named && owner.iter().any(|&(n, bits)| within(ip, n, bits)) {
+        return true;
+    }
+    // This machine's own public address: a firewall doesn't stand between a
+    // machine and itself, so only what it serves everyone.
+    public(ip) && (port == 80 || port == 443 || !own(ip))
+}
+
+// ---- URLs ----
+
+#[derive(Clone, Debug, PartialEq)]
+enum Host {
+    /// Lower case, no final dot.
+    Name(String),
+    Ip(IpAddr),
+}
+
+/// An `http` or `https` URL, read strictly: anything two readers could take
+/// two ways (a `\`, a user before an `@`, `0x7f.1`) is refused.
+#[derive(Clone, Debug, PartialEq)]
+struct Url {
+    tls: bool,
+    host: Host,
+    port: u16,
+    /// From the `/`, with the query.
+    path: String,
+}
+
+fn port_of(s: &str) -> Option<u16> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten().filter(|&p| p > 0)
+}
+
+fn host_of(s: &str) -> Option<Host> {
+    if let Some(v6) = s.strip_prefix('[') {
+        return v6.strip_suffix(']')?.parse().ok().map(|a| Host::Ip(IpAddr::V6(a)));
+    }
+    let name = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
+    let label = |l: &str| (1..=63).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if name.len() > 253 || !name.split('.').all(label) {
+        return None;
+    }
+    // A last part that's a number makes it an IPv4 address, in one of many
+    // spellings: only the plain one is taken.
+    let last = name.rsplit('.').next().unwrap_or("");
+    let number = last.bytes().all(|b| b.is_ascii_digit()) || last.strip_prefix("0x").is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if number {
+        return name.parse().ok().map(|a| Host::Ip(IpAddr::V4(a)));
+    }
+    Some(Host::Name(name))
+}
+
+impl Url {
+    fn parse(s: &str) -> Result<Url, String> {
+        if s.len() > MAX_URL {
+            return Err(format!("the URL is over {MAX_URL} bytes"));
+        }
+        if !s.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+            return Err("the URL has a character that must be escaped (%20)".into());
+        }
+        let (scheme, rest) = s.split_once("://").ok_or("the URL must start with https:// or http://")?;
+        let tls = match scheme.to_ascii_lowercase().as_str() {
+            "https" => true,
+            "http" => false,
+            _ => return Err("the URL must start with https:// or http://".into()),
+        };
+        let rest = rest.split('#').next().unwrap_or("");
+        let (at, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        if at.contains('@') {
+            return Err("a user or password in a URL isn't taken: send an authorization header".into());
+        }
+        let (host, port) = match at.rsplit_once(':').filter(|(_, p)| !p.ends_with(']')) {
+            Some((h, p)) => (h, port_of(p).ok_or("the URL's port isn't one")?),
+            None => (at, if tls { 443 } else { 80 }),
+        };
+        let host = host_of(host).ok_or("the URL's host isn't a name or an address")?;
+        let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        Ok(Url { tls, host, port, path })
+    }
+
+    /// Where a redirect from here goes.
+    fn join(&self, to: &str) -> Result<Url, String> {
+        let base = || format!("{}://{}", if self.tls { "https" } else { "http" }, self.authority());
+        let path = self.path.split('?').next().unwrap_or("/");
+        // A scheme comes before any `/`, `?`, or `#`.
+        let scheme = to.find(':').is_some_and(|i| !to[..i].contains(['/', '?', '#']));
+        Url::parse(&if scheme {
+            to.to_string()
+        } else if to.starts_with("//") {
+            format!("{}:{to}", if self.tls { "https" } else { "http" })
+        } else if to.starts_with('/') {
+            format!("{}{to}", base())
+        } else if to.starts_with('?') {
+            format!("{}{path}{to}", base())
+        } else if to.is_empty() || to.starts_with('#') {
+            format!("{}{}", base(), self.path)
+        } else {
+            format!("{}{}/{to}", base(), path.rsplit_once('/').map_or("", |(d, _)| d))
+        })
+    }
+
+    fn host_text(&self) -> String {
+        match &self.host {
+            Host::Name(n) => n.clone(),
+            Host::Ip(IpAddr::V6(a)) => format!("[{a}]"),
+            Host::Ip(a) => a.to_string(),
+        }
+    }
+
+    /// `host`, or `host:port` when the port isn't the scheme's own.
+    fn authority(&self) -> String {
+        let h = self.host_text();
+        if self.port == if self.tls { 443 } else { 80 } { h } else { format!("{h}:{}", self.port) }
+    }
+
+    fn text(&self) -> String {
+        format!("{}://{}{}", if self.tls { "https" } else { "http" }, self.authority(), self.path)
+    }
+
+    fn same_origin(&self, o: &Url) -> bool {
+        (self.tls, &self.host, self.port) == (o.tls, &o.host, o.port)
+    }
+}
+
+// ---- A request, as a cell asks ----
+
+#[derive(Debug)]
+struct Ask {
+    method: String,
+    url: Url,
+    headers: Vec<(String, String)>,
+    timeout: Duration,
+    redirects: u64,
+    body: Vec<u8>,
+}
+
+/// Headers that say how the connection or the message is framed are ours.
+const OURS: [&str; 10] = ["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect", "proxy-connection"];
+
+/// What a redirect to another origin still gets of the app's headers. Any
+/// other may be a key, whatever it's called.
+const HARMLESS: [&str; 5] = ["accept", "accept-language", "accept-encoding", "content-type", "user-agent"];
+
+fn token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+impl Ask {
+    fn parse(mut msg: Vec<u8>) -> Result<Ask, String> {
+        let end = msg.iter().position(|&b| b == b'\n').unwrap_or(msg.len());
+        let body = if end < msg.len() { msg.split_off(end + 1) } else { vec![] };
+        let v: Value = serde_json::from_slice(&msg).map_err(|_| "want JSON, {\"url\", \"method\", \"headers\"}, then a newline and the body")?;
+        let method = match v.get("method") {
+            None => "GET",
+            Some(m) => m.as_str().filter(|m| ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(m)).ok_or("the method isn't one of GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")?,
+        };
+        let url = Url::parse(v["url"].as_str().ok_or("no \"url\"")?)?;
+        if body.len() > MAX_BODY {
+            return Err(format!("the body is over {} MB", MAX_BODY >> 20));
+        }
+        let mut headers = vec![];
+        for h in v.get("headers").map_or(Ok(&vec![]), |h| h.as_array().ok_or("headers: want a list of [name, value]"))? {
+            let (Some(k), Some(x)) = (h[0].as_str(), h[1].as_str()) else { return Err("headers: want a list of [name, value]".into()) };
+            let k = k.to_ascii_lowercase();
+            // The value is never said: it may be a key.
+            if !token(&k) {
+                return Err("a header's name has a character it can't".into());
+            }
+            if x.bytes().any(|b| b != b'\t' && b.is_ascii_control()) {
+                return Err(format!("header {k}: its value has a line break or another control character"));
+            }
+            if OURS.contains(&k.as_str()) {
+                return Err(format!("header {k} is combd's to set"));
+            }
+            headers.push((k, x.trim().to_string()));
+        }
+        if headers.len() > MAX_HEADERS || headers.iter().map(|(k, x)| k.len() + x.len() + 4).sum::<usize>() > MAX_HEAD / 2 {
+            return Err("too many headers, or too long".into());
+        }
+        let number = |k: &str, or: u64| v.get(k).map_or(Ok(or), |n| n.as_u64().ok_or(format!("{k}: want a whole number")));
+        let timeout = Duration::from_millis(number("timeout_ms", TIMEOUT.as_millis() as u64)?).min(MAX_TIMEOUT);
+        Ok(Ask { method: method.into(), url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body })
+    }
+
+    fn head(&self) -> String {
+        let mut h = format!("{} {} HTTP/1.1\r\nhost: {}\r\n", self.method, self.url.path, self.url.authority());
+        for (k, v) in &self.headers {
+            h += &format!("{k}: {v}\r\n");
+        }
+        if !self.headers.iter().any(|(k, _)| k == "user-agent") {
+            h += "user-agent: combd\r\n";
+        }
+        if !self.body.is_empty() || matches!(self.method.as_str(), "POST" | "PUT" | "PATCH") {
+            h += &format!("content-length: {}\r\n", self.body.len());
+        }
+        h + "connection: close\r\n\r\n"
+    }
+
+    /// Become the request a redirect asks for. False: this answer isn't one
+    /// to follow, so it's the one to give.
+    fn next(&mut self, a: &Answer) -> Result<bool, Failed> {
+        if self.redirects == 0 || !matches!(a.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(false);
+        }
+        let Some((_, to)) = a.headers.iter().find(|(k, _)| k == "location") else { return Ok(false) };
+        let to = self.url.join(to).map_err(|e| Failed::new("failed", format!("{} redirects somewhere combd won't go: {e}", self.url.authority())))?;
+        if self.url.tls && !to.tls {
+            return Err(Failed::new("denied", format!("{} redirects from https to http", self.url.authority())));
+        }
+        if a.status == 303 && self.method != "HEAD" || matches!(a.status, 301 | 302) && self.method == "POST" {
+            self.method = "GET".into();
+            self.body = vec![];
+            self.headers.retain(|(k, _)| !k.starts_with("content-"));
+        }
+        if !self.url.same_origin(&to) {
+            self.headers.retain(|(k, _)| HARMLESS.contains(&k.as_str()));
+        }
+        self.url = to;
+        Ok(true)
+    }
+}
+
+#[derive(Debug)]
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Failed {
+    kind: &'static str,
+    why: String,
+    sent: bool,
+}
+
+impl Failed {
+    fn new(kind: &'static str, why: impl Into<String>) -> Failed {
+        Failed { kind, why: why.into(), sent: false }
+    }
+
+    fn pack(self) -> Vec<u8> {
+        json!({ "error": self.why, "kind": self.kind, "sent": self.sent }).to_string().into_bytes()
+    }
+}
+
+// ---- Caps ----
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Requests on their way at once: one app's, and the node's.
+    pub per_app: usize,
+    pub per_node: usize,
+    /// Requests a second an app may start (it may save up two seconds'). 0: any.
+    pub rate: u32,
+    /// Bytes of bodies held at once, all apps together. One may have half.
+    pub bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { per_app: 64, per_node: 256, rate: 100, bytes: 64 << 20 }
+    }
+}
+
+struct Use {
+    running: usize,
+    bytes: usize,
+    /// Requests it may start now, as of `at`.
+    saved: f64,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Used {
+    running: usize,
+    bytes: usize,
+    apps: HashMap<String, Use>,
+}
+
+pub struct Fetcher {
+    /// What the node's owner allows beyond the public internet.
+    owner: Vec<Net>,
+    limits: Limits,
+    used: Mutex<Used>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+/// A request's place among those running, and the bytes it holds. Given back
+/// when the last of what works for it ends (a DNS lookup can't be stopped).
+struct Slot {
+    f: Arc<Fetcher>,
+    app: String,
+    bytes: Mutex<usize>,
+}
+
+impl Slot {
+    /// `n` more bytes to hold.
+    fn hold(&self, n: usize) -> Result<(), Failed> {
+        let mut u = self.f.used.lock().unwrap();
+        let most = self.f.limits.bytes;
+        let (all, mine) = (u.bytes + n, u.apps.get(&self.app).map_or(0, |a| a.bytes) + n);
+        if all > most || mine > most / 2 {
+            return Err(Failed::new("busy", "too many bytes on their way at once: try again"));
+        }
+        u.bytes = all;
+        if let Some(a) = u.apps.get_mut(&self.app) {
+            a.bytes = mine;
+        }
+        *self.bytes.lock().unwrap() += n;
+        Ok(())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let n = *self.bytes.lock().unwrap();
+        let mut u = self.f.used.lock().unwrap();
+        u.running -= 1;
+        u.bytes -= n;
+        if let Some(a) = u.apps.get_mut(&self.app) {
+            a.running -= 1;
+            a.bytes -= n;
+        }
+    }
+}
+
+impl Fetcher {
+    pub fn from_env() -> Fetcher {
+        let n = |k: &str, or: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let d = Limits::default();
+        let limits = Limits { per_app: n("COMBD_FETCH_PER_APP", d.per_app), per_node: n("COMBD_FETCH_MAX", d.per_node), rate: n("COMBD_FETCH_RATE", d.rate as usize) as u32, bytes: n("COMBD_FETCH_MB", d.bytes >> 20) << 20 };
+        Fetcher::new(&std::env::var("COMBD_FETCH_ALLOW").unwrap_or_default(), limits)
+    }
+
+    /// `allow`: networks, with commas between. A bad one is left out (so it
+    /// allows less, never more), with a warning.
+    pub fn new(allow: &str, limits: Limits) -> Fetcher {
+        let owner = allow
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .filter_map(|n| {
+                let got = net(n);
+                if got.is_none() {
+                    eprintln!("combd     COMBD_FETCH_ALLOW: {n} isn't a network (like 10.0.0.0/8), left out");
+                }
+                got
+            })
+            .collect();
+        Fetcher { owner, limits, used: Mutex::default(), tls: crate::s3::tls_config() }
+    }
+
+    fn slot(self: &Arc<Self>, app: &str) -> Result<Slot, Failed> {
+        let l = &self.limits;
+        let mut u = self.used.lock().unwrap();
+        if u.running >= l.per_node {
+            return Err(Failed::new("busy", "the node has too many requests on their way: try again"));
+        }
+        let (now, most) = (Instant::now(), l.rate as f64 * 2.0);
+        let a = u.apps.entry(app.to_string()).or_insert(Use { running: 0, bytes: 0, saved: most, at: now });
+        a.saved = (a.saved + (now - a.at).as_secs_f64() * l.rate as f64).min(most);
+        a.at = now;
+        if a.running >= l.per_app {
+            return Err(Failed::new("busy", format!("the app has {} requests on their way, the most it may: try again", l.per_app)));
+        }
+        if l.rate > 0 {
+            if a.saved < 1.0 {
+                return Err(Failed::new("busy", format!("the app starts over {} requests a second: try again", l.rate)));
+            }
+            a.saved -= 1.0;
+        }
+        a.running += 1;
+        u.running += 1;
+        Ok(Slot { f: self.clone(), app: app.to_string(), bytes: Mutex::new(0) })
+    }
+
+    /// Make the request `msg` for `app`, which may reach what `rules` say, in
+    /// `most` at the longest. `done` gets the answer, on another thread or
+    /// (refused at once) this one.
+    // ponytail: a thread and a connection for each; keep connections, and one
+    // loop for all, when a measurement asks for it.
+    pub fn start(self: &Arc<Self>, app: &str, rules: Vec<Rule>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) {
+        let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|ask| {
+            allowed(&rules, &ask.url)?;
+            let slot = self.slot(app)?;
+            slot.hold(ask.body.len())?;
+            Ok((ask, slot))
+        });
+        let (ask, slot) = match ready {
+            Ok(r) => r,
+            Err(e) => return done(e.pack()),
+        };
+        let until = Instant::now() + ask.timeout.min(most);
+        // `done` is shared, for when there's no thread to be had.
+        let done = Arc::new(Mutex::new(Some(done)));
+        let theirs = done.clone();
+        let say = |d: &Mutex<Option<Box<dyn FnOnce(Vec<u8>) + Send>>>, a: Vec<u8>| {
+            let d = d.lock().unwrap().take();
+            if let Some(d) = d {
+                d(a);
+            }
+        };
+        let work = move || {
+            let slot = Arc::new(slot);
+            say(&theirs, run(&slot, &rules, ask, until).unwrap_or_else(Failed::pack));
+        };
+        if std::thread::Builder::new().name("fetch".into()).stack_size(512 << 10).spawn(work).is_err() {
+            say(&done, Failed::new("busy", "the node has no thread for it: try again").pack());
+        }
+    }
+}
+
+fn allowed(rules: &[Rule], u: &Url) -> Result<(), Failed> {
+    if listed(rules, u) {
+        return Ok(());
+    }
+    Err(Failed::new("denied", format!("{} isn't in the process's `fetch` list", u.authority())))
+}
+
+// ---- Making it ----
+
+fn run(slot: &Arc<Slot>, rules: &[Rule], mut ask: Ask, until: Instant) -> Result<Vec<u8>, Failed> {
+    let mut sent = false;
+    for _ in 0..=ask.redirects {
+        let a = once(slot, rules, &ask, until).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
+        sent = true;
+        if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
+            return Ok(pack(&ask.url, a));
+        }
+        allowed(rules, &ask.url).map_err(|e| Failed { sent, why: format!("a redirect: {}", e.why), ..e })?;
+    }
+    Err(Failed { sent, ..Failed::new("failed", "too many redirects") })
+}
+
+fn pack(url: &Url, a: Answer) -> Vec<u8> {
+    let mut out = json!({ "status": a.status, "headers": a.headers, "url": url.text() }).to_string().into_bytes();
+    out.push(b'\n');
+    out.extend_from_slice(&a.body);
+    out
+}
+
+/// Where the URL's host is, each address checked. DNS has no time limit of
+/// its own, so it's asked on a thread that can be left behind; that one keeps
+/// its slot, so they can't pile up.
+fn addresses(slot: &Arc<Slot>, rules: &[Rule], u: &Url, until: Instant) -> Result<Vec<SocketAddr>, Failed> {
+    let all: Vec<IpAddr> = match &u.host {
+        Host::Ip(ip) => vec![*ip],
+        Host::Name(n) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (name, slot) = (n.clone(), slot.clone());
+            let look = move || {
+                let got = (name.as_str(), 0).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect::<Vec<_>>());
+                let _ = tx.send(got);
+                drop(slot);
+            };
+            if std::thread::Builder::new().name("fetch-dns".into()).stack_size(512 << 10).spawn(look).is_err() {
+                return Err(Failed::new("busy", "the node has no thread for it: try again"));
+            }
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Ok(a)) => a,
+                Ok(Err(_)) => return Err(Failed::new("failed", format!("{n}: no such host, or DNS didn't answer"))),
+                Err(_) => return Err(Failed::new("timeout", format!("{n}: DNS took too long"))),
+            }
+        }
+    };
+    let mut ok: Vec<SocketAddr> = all.iter().filter(|&&ip| open_to(rules, &slot.f.owner, ip, u.port)).map(|&ip| (v4(ip), u.port).into()).collect();
+    ok.dedup();
+    ok.truncate(MAX_TRIED);
+    if ok.is_empty() {
+        // Which address isn't said: a name's private address is news.
+        return Err(Failed::new("denied", format!("{} isn't on the public internet: its network must be in the `fetch` list, and in the node's COMBD_FETCH_ALLOW", u.authority())));
+    }
+    Ok(ok)
+}
+
+/// A socket whose every read and write ends by `until`, so nobody holds it
+/// longer by going slowly.
+struct Timed {
+    s: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<Duration> {
+        let d = self.until.saturating_duration_since(Instant::now());
+        if d.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(d) }
+    }
+}
+
+fn late(e: std::io::Error) -> std::io::Error {
+    if e.kind() == ErrorKind::WouldBlock { ErrorKind::TimedOut.into() } else { e }
+}
+
+impl Read for Timed {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.s.set_read_timeout(Some(self.left()?))?;
+        self.s.read(b).map_err(late)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.s.set_write_timeout(Some(self.left()?))?;
+        self.s.write(b).map_err(late)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.s.flush()
+    }
+}
+
+trait Both: Read + Write {}
+impl<T: Read + Write> Both for T {}
+
+/// One request and its answer, on a connection of its own.
+fn once(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<Answer, Failed> {
+    let at = ask.url.authority();
+    let fail = |what: &str, e: &std::io::Error| match e.kind() {
+        ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
+        _ => Failed::new("failed", format!("{at}: {what}: {e}")),
+    };
+    let mut last = None;
+    let mut s = None;
+    for a in addresses(slot, rules, &ask.url, until)? {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        // One address that says nothing leaves time for the next.
+        match TcpStream::connect_timeout(&a, left.min(Duration::from_secs(5))) {
+            Ok(c) => {
+                s = Some(c);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let Some(s) = s else { return Err(fail("connecting", &last.unwrap_or(ErrorKind::TimedOut.into()))) };
+    let _ = s.set_nodelay(true);
+    let mut s: Box<dyn Both> = if ask.url.tls {
+        let name = match &ask.url.host {
+            Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| Failed::new("bad", format!("{at}: no certificate could be for it")))?,
+            Host::Ip(ip) => rustls::pki_types::ServerName::from(*ip),
+        };
+        let mut conn = rustls::ClientConnection::new(slot.f.tls.clone(), name).map_err(|e| Failed::new("failed", format!("{at}: TLS: {e}")))?;
+        let mut s = Timed { s, until };
+        // The handshake first: until it's done, none of the request went out.
+        while conn.is_handshaking() {
+            conn.complete_io(&mut s).map_err(|e| fail("TLS", &e))?;
+        }
+        Box::new(rustls::StreamOwned::new(conn, s))
+    } else {
+        Box::new(Timed { s, until })
+    };
+    let wrote = s.write_all(ask.head().as_bytes()).and_then(|()| s.write_all(&ask.body)).and_then(|()| s.flush());
+    // A server may answer before it has read it all (413), and hang up: hear
+    // it out before calling the write a failure.
+    let sent = |e: Failed| Failed { sent: true, ..e };
+    if let Err(e) = &wrote {
+        if e.kind() == ErrorKind::TimedOut {
+            return Err(sent(fail("sending", e)));
+        }
+    }
+    read_answer(&mut *s, ask.method == "HEAD", &mut |n| slot.hold(n)).map_err(|e| {
+        sent(match (e, &wrote) {
+            (Bad::Io(_), Err(w)) => fail("sending", w),
+            (Bad::Io(e), _) => fail("its answer", &e),
+            (Bad::Said(why), _) => Failed::new("failed", format!("{at}: {why}")),
+            (Bad::Failed(f), _) => f,
+        })
+    })
+}
+
+#[derive(Debug)]
+enum Bad {
+    Io(std::io::Error),
+    Said(String),
+    Failed(Failed),
+}
+
+impl From<std::io::Error> for Bad {
+    fn from(e: std::io::Error) -> Bad {
+        Bad::Io(e)
+    }
+}
+
+fn cut() -> Bad {
+    Bad::Said("the connection closed before the answer's end".into())
+}
+
+/// An answer, whole or not at all. `head`: to a HEAD, which has no body
+/// whatever its headers say. `hold` is asked before each new part is kept.
+fn read_answer(s: &mut dyn Both, head: bool, hold: &mut dyn FnMut(usize) -> Result<(), Failed>) -> Result<Answer, Bad> {
+    let said = |s: &str| Bad::Said(s.into());
+    let mut buf = vec![];
+    let mut part = [0u8; 16 << 10];
+    let (status, headers) = loop {
+        let n = s.read(&mut part)?;
+        if n == 0 {
+            return Err(cut());
+        }
+        buf.extend_from_slice(&part[..n]);
+        // Any `100 Continue`s go by first.
+        let got = loop {
+            let mut hs = [httparse::EMPTY_HEADER; MAX_HEADERS];
+            let mut r = httparse::Response::new(&mut hs);
+            match r.parse(&buf) {
+                Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD => break None,
+                Ok(httparse::Status::Partial) => return Err(said("its headers are too long")),
+                Err(httparse::Error::TooManyHeaders) => return Err(said("it has too many headers")),
+                Err(_) => return Err(said("it didn't answer in HTTP")),
+                Ok(httparse::Status::Complete(at)) => {
+                    let status = r.code.unwrap_or(0);
+                    let hs: Vec<(String, String)> = r.headers.iter().map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
+                    buf.drain(..at);
+                    match status {
+                        101 => return Err(said("it switched protocols, unasked")),
+                        100..=199 => continue,
+                        200..=999 => break Some((status, hs)),
+                        _ => return Err(said("it didn't answer in HTTP")),
+                    }
+                }
+            }
+        };
+        if let Some(g) = got {
+            break g;
+        }
+    };
+    let all = |k: &str| headers.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+    let mut body = vec![];
+    if head || status == 204 || status == 304 {
+        return Ok(Answer { status, headers, body });
+    }
+    let too_big = || Bad::Said(format!("its answer is over {} MB", MAX_BODY >> 20));
+    let (te, cl) = (all("transfer-encoding"), all("content-length"));
+    if !te.is_empty() {
+        if te.len() != 1 || !te[0].eq_ignore_ascii_case("chunked") {
+            return Err(said("it answered in a transfer-encoding that wasn't asked for"));
+        }
+        let mut c = Chunked::default();
+        loop {
+            let was = body.len();
+            // One byte of room past the most: enough to see it's too big.
+            let used = c.feed(&buf, &mut body, MAX_BODY + 1 - was).map_err(|e| Bad::Said(e.0.into()))?;
+            hold(body.len() - was).map_err(Bad::Failed)?;
+            if body.len() > MAX_BODY {
+                return Err(too_big());
+            }
+            buf.drain(..used);
+            if c.done() {
+                return Ok(Answer { status, headers, body });
+            }
+            let n = s.read(&mut part)?;
+            if n == 0 {
+                return Err(cut());
+            }
+            buf.extend_from_slice(&part[..n]);
+        }
+    }
+    // Lengths that differ, or that aren't one: no telling where it ends.
+    let want = match cl.first() {
+        None => None,
+        Some(&n) if cl.iter().all(|&m| m == n) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Some(n.parse::<usize>().unwrap_or(usize::MAX)),
+        Some(_) => return Err(said("its content-length makes no sense")),
+    };
+    if want.is_some_and(|n| n > MAX_BODY) {
+        return Err(too_big());
+    }
+    let mut more = buf;
+    loop {
+        more.truncate(want.map_or(usize::MAX, |w| w - body.len()));
+        hold(more.len()).map_err(Bad::Failed)?;
+        body.append(&mut more);
+        if body.len() > MAX_BODY {
+            return Err(too_big());
+        }
+        if want == Some(body.len()) {
+            return Ok(Answer { status, headers, body });
+        }
+        match s.read(&mut part)? {
+            // Over TLS, an end without a goodbye is an error before this.
+            0 if want.is_none() => return Ok(Answer { status, headers, body }),
+            0 => return Err(cut()),
+            n => more.extend_from_slice(&part[..n]),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/fetch.rs"]
+mod tests;

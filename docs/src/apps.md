@@ -206,6 +206,13 @@ callers = ["lobby", "match"]
 A call from anyone else is denied. For a pool, `callers` is required
 and lists which processes may use it.
 
+### `fetch`
+
+The hosts a process may reach over HTTP, like `["api.example.com",
+"*.example.com"]`, or `["*"]` for the whole internet. None by default, and
+private networks take more than this. See
+[HTTP requests to the outside](fetch.md).
+
 ### Settings
 
 Each type takes these, all optional, checked against these ranges.

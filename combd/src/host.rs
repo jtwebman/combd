@@ -66,6 +66,9 @@ pub enum EvAction {
     PgClose(u64, u64),
     /// `send` to another process: fire and forget.
     Send(Vec<u8>),
+    /// Nobody waits for a ticket any more: its place goes to another, and
+    /// what comes of it is dropped.
+    Cancel(u64, u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,6 +78,8 @@ pub enum AsyncOp {
     Timer(u64),
     /// `call` another process (`DbOp::Call`'s JSON).
     Call(Vec<u8>),
+    /// An HTTP request to the outside (`fetch.rs`).
+    Fetch(Vec<u8>),
 }
 
 /// What one callback may ask for, so a loop in a cell can't flood the host.
@@ -87,6 +92,8 @@ pub enum DbOp {
     /// "timeout_ms"?}`. The result is the answer's length, for `pg_read`:
     /// `{"status", "body"}`, or `{"error"}` (denied, timeout).
     Call(Vec<u8>),
+    /// An HTTP request to the outside, and its answer (`fetch.rs`).
+    Fetch(Vec<u8>),
     /// Pin a connection: `{"db": binding}`. The result is a handle (0: no;
     /// why is in `pg_read`).
     Open(Vec<u8>),
@@ -301,7 +308,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // len)`, `pg_close(handle)` wait for the host; `pg_read(ptr)` copies
         // the last answer out.
         // Processes: `call(ptr, len)` waits for the answer (its length is
-        // the result; `pg_read` copies it); `send(ptr, len)` queues a message
+        // the result; `pg_read` copies it), and so does `fetch`; `send(ptr, len)` queues a message
         // that goes out only if this request succeeds (1: queued, 0: too much).
         ("combd", "send") => {
             let len = arg(1)? as usize;
@@ -313,12 +320,12 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 1
             }
         }
-        ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call")) => {
+        ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call" | "fetch")) => {
             if !st.can_park {
                 return Err(format!("{name}: this engine can't wait on the host yet"));
             }
             let req = |p: u64, l: u64| -> Result<Vec<u8>, String> {
-                if l > 1 << 20 {
+                if l > if name == "fetch" { crate::fetch::MAX_ASK as u64 } else { 1 << 20 } {
                     return Err(format!("{name}: request too large"));
                 }
                 mem.read(p as u32, l as u32).ok_or_else(|| format!("{name}: bad pointer"))
@@ -327,6 +334,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 "pg_open" => DbOp::Open(req(arg(0)?, arg(1)?)?),
                 "pg_query" => DbOp::Query(arg(0)?, req(arg(1)?, arg(2)?)?),
                 "call" => DbOp::Call(req(arg(0)?, arg(1)?)?),
+                "fetch" => DbOp::Fetch(req(arg(0)?, arg(1)?)?),
                 _ => DbOp::Close(arg(0)?),
             });
             0 // the real result comes when the host is done
@@ -371,7 +379,8 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // may go on after it (waitUntil). Anything that waits returns a
         // ticket at once, and `on_event(ticket, len)` comes back with its
         // data, read by `ev_read(ptr, cap)`. A ticket of 0: unknown request.
-        ("combd", name @ ("respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async")) => {
+        // `cancel_async(req, ticket)`: it needn't come back.
+        ("combd", name @ ("respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async")) => {
             let req = arg(0)?;
             if !st.ev_reqs.contains(&req) {
                 0
@@ -380,7 +389,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             } else {
                 let len = match name {
                     "pg_query_async" => arg(3)?,
-                    "respond" | "pg_open_async" | "call_async" | "send_async" => arg(2)?,
+                    "respond" | "pg_open_async" | "call_async" | "send_async" | "fetch_async" => arg(2)?,
                     _ => 0,
                 };
                 if st.ev_bytes.saturating_add(len as usize) > MAX_WS_OUT {
@@ -407,6 +416,11 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                     "pg_open_async" => ticket(AsyncOp::PgOpen(read(arg(1)?, arg(2)?, 1 << 20)?), st),
                     "pg_query_async" => ticket(AsyncOp::PgQuery(arg(1)?, read(arg(2)?, arg(3)?, 1 << 20)?), st),
                     "call_async" => ticket(AsyncOp::Call(read(arg(1)?, arg(2)?, 1 << 20)?), st),
+                    "fetch_async" => ticket(AsyncOp::Fetch(read(arg(1)?, arg(2)?, crate::fetch::MAX_ASK)?), st),
+                    "cancel_async" => {
+                        st.ev_out.push(EvAction::Cancel(req, arg(1)?));
+                        1
+                    }
                     "send_async" => {
                         st.ev_out.push(EvAction::Send(read(arg(1)?, arg(2)?, 1 << 20)?));
                         1

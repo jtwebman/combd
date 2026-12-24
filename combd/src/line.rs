@@ -45,6 +45,9 @@ pub enum DbAsk {
     Query(Vec<u8>),
     /// A query on a handle the cell may use (the cells checked).
     QueryOn(u64, Vec<u8>),
+    /// Not the database's, but it waits the same way: an HTTP request to
+    /// the outside (`fetch.rs`).
+    Fetch(Vec<u8>),
 }
 
 /// What a database call, or a `call`, came back with.
@@ -677,6 +680,10 @@ impl Up {
                         w.u64(*h);
                         w.bytes(r);
                     }
+                    DbAsk::Fetch(r) => {
+                        w.u8(3);
+                        w.bytes(r);
+                    }
                 }
             }
             Up::DbClose(h) => {
@@ -746,6 +753,7 @@ impl Up {
                     0 => DbAsk::Open(r.bytes()?),
                     1 => DbAsk::Query(r.bytes()?),
                     2 => DbAsk::QueryOn(r.u64()?, r.bytes()?),
+                    3 => DbAsk::Fetch(r.bytes()?),
                     _ => return None,
                 };
                 Up::Db { to, proc, ask }
@@ -1083,6 +1091,8 @@ impl<'a> Rd<'a> {
     }
     fn proc(&mut self) -> Option<Proc> {
         Some(Proc {
+            // Not sent: the node checks it, not the cells.
+            fetch: vec![],
             name: self.str()?,
             retired: self.bool()?,
             tenant: self.usize()?,
@@ -1190,6 +1200,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             callers: vec![1],
             owns: vec!["main".into()],
+            fetch: vec![],
         };
         ForCells {
             from: 0,
@@ -1224,6 +1235,7 @@ mod tests {
             Up::Db { to: CallTo::Park(3), proc: 1, ask: DbAsk::Open(b"{}".to_vec()) },
             Up::Db { to: CallTo::Ev(0, 0, 0), proc: 1, ask: DbAsk::Query(vec![]) },
             Up::Db { to: CallTo::Park(3), proc: 1, ask: DbAsk::QueryOn(5, vec![1]) },
+            Up::Db { to: CallTo::Ev(1, 2, 3), proc: 0, ask: DbAsk::Fetch(b"{}\n\0\xff".to_vec()) },
             Up::DbClose(6),
             Up::Stats(crate::cells::Counts { objects_live: 3, fsync_max_us: u64::MAX, procs: vec![("a/b/c".into(), 1, 2, Kind::Compiled)], ..Default::default() }),
             Up::BodyMore { token: 9, n: 1 << 17 },

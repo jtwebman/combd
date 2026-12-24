@@ -67,10 +67,11 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `ws_msg(ptr)` | Copy this event's bytes in, a `WSBIN` message or a `WAKE`'s state. |
 | `call(ptr, len) -> u32` | Ask another process, in JSON, and wait. Returns the answer's length. `pg_read` copies it. |
 | `send(ptr, len) -> u32` | Tell another process, if this request succeeds. 1 queued, 0 too much queued. |
+| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
 | `pg_open(ptr, len) -> u64` | Lease a Postgres connection with `{"db": "<pool>"}`. Returns a handle, or 0 with why in `pg_read`. |
 | `pg_query(handle: u64, ptr, len) -> u32` | One statement, `{"db", "q", "p"}`, on a handle, or pooled with handle 0. Returns the answer's length. |
 | `pg_close(handle: u64) -> u32` | Done with a handle. It rolls back, releases its locks, and goes back. |
-| `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*` or `call`, at most `cap` bytes. Returns how many. |
+| `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*`, `call`, or `fetch`, at most `cap` bytes. Returns how many. |
 
 `env.abort` crashes the cell, as does a trap.
 
@@ -99,11 +100,14 @@ instance takes many requests at once.
 - `respond(req: u64, ptr, len) -> u32` answers request `req`, now or
   later. Work may go on after it.
 - `timer_async(req, ms)`, `pg_open_async(req, ptr, len)`,
-  `pg_query_async(req, handle, ptr, len)`, and `call_async(req, ptr, len)`
+  `pg_query_async(req, handle, ptr, len)`, `call_async(req, ptr, len)`,
+  and `fetch_async(req, ptr, len)`
   each return a ticket at once, 0 for an unknown request. Timers max out
   at 30 s.
 - `on_event(ticket: u64, len)` says a ticket's wait is done.
   `ev_read(ptr, cap)` reads its data.
+- `cancel_async(req, ticket)` says nobody waits for a ticket any more, so
+  its place is free.
 - `pg_close_async(req, handle)` and `send_async(req, ptr, len)` don't wait.
 
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a

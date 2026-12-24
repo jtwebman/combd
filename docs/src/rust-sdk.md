@@ -135,6 +135,17 @@ own transaction, and its connection isn't reset after it. See
 This holds up the cell until the answer is in. In an async handler, use
 [`task::pg`](#async-handlers-task).
 
+## `fetch`
+
+An HTTP request to a host in the process's `fetch` list:
+
+```rust
+let page = Fetch::get("https://example.com/").send()?;
+```
+
+In an async handler, `.wait().await?`. See
+[HTTP requests to the outside](fetch.md).
+
 ## `alarm`
 
 ```rust
@@ -262,9 +273,9 @@ What to know:
 - A request gets 30 s to answer and 60 s in all, spawned work included.
   After the answer it's kept only while something it asked for is on its
   way.
-- A wait you drop, like the loser of a race with a `sleep`, still runs its
-  course in the host. The request counts toward `max_concurrent` until
-  then, so keep such a `sleep` short.
+- A wait you drop, like the loser of a race with a `sleep`, is cancelled
+  and holds nothing up. What was already asked of a database, a process, or
+  another service may still happen there.
 - A statement or a message over 1 MB is an error. So is more than 16 MB of
   them started in one go.
 

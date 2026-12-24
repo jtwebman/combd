@@ -26,6 +26,7 @@
 
 pub use serde_json::{json, Value};
 
+pub mod fetch;
 pub mod stream;
 pub mod task;
 pub mod ws;
@@ -184,6 +185,7 @@ mod host {
         pub fn alarm_get() -> i64;
         pub fn tick_every(ms: u64);
         pub fn call(ptr: *const u8, len: u32) -> u32;
+        pub fn fetch(ptr: *const u8, len: u32) -> u32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn pg_read(ptr: *mut u8, cap: u32) -> u32;
         pub fn pg_query(handle: u64, ptr: *const u8, len: u32) -> u32;

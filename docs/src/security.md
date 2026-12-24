@@ -51,6 +51,19 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
 - Slow clients time out with `COMBD_READ_TIMEOUT_MS`, and sizes are
   capped ([Overload](overload.md#limits-per-request)).
 
+## Requests to the outside
+
+- A cell has no sockets. The node makes its HTTP requests, only to hosts in
+  the process's `fetch` list, which is empty by default.
+- Private addresses, the machine itself, and cloud metadata services are
+  refused, under `*` too, unless both the app and the node's owner name the
+  network. That's checked after DNS, on the address connected to, and on
+  every redirect.
+- Certificates are always checked. Keys in headers don't follow a redirect
+  to another origin.
+- Requests, bytes, and time are capped per app and per node
+  ([Limits](fetch.md#limits)).
+
 ## Admin tokens
 
 - Tokens are stored as SHA-256 hashes, never as themselves, and compared

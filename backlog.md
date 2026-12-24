@@ -44,9 +44,7 @@ its own.
   push, doesn't.
 
 1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Left for later: an event module (`cell_async!`) can't stream yet.
-2. **Outbound HTTP.** The node makes the call and the cell sleeps, as with Postgres. The manifest lists allowed hosts; private, loopback, and metadata addresses are refused after DNS and on every redirect. Caps on time, size, concurrency, and rate. `fetch` in the SDK.
-   - **Many requests in one cell, in the SDK.** HTTP workers can already do this (event cells: one instance, 32 requests by default, each yielding while it waits), but only through the low-level calls. Wrap it as `async` handlers, with `fetch`, Postgres, Redis, timers, and `call` all awaitable.
-   - **`*` in the allow list** lets an app call any host on the internet, for apps that shouldn't be locked down (`*.example.com` works too). Private addresses and cloud metadata stay closed under `*`: those are the machine's and its neighbors', not the internet. An app that needs one names it, as `10.0.0.5` or `10.0.0.0/8`, and the node's owner has to allow it.
+2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up). Its fuzzer (`fetch_fuzz`, in the full `check.sh`) has not been run yet.
 3. **Redis pool.** A `combd:redis` module set up like `combd:postgres`: the node holds the connections and password, the cell sleeps, `max` counts for the whole fleet, and the same address rules apply. Single commands, pipelines, `MULTI`, and Lua `EVAL`, with binary values and TLS (`rediss://`). Caps on time and answer size.
    - Commands that change a shared connection (`SELECT`, `WATCH`, blocking reads) need a leased one, as in a Postgres session. Admin commands are refused.
    - A command that times out may still have run, so combd never retries a write by itself.

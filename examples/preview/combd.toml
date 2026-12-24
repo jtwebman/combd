@@ -1,0 +1,16 @@
+# Link previews: a page's title, for any link someone pastes.
+[app]
+name = "preview"
+# Locally, browsers (and curl) send preview.localhost to 127.0.0.1.
+domains = ["preview.localhost"]
+
+[modules.preview]
+engine = "interpreted"
+
+[http.web]
+module = "preview"
+routes = ["/api/*"]
+max_concurrent = 100
+# Any host on the internet. Not the node's own network, nor a cloud's
+# metadata service: `*` never opens those, so a pasted link can't reach them.
+fetch = ["*"]

@@ -28,6 +28,7 @@ mod catsim;
 mod deploy;
 mod dev;
 mod engine;
+mod fetch;
 mod fleet;
 mod host;
 mod own;
@@ -2609,6 +2610,8 @@ mod tests {
 
     fn cfg(data: &std::path::Path, threads: usize) -> http::Config {
         http::Config {
+            // The tests' servers are on this machine.
+            fetch: Arc::new(fetch::Fetcher::new("127.0.0.0/8", fetch::Limits::default())),
             threads,
             data: data.to_path_buf(),
             idle: Duration::from_secs(60),
