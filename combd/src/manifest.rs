@@ -32,7 +32,15 @@
 //! connection.timeout_ms = 3000
 //! max = "$PG_MAX"
 //! callers = ["api", "cart"]
+//!
+//! [env.staging]                               # deployed as shop@staging
+//! domains = ["staging.shop.example.com"]
+//! vars = { LOG_LEVEL = "debug", PG_MAX = 2, REGION = "us" }
 //! ```
+//!
+//! An environment (`[env.<name>]`) is an app of its own to the rest of
+//! combd, named `<app>@<name>`: so its objects, vars, secrets, pools,
+//! versions, and tokens' scopes are apart because any two apps' are.
 //!
 //! Types: `string` (with an optional `pattern`), `int` (i64), `float` (f64),
 //! `bool`, `datetime` (RFC 3339, offset required), `url`, and `enum`. `int`
@@ -78,6 +86,7 @@ enum Side {
 
 #[derive(Debug)]
 pub struct Manifest {
+    /// `shop`, or for an environment `shop@staging`.
     pub app: String,
     /// The hosts its routes answer on. With more than one app on a node,
     /// every app names its own, and no two share one.
@@ -317,12 +326,18 @@ fn untoml(v: Json) -> Json {
     }
 }
 
-/// Read and check the manifest in `dir` (`None`: there isn't one). The
-/// app's own kinds are its modules: `modules/<kind>.wasm`.
+#[cfg(test)]
 pub fn load(dir: &Path) -> Result<Option<Manifest>, String> {
+    load_env(dir, None)
+}
+
+/// Read and check the manifest in `dir` (`None`: there isn't one), as its
+/// environment `env` (`None`: the default one). The app's own kinds are its
+/// modules: `modules/<kind>.wasm`.
+pub fn load_env(dir: &Path, env: Option<&str>) -> Result<Option<Manifest>, String> {
     let Some((file, tree)) = read_one(dir, "combd")? else { return Ok(None) };
     let has_module = |k: &str| module_path(dir, k).is_file();
-    from_tree(&tree, &has_module).map(Some).map_err(|errs| format!("{file}:\n  {}", errs.join("\n  ")))
+    in_env(&tree, env, &has_module).map(Some).map_err(|errs| format!("{file}:\n  {}", errs.join("\n  ")))
 }
 
 pub fn module_path(dir: &Path, kind: &str) -> std::path::PathBuf {
@@ -353,6 +368,142 @@ pub fn load_dev(dir: &Path) -> Result<EnvValues, String> {
         }
     }
     Ok(env)
+}
+
+/// The manifest as one of its environments. All of them are checked,
+/// whichever is asked for: a mistake in one is found before its deploy.
+fn in_env(tree: &Json, env: Option<&str>, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest, Vec<String>> {
+    let mut app = tree.clone();
+    let envs = match app.as_object_mut().and_then(|t| t.remove("env")) {
+        None => Map::new(),
+        Some(Json::Object(m)) => m,
+        Some(_) => return Err(vec!["env: want a table per environment, like [env.staging]".into()]),
+    };
+    // Each is a whole check of the manifest: so many, or a small bundle
+    // could keep a node busy.
+    if envs.len() > MAX_ENVS {
+        return Err(vec![format!("env: {} environments: at most {MAX_ENVS}", envs.len())]);
+    }
+    let base = from_tree(&app, has_module);
+    let mut errs = base.as_ref().err().cloned().unwrap_or_default();
+    let mut found = None;
+    let mut taken: BTreeMap<String, String> = base.iter().flat_map(|m| &m.domains).map(|d| (d.clone(), "the default environment".into())).collect();
+    for (name, over) in &envs {
+        match environment(&app, base.as_ref().ok(), name, over, has_module) {
+            Ok(m) => {
+                for d in &m.domains {
+                    if let Some(other) = taken.insert(d.clone(), format!("env.{name}")) {
+                        errs.push(format!("env.{name}.domains: {d} is {other}'s: each environment has its own"));
+                    }
+                }
+                if env == Some(name) {
+                    found = Some(m);
+                }
+            }
+            // What's wrong with the app itself is said once.
+            Err(e) => errs.extend(e.into_iter().filter(|e| !base.as_ref().is_err_and(|b| b.contains(e))).map(|e| format!("env.{name}: {}", e.replace("app.domains", "its domains")))),
+        }
+    }
+    if let Some(e) = env.filter(|e| !envs.contains_key(*e)) {
+        let has = envs.keys().cloned().collect::<Vec<_>>().join(", ");
+        errs.push(format!("no environment {e:?} (it has {})", if has.is_empty() { "none: add [env.<name>]" } else { &has }));
+    }
+    match base {
+        Ok(m) if errs.is_empty() => Ok(found.unwrap_or(m)),
+        _ => Err(errs),
+    }
+}
+
+/// `[env.<name>]` over the app: the same code and processes, with what it
+/// says changed. What points at the outside world is never inherited, or a
+/// staging that forgot one would quietly use production's: the domains,
+/// the vars' defaults, and a pool's `url` written out. (Secrets can't be:
+/// each environment's are its own, by the same names.)
+fn environment(app: &Json, base: Option<&Manifest>, name: &str, over: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest, Vec<String>> {
+    let Some(over) = over.as_object() else { return Err(vec!["want a table".into()]) };
+    let mut errs = vec![];
+    if !env_ident(name) {
+        errs.push(format!("{name:?}: name it with lowercase letters, digits, - and _ (at most {MAX_ENV})"));
+    }
+    let mut tree = app.clone();
+    if let Some(a) = tree.get_mut("app").and_then(Json::as_object_mut) {
+        match over.get("domains") {
+            Some(d) if d.as_array().is_none_or(|d| !d.is_empty()) => a.insert("domains".into(), d.clone()),
+            _ => {
+                errs.push("domains: required: it doesn't inherit [app]'s".into());
+                a.remove("domains")
+            }
+        };
+    }
+    for (k, v) in over {
+        match (k.as_str(), v) {
+            ("domains", _) | ("vars", Json::Object(_)) => {}
+            ("secrets", _) => errs.push("secrets: an environment has the app's [secrets], with values of its own: set them with combd secret put".into()),
+            (ty, Json::Object(procs)) if TYPES.contains(&ty) => {
+                for (n, p) in procs {
+                    let Some(to) = tree.get_mut(ty).and_then(|t| t.get_mut(n)).filter(|t| t.is_object() && p.is_object()) else {
+                        errs.push(format!("{ty}.{n}: want a table that changes the app's [{ty}.{n}]"));
+                        continue;
+                    };
+                    // Flat, so `connection.timeout_ms` changes one setting.
+                    let mut flat = BTreeMap::new();
+                    flatten("", to, &mut flat);
+                    flatten("", p, &mut flat);
+                    *to = Json::Object(flat.into_iter().collect());
+                }
+            }
+            ("vars", _) => errs.push("vars: want a table".into()),
+            (k, _) => errs.push(format!("{k}: not something an environment changes (domains, vars, {})", TYPES.join(", "))),
+        }
+    }
+    for (n, p) in tree.get("pool").and_then(Json::as_object).into_iter().flatten() {
+        let own = over.get("pool").and_then(|t| t.get(n)).is_some_and(|p| p.get("url").is_some());
+        if !own && p.get("url").is_some_and(|u| u.is_string() && reference(u).is_none()) {
+            errs.push(format!("pool.{n}.url: written out in the app's [pool.{n}], and not inherited: say this environment's in [env.{name}.pool.{n}], or make it a secret"));
+        }
+    }
+    let mut vars = base.map(|b| b.vars.clone()).unwrap_or_default();
+    for s in vars.values_mut() {
+        s.default = None;
+    }
+    for (k, v) in over.get("vars").and_then(Json::as_object).filter(|_| base.is_some()).into_iter().flatten() {
+        match vars.get_mut(k) {
+            None => errs.push(format!("vars.{k}: not declared in the app's [vars]")),
+            Some(s) => match check_value(s, v) {
+                Ok(()) => (s.default, s.optional) = (Some(v.clone()), false),
+                Err(e) => errs.push(format!("vars.{k}: {e}")),
+            },
+        }
+    }
+    match from_tree(&tree, has_module) {
+        Ok(m) if errs.is_empty() => Ok(Manifest { app: format!("{}@{name}", m.app), vars, ..m }),
+        r => {
+            errs.extend(r.err().into_iter().flatten());
+            Err(errs)
+        }
+    }
+}
+
+/// The longest environment name: with its app's, it goes in file names.
+const MAX_ENV: usize = 32;
+const MAX_ENVS: usize = 64;
+
+pub fn env_ident(s: &str) -> bool {
+    ident(s) && s.len() <= MAX_ENV
+}
+
+/// An app's name as the fleet knows it: `shop`, or `shop@staging`. Neither
+/// half can have an `@`, so no app can take an environment's name.
+pub fn app_ident(s: &str) -> bool {
+    match s.split_once('@') {
+        Some((app, env)) => ident(app) && env_ident(env),
+        None => ident(s),
+    }
+}
+
+/// The environment in an app's name, if it isn't the default one.
+pub fn env_of(app: &str) -> Option<&str> {
+    app.split_once('@').map(|(_, env)| env)
 }
 
 fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest, Vec<String>> {
@@ -643,7 +794,7 @@ fn shape(r: &Route) -> String {
     format!("{}/{}", r.host.as_deref().unwrap_or(""), segs.join("/"))
 }
 
-fn ident(s: &str) -> bool {
+pub fn ident(s: &str) -> bool {
     !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
@@ -1014,7 +1165,10 @@ impl Manifest {
                     Some(d) => {
                         values.insert(k, d.clone());
                     }
-                    None if !s.optional => errs.push(format!("{k}: required, and this environment doesn't set it")),
+                    None if !s.optional => errs.push(match env_of(&self.app) {
+                        None => format!("{k}: required, and this environment doesn't set it"),
+                        Some(e) => format!("{k}: required, and {e} doesn't set it (it doesn't inherit [vars]'s defaults): put it in [env.{e}.vars], or set it with combd vars"),
+                    }),
                     None => {}
                 }
             }
@@ -1029,7 +1183,10 @@ impl Manifest {
                     // Never show a secret's value.
                     Err(_) => errs.push(format!("{k} (secret {name:?}): its value isn't a valid {}", ty_name(&s.ty))),
                 },
-                None if !s.optional => errs.push(format!("{k}: required, and this environment has no secret {name:?}")),
+                None if !s.optional => errs.push(match env_of(&self.app) {
+                    None => format!("{k}: required, and this environment has no secret {name:?}"),
+                    Some(e) => format!("{k}: required, and {e} has no secret {name:?} (each environment has its own): combd secret put <org>/{} {name} <url>", self.app),
+                }),
                 None => {}
             }
         }
@@ -1195,14 +1352,18 @@ pool:
     fn mangled_manifests_never_panic() {
         let e = env(&[("REGION", "us-east".into()), ("PG_MAX", 100.into())], &[("pg-url", "postgres://db/x")]);
         let mut rng = crate::sim::Rng::new(17);
+        let with_env = format!("{TOML}[env.staging]\ndomains = [\"shop.example.com\"]\nvars = {{ PG_MAX = 2, LOG_LEVEL = \"debug\", STARTS = 2026-10-15T08:00:00Z }}\n[env.staging.pool.main]\nconnection.retries = 1\n");
+        in_env(&tree_of("toml", &with_env).unwrap(), Some("staging"), &|_| true).unwrap();
         for i in 0..30_000 {
-            let (k, text) = [("toml", TOML), ("yaml", YAML), ("json", JSON)][i % 3];
+            let (k, text) = [("toml", TOML), ("yaml", YAML), ("json", JSON), ("toml", with_env.as_str())][i % 4];
             let b = crate::sim::mangle(&mut rng, text.as_bytes());
             let text = String::from_utf8_lossy(&b).into_owned();
             std::panic::catch_unwind(|| {
                 if let Ok(tree) = tree_of(k, &text) {
-                    if let Ok(m) = from_tree(&tree, &|_| true) {
-                        let _ = m.resolve(&e);
+                    for env in [None, Some("staging")] {
+                        if let Ok(m) = in_env(&tree, env, &|_| true) {
+                            let _ = m.resolve(&e);
+                        }
                     }
                 }
             })

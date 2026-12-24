@@ -914,6 +914,7 @@ const HELP: &str = "combd: Durable Objects on your own machines.
 An app:
   combd new <name>               a new app in ./<name> (Rust; combd.toml says what runs)
   combd dev [dir] [port]         build it and serve it here (default ., 8080)
+                                 (--env <name>: as an environment, [env.<name>] in combd.toml)
   combd build [dir]              build it: its crate for wasm32, into modules/
 
 A node, or a fleet (see examples/arena/cloud for a whole one):
@@ -926,6 +927,7 @@ Deploying (to a node's admin port, with COMBD_TOKEN):
   combd deploy <dir> <org> <url>            combd status <org/app> <url>
   combd rollback <org/app> <version> <url>  combd remove <org/app> <url>
   combd vars <org/app> <url> [name=value]   combd secret put|rm <org/app> <name> <url>
+  Each takes --env <name>: that environment of the app, and no other (<org/app@name> says the same)
 
 Keys and certificates:
   combd master-key <file>   combd builder-key <file>   combd admin-token <scope>...
@@ -934,6 +936,35 @@ Keys and certificates:
 combd version    combd also has its own benchmarks, simulators and fuzzers.
 ";
 
+/// `--env <name>` (or `--env=<name>`), taken out of the words of a command
+/// that's about an app. A name that can't be one is refused, never passed
+/// over: with `--env $ENV` and no ENV, a deploy meant for staging would go
+/// to production.
+fn take_env<'a>(args: &[&'a str]) -> Result<(Vec<&'a str>, Option<&'a str>), String> {
+    let (mut words, mut env) = (vec![], None);
+    if !args.first().is_some_and(|c| ["dev", "deploy", "status", "rollback", "remove", "vars", "secret"].contains(c)) {
+        return Ok((args.to_vec(), None));
+    }
+    let mut it = args.iter().copied();
+    while let Some(a) = it.next() {
+        let e = match a.strip_prefix("--env") {
+            Some("") => it.next().unwrap_or(""),
+            Some(e) if e.starts_with('=') => &e[1..],
+            _ => {
+                words.push(a);
+                continue;
+            }
+        };
+        if !manifest::env_ident(e) {
+            return Err(format!("--env {e:?}: want an environment's name, like staging"));
+        }
+        if env.replace(e).is_some() {
+            return Err("--env twice".into());
+        }
+    }
+    Ok((words, env))
+}
+
 fn main_with(args: &[&str]) {
     let done = |r: Result<(), String>| {
         if let Err(e) = r {
@@ -941,6 +972,12 @@ fn main_with(args: &[&str]) {
             std::process::exit(1);
         }
     };
+    let (args, env) = take_env(args).unwrap_or_else(|e| {
+        eprintln!("combd: {e}");
+        std::process::exit(2)
+    });
+    // The app a command is about: `acme/shop`, or `acme/shop@staging`.
+    let of = |app: &str| env.map_or(app.to_string(), |e| format!("{app}@{e}"));
     match args[..] {
         [] | ["help"] | ["-h"] | ["--help"] => print!("{HELP}"),
         ["version"] | ["--version"] | ["-V"] => match option_env!("COMBD_VERSION") {
@@ -958,7 +995,7 @@ fn main_with(args: &[&str]) {
             });
             done(dev::build(dir));
             println!("serving {} on http://127.0.0.1:{port}", dir.display());
-            http::serve_app(&interp::Interp { max_pages: 16384 }, dir, port);
+            http::serve_app(&interp::Interp { max_pages: 16384 }, dir, env, port);
         }
         ["all"] => {
             for test in ["compute", "startup", "crash", "density", "fairness"] {
@@ -1362,20 +1399,21 @@ fn main_with(args: &[&str]) {
         // with its own CA, COMBD_ADMIN_CA (its ca.pem) and COMBD_ADMIN_NAME.
         ["deploy", dir, org, url] => cli(url, |call| {
             let dir = std::path::Path::new(dir);
-            let m = manifest::load(dir)?.ok_or("no manifest in that folder")?;
+            let m = manifest::load_env(dir, env)?.ok_or("no manifest in that folder")?;
             let b = deploy::bundle(dir)?;
+            eprintln!("combd     deploying {org}/{}", m.app);
             call("PUT", &format!("/v1/apps/{org}/{}", m.app), &b)
         }),
-        ["status", app, url] => cli(url, |call| call("GET", &format!("/v1/apps/{app}"), b"")),
-        ["rollback", app, version, url] => cli(url, |call| call("POST", &format!("/v1/apps/{app}/rollback"), serde_json::json!({ "version": version }).to_string().as_bytes())),
-        ["remove", app, url] => cli(url, |call| call("DELETE", &format!("/v1/apps/{app}"), b"")),
+        ["status", app, url] => cli(url, |call| call("GET", &format!("/v1/apps/{}", of(app)), b"")),
+        ["rollback", app, version, url] => cli(url, |call| call("POST", &format!("/v1/apps/{}/rollback", of(app)), serde_json::json!({ "version": version }).to_string().as_bytes())),
+        ["remove", app, url] => cli(url, |call| call("DELETE", &format!("/v1/apps/{}", of(app)), b"")),
         ["vars", app, url, ref sets @ ..] => cli(url, |call| {
             let mut m = serde_json::Map::new();
             for kv in sets.iter() {
                 let (k, v) = kv.split_once('=').ok_or(format!("{kv}: want NAME=value (NAME= to unset)"))?;
                 m.insert(k.into(), if v.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(v.into()) });
             }
-            call("PUT", &format!("/v1/apps/{app}/vars"), serde_json::Value::Object(m).to_string().as_bytes())
+            call("PUT", &format!("/v1/apps/{}/vars", of(app)), serde_json::Value::Object(m).to_string().as_bytes())
         }),
         // Secrets: the value from stdin (never the command line, which
         // other users and shell history can see).
@@ -1383,9 +1421,9 @@ fn main_with(args: &[&str]) {
             let mut v = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut v).map_err(|e| e.to_string())?;
             let v = v.strip_suffix('\n').unwrap_or(&v);
-            call("PUT", &format!("/v1/apps/{app}/secrets/{name}"), v.as_bytes())
+            call("PUT", &format!("/v1/apps/{}/secrets/{name}", of(app)), v.as_bytes())
         }),
-        ["secret", "rm", app, name, url] => cli(url, |call| call("DELETE", &format!("/v1/apps/{app}/secrets/{name}"), b"")),
+        ["secret", "rm", app, name, url] => cli(url, |call| call("DELETE", &format!("/v1/apps/{}/secrets/{name}", of(app)), b"")),
         // A new master key for a fleet's secrets (every node gets a copy).
         ["master-key", file] => {
             if let Err(e) = secrets::new_master(std::path::Path::new(file)) {
@@ -1410,11 +1448,11 @@ fn main_with(args: &[&str]) {
         ["serve-app", engine, dir, port] => {
             let (dir, port) = (std::path::Path::new(dir), port.parse().unwrap());
             match engine {
-                "interp" => http::serve_app(&interp::Interp { max_pages: 16384 }, dir, port),
+                "interp" => http::serve_app(&interp::Interp { max_pages: 16384 }, dir, None, port),
                 #[cfg(feature = "aot-lite")]
-                "aot" => http::serve_app(&aot::Aot, dir, port),
+                "aot" => http::serve_app(&aot::Aot, dir, None, port),
                 #[cfg(feature = "aot-lite")]
-                "both" => http::serve_app(&both(), dir, port),
+                "both" => http::serve_app(&both(), dir, None, port),
                 _ => panic!("unknown engine (interp, aot, both)"),
             }
         }
@@ -1459,6 +1497,7 @@ mod tests {
     mod events;
     mod cpu;
     mod edge;
+    mod env;
     mod streams;
     use super::*;
     use std::collections::HashMap;

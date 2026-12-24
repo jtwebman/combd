@@ -8,6 +8,7 @@ combd: Durable Objects on your own machines.
 An app:
   combd new <name>               a new app in ./<name> (Rust; combd.toml says what runs)
   combd dev [dir] [port]         build it and serve it here (default ., 8080)
+                                 (--env <name>: as an environment, [env.<name>] in combd.toml)
   combd build [dir]              build it: its crate for wasm32, into modules/
 
 A node, or a fleet (see examples/arena/cloud for a whole one):
@@ -20,6 +21,7 @@ Deploying (to a node's admin port, with COMBD_TOKEN):
   combd deploy <dir> <org> <url>            combd status <org/app> <url>
   combd rollback <org/app> <version> <url>  combd remove <org/app> <url>
   combd vars <org/app> <url> [name=value]   combd secret put|rm <org/app> <name> <url>
+  Each takes --env <name>: that environment of the app, and no other (<org/app@name> says the same)
 
 Keys and certificates:
   combd master-key <file>   combd builder-key <file>   combd admin-token <scope>...
@@ -55,7 +57,9 @@ default `.`, and copies the result to `modules/<package>.wasm`.
 
 Builds the app, then serves it interpreted on `port`, default 8080. Data
 goes in `./data`, or `COMBD_DATA`. Vars and secrets come from
-`combd.dev.toml`. It doesn't rebuild on its own.
+`combd.dev.toml`. It doesn't rebuild on its own. With `--env staging`, it
+runs the app as that [environment](apps.md#environments), on its domains and
+with objects of its own, and still with `combd.dev.toml`'s values.
 
 ## A node
 
@@ -119,6 +123,9 @@ answer. See [Deploying](deploying.md).
 | `combd vars <org/app> <url> [NAME=value]...` | Set vars. `NAME=` unsets. |
 | `combd secret put <org/app> <name> <url>` | Set a secret, its value from stdin. |
 | `combd secret rm <org/app> <name> <url>` | Delete a secret. |
+
+Each takes `--env <name>`, anywhere after the command, for one of the app's
+[environments](deploying.md#environments).
 
 ## Keys and certificates
 

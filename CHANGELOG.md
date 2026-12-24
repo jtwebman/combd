@@ -69,6 +69,16 @@
   loops keep serving. A line with a limit (`queue`), turns between
   organizations, a hard time limit (`run_ms`), and a job whose client hangs
   up is stopped. `examples/render`.
+- Environments (`[env.staging]`, and `--env staging` on `combd deploy` and
+  the rest): one manifest, and for each environment its own domains, vars,
+  secrets, objects, pools, versions, and token scopes. It's an app of its
+  own to combd, `shop@staging`. Domains, vars' defaults, secrets, and pool
+  URLs written out are never inherited, and a deploy that lacks one says
+  which. The default environment keeps its name and data. Update every node
+  first.
+- Fixed: an object whose app wasn't on a node (not loaded yet, or taken
+  down with an alarm set) could be run there by another app's code. It's a
+  503 to try again now, and the alarm waits.
 
 ## 0.1.0 (2026-12-23)
 

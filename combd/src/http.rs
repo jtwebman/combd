@@ -845,9 +845,10 @@ pub fn serve<E: Engine>(eng: &E, wasm: &[u8], port: u16) {
 }
 
 /// The app in `dir`: its manifest, resolved for the local `dev` environment,
-/// and its modules. Any mistake and nothing starts.
-pub fn serve_app<E: Engine>(eng: &E, dir: &std::path::Path, port: u16) {
-    serve_apps_in(eng, &[("local".into(), dir.to_path_buf())], port)
+/// and its modules. `env`: as that environment of its manifest. Any mistake
+/// and nothing starts.
+pub fn serve_app<E: Engine>(eng: &E, dir: &std::path::Path, env: Option<&str>, port: u16) {
+    serve_apps_in(eng, &[("local".into(), dir.to_path_buf())], env, port)
 }
 
 /// Every app under `root`, laid out as `<org>/<app>/` (the org is the
@@ -864,11 +865,11 @@ pub fn serve_apps<E: Engine>(eng: &E, root: &std::path::Path, port: u16) {
             apps.push((org.file_name().unwrap().to_string_lossy().into_owned(), app));
         }
     }
-    serve_apps_in(eng, &apps, port)
+    serve_apps_in(eng, &apps, None, port)
 }
 
-fn serve_apps_in<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)], port: u16) {
-    match load_apps_dirs(apps) {
+fn serve_apps_in<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)], env: Option<&str>, port: u16) {
+    match load_apps_dirs(apps, env) {
         Ok((app, pg)) => {
             let cfg = Config { pg, ..Config::from_env() };
             let mut link = start_cells(eng, &cfg);
@@ -996,7 +997,7 @@ impl NodeApi<'_> {
         let Some(v) = crate::deploy::live(state, org, app) else { return Ok(None) };
         let dir = self.scratch.join(format!("m-{org}-{app}-{v}"));
         crate::deploy::unpack(&crate::deploy::get_version(self.s3, org, app, &v)?, &dir)?;
-        let m = crate::manifest::load(&dir);
+        let m = crate::manifest::load_env(&dir, crate::manifest::env_of(app));
         let _ = std::fs::remove_dir_all(&dir);
         m
     }
@@ -1170,10 +1171,7 @@ fn sync_apps(link: &cells::Link, builds: Option<&Builds>, s3: &crate::s3::S3, ca
     }
     let (mut errs, mut applied) = (vec![], !gone.is_empty());
     for c in &changes {
-        let one = c.env.as_ref().map_err(|e| e.clone()).and_then(|env| load_one(&c.dir, env)).and_then(|(m, r)| {
-            if m.app != c.app {
-                return Err(format!("its manifest says it's {:?}", m.app));
-            }
+        let one = c.env.as_ref().map_err(|e| e.clone()).and_then(|env| load_one(&c.dir, &c.app, env)).and_then(|(m, r)| {
             // Ask for every compiled module's build at once, for every kind
             // of node (a new combd needs them all; loading stops at the first).
             let compiled = compiled_wasms(&m, &c.dir)?;
@@ -1213,7 +1211,7 @@ pub fn builds_ready(s3: &crate::s3::S3, data: &std::path::Path) -> Result<bool, 
         let (changes, _) = crate::deploy::changes(&state, s3, &scratch, &crate::deploy::Known::new(), None)?;
         let mut wasms = vec![];
         for c in &changes {
-            let m = crate::manifest::load(&c.dir)?.ok_or(format!("{}/{}: no manifest", c.org, c.app))?;
+            let m = crate::manifest::load_env(&c.dir, crate::manifest::env_of(&c.app))?.ok_or(format!("{}/{}: no manifest", c.org, c.app))?;
             wasms.extend(compiled_wasms(&m, &c.dir)?);
         }
         Ok::<_, String>(wasms)
@@ -1227,11 +1225,21 @@ fn compiled_wasms(m: &crate::manifest::Manifest, dir: &std::path::Path) -> Resul
     m.modules.iter().filter(|(_, k)| **k == crate::engine::Kind::Compiled).map(|(n, _)| std::fs::read(crate::manifest::module_path(dir, n)).map_err(|e| format!("modules/{n}.wasm: {e}"))).collect()
 }
 
-/// An app's manifest in `dir`, resolved with `env`.
-fn load_one(dir: &std::path::Path, env: &crate::manifest::EnvValues) -> Result<(crate::manifest::Manifest, crate::manifest::Resolved), String> {
-    let m = crate::manifest::load(dir)?.ok_or("no manifest")?;
+/// App `app`'s manifest in `dir` (`shop@staging`: as that environment),
+/// resolved with `env`.
+fn load_one(dir: &std::path::Path, app: &str, env: &crate::manifest::EnvValues) -> Result<(crate::manifest::Manifest, crate::manifest::Resolved), String> {
+    let m = crate::manifest::load_env(dir, crate::manifest::env_of(app))?.ok_or("no manifest")?;
+    if m.app != app {
+        return Err(format!("its manifest says it's {:?}, not {app:?}", m.app));
+    }
     let r = m.resolve(env)?;
     Ok((m, r))
+}
+
+/// Every admin write checks the names it was given, not only deploys: they
+/// go into catalog and bucket keys.
+fn idents(org: &str, app: &str) -> Result<(), String> {
+    if crate::manifest::ident(org) && crate::manifest::app_ident(app) { Ok(()) } else { Err("org and app: lowercase letters, digits, - and _ (and for an environment, app@env)".into()) }
 }
 
 /// Deploy `bundle` as `<org>/<app>`: everything is checked first (it loads,
@@ -1239,16 +1247,6 @@ fn load_one(dir: &std::path::Path, env: &crate::manifest::EnvValues) -> Result<(
 /// its write checks the domains again, against the log's head, so two
 /// deploys on two nodes can never both claim one. Every node picks it up.
 #[allow(clippy::too_many_arguments)]
-/// An org's or app's name: they go into catalog and bucket keys.
-fn ident(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-}
-
-/// Every admin write checks the names it was given, not only deploys.
-fn idents(org: &str, app: &str) -> Result<(), String> {
-    if ident(org) && ident(app) { Ok(()) } else { Err("org and app: lowercase letters, digits, - and _".into()) }
-}
-
 pub fn deploy_bundle(link: &cells::Link, builds: Option<&Builds>, live: &Live, cat: &crate::catnode::CatNode, s3: &crate::s3::S3, scratch: &std::path::Path, master: Option<&crate::secrets::Key>, org: &str, app: &str, bundle: &[u8]) -> Result<Deployed, String> {
     idents(org, app)?;
     let v = crate::deploy::version_of(bundle);
@@ -1256,10 +1254,7 @@ pub fn deploy_bundle(link: &cells::Link, builds: Option<&Builds>, live: &Live, c
     crate::deploy::unpack(bundle, &dir)?;
     // `Ok(None)`: its compiled modules aren't all built yet.
     let checked = (|| {
-        let (m, r) = load_one(&dir, &crate::deploy::env(&cat.now().0, master, org, app)?)?;
-        if m.app != app {
-            return Err(format!("its manifest says it's {:?}, not {app:?}", m.app));
-        }
+        let (m, r) = load_one(&dir, app, &crate::deploy::env(&cat.now().0, master, org, app)?)?;
         // A compiled module goes live once it's built for every kind of node.
         let compiled = compiled_wasms(&m, &dir)?;
         if !compiled.is_empty() && !compiled_built(s3, &compiled)? {
@@ -1366,17 +1361,17 @@ pub fn load_app<E: Engine>(eng: &E, dir: &std::path::Path) -> Result<(App, Optio
 /// Checked here, as the cells would (`cells::check`).
 #[cfg(test)]
 pub fn load_apps<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)]) -> Result<(App, Option<crate::pg::PgCfg>), String> {
-    let (app, pg) = load_apps_dirs(apps)?;
+    let (app, pg) = load_apps_dirs(apps, None)?;
     crate::cells::check(eng, &crate::cells::Progs::new(), &app)?;
     Ok((app, pg))
 }
 
 /// ... unchecked: the cells check them (`cells::Link::check`).
-fn load_apps_dirs(apps: &[(String, std::path::PathBuf)]) -> Result<(App, Option<crate::pg::PgCfg>), String> {
+fn load_apps_dirs(apps: &[(String, std::path::PathBuf)], env: Option<&str>) -> Result<(App, Option<crate::pg::PgCfg>), String> {
     let mut loaded = vec![];
     for (org, dir) in apps {
         let at = format!("{org}/{}", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        let m = crate::manifest::load(dir).map_err(|e| format!("{at}: {e}"))?.ok_or(format!("{at}: no manifest (combd.toml, combd.yaml, or combd.json)"))?;
+        let m = crate::manifest::load_env(dir, env).map_err(|e| format!("{at}: {e}"))?.ok_or(format!("{at}: no manifest (combd.toml, combd.yaml, or combd.json)"))?;
         let r = m.resolve(&crate::manifest::load_dev(dir).map_err(|e| format!("{at}: {e}"))?).map_err(|e| format!("{at}: the dev environment:\n  {e}"))?;
         loaded.push((org.clone(), dir.clone(), m, r));
     }
@@ -3777,6 +3772,17 @@ impl Loop<'_> {
         // them. (The core's own runs never come now: it serves nothing
         // until the cells restore it.)
         if self.line.is_none() && !matches!(origin, Origin::Fleet(_)) {
+            return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
+        }
+        // An object of a process that isn't here (its app isn't loaded yet,
+        // or it was taken down, and one of its alarms came due): never run
+        // by another app's code. What's owed to one that's running goes on.
+        let running = matches!(origin, Origin::Fleet(_) | Origin::Tick) || matches!(req.method(), "WSMSG" | "WSBIN" | "WSCLOSE");
+        if !running && self.app.object_home(&name).is_none() {
+            // Another loop may have picked up a deploy before this one.
+            self.pick_up_app();
+        }
+        if !running && self.app.object_home(&name).is_none() {
             return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
         }
         if session_sock(&name).is_some() && self.app.procs.get(self.app.object_proc(&name)).is_some_and(|p| p.socket) {

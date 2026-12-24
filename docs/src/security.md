@@ -74,7 +74,8 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
 - Without TLS, the admin API listens on 127.0.0.1 only, so a token never
   crosses a network in the clear.
 - Scopes limit each token to orgs, apps, and actions
-  ([Deploying](deploying.md#admin-tokens)).
+  ([Deploying](deploying.md#admin-tokens)). A token for an app doesn't
+  reach its other environments, and one can be for a single environment.
 - The panel holds nothing. It asks with the token you give it, and builds
   the page with `textContent`.
 
@@ -88,7 +89,8 @@ an app's instances as they start.
   combd refuses a `COMBD_MASTER_KEY_FILE` others may read.
 - Each secret is sealed by its app's data key with AES-256-GCM, with the
   app and the secret's name bound in. A sealed value copied to another
-  name or app won't open.
+  name or app won't open. An app's environments count as apps here: each
+  has a data key and values of its own.
 - The bucket, and every node's copy of the catalog on disk, hold only
   sealed values.
 - Secrets are write-only. Values come in on stdin, never the command
