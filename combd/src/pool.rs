@@ -46,6 +46,9 @@ pub enum Out {
 enum St {
     Starting,
     Busy,
+    /// Its node's for as long as it likes (a source reads on it): never free,
+    /// and never asked back.
+    Held,
     /// Released, and cleaning up: free in a moment.
     Resetting,
     Free,
@@ -129,6 +132,13 @@ impl Core {
         }
     }
 
+    /// A member is a source's from now on, until it's `gone`.
+    pub fn held(&mut self, member: u64) {
+        if let Some(m) = self.members.get_mut(&member).filter(|m| m.st == St::Busy) {
+            m.st = St::Held;
+        }
+    }
+
     /// A member was released and is resetting. It'll be free soon, so an
     /// ask waits for it rather than starting another (a reset is much
     /// cheaper than a connect).
@@ -167,6 +177,13 @@ impl Core {
 
     pub fn gone(&mut self, now: u64, member: u64) -> Vec<Out> {
         self.members.remove(&member);
+        self.pump(now)
+    }
+
+    /// A node is dead, or cut off: its members don't count any more. (If it
+    /// comes back with them, its report has them stopped.)
+    pub fn lost(&mut self, now: u64, node: Node) -> Vec<Out> {
+        self.members.retain(|_, m| m.node != node);
         self.pump(now)
     }
 
@@ -304,6 +321,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_nodes_members_make_room() {
+        let mut p = Core::new(CFG);
+        p.ask(0, 1, 7, vec![]);
+        p.started(0, 1, true, false);
+        p.held(1);
+        p.ask(0, 2, 7, vec![]);
+        p.started(0, 2, true, false);
+        assert_eq!(p.ask(1, 3, 0, vec![]), vec![Out::Recall { member: 2 }]);
+        assert_eq!(p.lost(2, 7), vec![Out::Start { ask: 3, member: 3, node: 0 }]);
+        // It was only cut off: what it has goes.
+        assert_eq!(p.report(3, 7, &[(1, true), (2, true)]), vec![Out::Stop { member: 1 }, Out::Stop { member: 2 }]);
+        assert_eq!(p.live(), 1);
+    }
+
+    #[test]
     fn idle_members_stop_and_unknown_ones_are_told_to() {
         let mut p = Core::new(CFG);
         p.ask(0, 1, 0, vec![]);
@@ -349,6 +381,30 @@ mod tests {
         p.cancel(4);
         p.cancel(6);
         assert_eq!(p.free(3, 1), vec![Out::Grant { ask: 5, member: 1 }]);
+    }
+
+    /// One that a source holds isn't asked back, nor waited for: an ask that
+    /// did would fail, with room for another member.
+    #[test]
+    fn a_held_member_is_out_of_the_way() {
+        let mut p = Core::new(Cfg { max: 2, ..CFG });
+        p.ask(0, 1, 10, vec![]);
+        p.started(0, 1, true, false);
+        p.ask(0, 2, 20, vec![]);
+        p.started(0, 2, true, false);
+        // Asked back just before its node says it's held.
+        assert_eq!(p.ask(1, 3, 30, vec![(10, 1), (20, 5)]), vec![Out::Recall { member: 1 }]);
+        p.held(1);
+        assert_eq!(p.tick(2), vec![Out::Recall { member: 2 }], "the other one, then");
+        assert_eq!(p.free(3, 2), vec![Out::Grant { ask: 3, member: 2 }]);
+        // It counts: two is the most.
+        assert!(p.report(5000, 10, &[(1, true)]).is_empty());
+        assert_eq!(p.ask(5000, 4, 10, vec![]), vec![Out::Recall { member: 2 }]);
+        // Once it's gone there's room.
+        assert_eq!(p.gone(5001, 2), vec![Out::Start { ask: 4, member: 3, node: 10 }]);
+        p.started(5002, 3, true, false);
+        assert_eq!(p.gone(5003, 1), vec![]);
+        assert_eq!(p.live(), 1);
     }
 
     #[test]

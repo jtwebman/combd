@@ -45,11 +45,11 @@ fn a_queue_through_a_node() {
     assert_eq!(call(port, "DELETE", json!(null)).0, 405);
 }
 
-/// The methods that say "a schedule" and "a queue" are the host's alone.
+/// The methods that say "a schedule", "a queue", and "a source" are the host's alone.
 #[test]
 fn nobody_else_can_send_a_batch_or_a_schedule() {
     let (port, _keep) = app("guest-sdk", "guest", Some(&manifest()));
-    for m in ["QUEUE", "CRON"] {
+    for m in ["QUEUE", "CRON", "SOURCE"] {
         let r = post(port, "/call", json!({ "to": "object", "id": "x", "method": m, "path": "/" })).1;
         assert!(r["error"].as_str().unwrap_or("").contains("method"), "{r}");
         assert_ne!(http(port, m, "/hits", "").0, 200);

@@ -39,6 +39,7 @@ mod own;
 mod s3;
 mod statics;
 mod secrets;
+mod source;
 mod sim;
 mod store;
 mod stream;
@@ -1504,6 +1505,7 @@ mod tests {
     mod edge;
     mod jobs;
     mod queue;
+    mod sources;
     mod env;
     mod streams;
     use super::*;
@@ -5863,6 +5865,27 @@ callers = ["api"]
         let count = std::sync::Mutex::new(sampler.join().unwrap());
         // Members of the old manager go; at most `max` stay.
         assert!(eventually(10_000, || count.lock().unwrap()() <= 2), "{} connections left", count.lock().unwrap()());
+        for s in &stops {
+            s.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A node dies with the pool's only connection. It isn't the manager, so
+    /// nobody takes the pool over: the manager has to give up on it.
+    #[test]
+    fn a_dead_nodes_connections_are_the_pools_again() {
+        let Some(PgFleet { nodes, stops, pg_url, tag, _dirs }) = pg_fleet(1) else { return };
+        let q = |n: usize| pg_q(nodes[n], "SELECT 1", serde_json::json!([]));
+        let c = std::sync::Mutex::new(postgres::Client::connect(&pg_url, postgres::NoTls).unwrap());
+        let open = || c.lock().unwrap().query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1", &[&tag]).unwrap().get::<_, i64>(0);
+        // Node 0's goes, unused, and the next is node 2's.
+        assert!(eventually(90_000, || open() == 0), "{} open", open());
+        assert_eq!(q(2).0, 200);
+        // (With every node there, any of them gets to use it.)
+        assert_eq!((q(0).0, open()), (200, 1));
+        stops[2].store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(eventually(20_000, || open() == 0));
+        assert!(eventually(LEASE_MS * 6, || q(0).0 == 200), "{:?}", q(0));
         for s in &stops {
             s.store(true, std::sync::atomic::Ordering::Relaxed);
         }

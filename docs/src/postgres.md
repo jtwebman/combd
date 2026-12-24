@@ -90,6 +90,8 @@ When a session is closed, crashes, or passes `lease_ms`, its connection
 is reset with a rollback, then what `DISCARD ALL` does. Every lock is
 released. The holder's next call after `lease_ms` gets an error.
 
+To hear `NOTIFY`, use a [source](sources.md), not a session with `LISTEN`.
+
 ## How the pool behaves
 
 - It starts a connection when it's asked and none is free, up to `max`.
@@ -112,6 +114,8 @@ never sees more than 100.
   statements go over the wire.
 - Once a second, each node tells the manager what its connections are
   doing, so a lost message can't leak one.
+- When a node goes quiet for a lease (`COMBD_LEASE_MS`), the manager gives up
+  on its connections, and others may take their place.
 - When the manager changes, older connections finish their lease or stop,
   as `on_manager_loss` says. Until they're gone, the database may see more
   than `max` for a moment.

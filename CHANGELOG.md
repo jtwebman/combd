@@ -101,6 +101,16 @@
   message if it's to be tried again. No other service needed.
 - Cron: `cron = ["0 3 * * *"]` on an http process runs it on a schedule, once
   in the whole fleet for each time, never over itself, and once after downtime.
+- Sources: `module = "combd:source"` subscribes to Redis or Postgres through
+  one of the app's pools, and hands each message to a process as a `SOURCE`
+  request, with no request needed to start it and on one node of the fleet. A
+  Redis Stream's messages are acknowledged once the consumer answered 2xx,
+  and come again until then. Channels (`SUBSCRIBE`, `PSUBSCRIBE`, `LISTEN`)
+  are at most once, and the consumer is told when it may have missed some.
+- Fixed: when a node died that held some of a pool's connections and wasn't
+  the one managing the pool, those counted against `max` for good, until that
+  node was back. With all of them on it, no query got a connection. Now
+  they're given up once the node was quiet for a lease.
 
 ## 0.1.0 (2026-12-23)
 

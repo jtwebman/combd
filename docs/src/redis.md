@@ -72,7 +72,7 @@ It goes back to the pool when it's dropped, with its `WATCH`, `MULTI`, and
 ## What isn't allowed
 
 - `SUBSCRIBE` and its kind, and `MONITOR`. They take a connection over.
-  `PUBLISH` works.
+  `PUBLISH` works. To subscribe, use a [source](sources.md).
 - Commands for whoever runs the server: `CONFIG`, `FLUSHALL`, `SHUTDOWN`,
   `ACL`, and so on. `MIGRATE` too, which makes Redis connect elsewhere.
 - Any command combd doesn't know. A module's commands (`JSON.SET`) pass.

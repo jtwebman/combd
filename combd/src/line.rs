@@ -982,6 +982,7 @@ impl W<'_> {
                 self.u32(j.tries);
                 self.bytes(&j.msg);
             }
+            WsOut::Source => self.u8(5),
             WsOut::Message(m) => {
                 self.u8(3);
                 self.bytes(m);
@@ -1107,6 +1108,7 @@ impl<'a> Rd<'a> {
             // Not sent: the node checks these, not the cells.
             fetch: vec![],
             builtin: None,
+            source: None,
             name: self.str()?,
             retired: self.bool()?,
             tenant: self.usize()?,
@@ -1150,6 +1152,7 @@ impl<'a> Rd<'a> {
             2 => WsOut::Close(self.u64()?, self.u16()?),
             3 => WsOut::Message(self.bytes()?),
             4 => WsOut::Job(crate::jobs::Job { id: self.u64()?, low: self.u64()?, tries: self.u32()?, msg: self.bytes()? }),
+            5 => WsOut::Source,
             _ => return None,
         })
     }
@@ -1219,6 +1222,7 @@ mod tests {
             owns: vec!["main".into()],
             fetch: vec![],
             builtin: None,
+            source: None,
         };
         ForCells {
             from: 0,
@@ -1235,7 +1239,7 @@ mod tests {
             Up::Answer { token: 7, reply: Reply::new(200, "{}") },
             Up::Call { to: Some(CallTo::Ev(1, 2, 3)), from: 4, msg: b"{\"to\":\"x\"}".to_vec() },
             Up::Call { to: None, from: 0, msg: vec![] },
-            Up::Ws { name: "o".into(), out: vec![WsOut::Send(1, "hi".into()), WsOut::Binary(2, vec![9]), WsOut::Close(3, 1011), WsOut::Message(vec![1]), WsOut::Job(crate::jobs::Job { id: 7, low: 5, tries: 2, msg: vec![1, 2] })] },
+            Up::Ws { name: "o".into(), out: vec![WsOut::Send(1, "hi".into()), WsOut::Binary(2, vec![9]), WsOut::Close(3, 1011), WsOut::Message(vec![1]), WsOut::Job(crate::jobs::Job { id: 7, low: 5, tries: 2, msg: vec![1, 2] }), WsOut::Source] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(503, "x"), wrote: Some(Some(-1)), ws: vec![], rest: vec![(6, Reply::new(200, "a"))] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: Some(None), ws: vec![WsOut::Send(1, "m".into())], rest: vec![] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: None, ws: vec![], rest: vec![] },

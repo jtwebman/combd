@@ -166,13 +166,15 @@ pub enum WsOut {
     Message(Vec<u8>),
     /// A durable send, on its way (again): `jobs.rs`.
     Job(crate::jobs::Job),
+    /// A source's object ran here: its node may read (`source.rs`).
+    Source,
 }
 
 impl WsOut {
     pub fn id(&self) -> u64 {
         match self {
             WsOut::Send(id, _) | WsOut::Binary(id, _) | WsOut::Close(id, _) => *id,
-            WsOut::Message(_) | WsOut::Job(_) => 0,
+            WsOut::Message(_) | WsOut::Job(_) | WsOut::Source => 0,
         }
     }
     fn len(&self) -> usize {
@@ -180,7 +182,7 @@ impl WsOut {
             WsOut::Send(_, m) => m.len(),
             WsOut::Binary(_, b) | WsOut::Message(b) => b.len(),
             WsOut::Job(j) => j.msg.len(),
-            WsOut::Close(..) => 0,
+            WsOut::Close(..) | WsOut::Source => 0,
         }
     }
 }

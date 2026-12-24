@@ -98,6 +98,8 @@ pub struct Proc {
     /// An object combd ships (`builtin.rs`), and its config's revision. The
     /// node's too.
     pub builtin: Option<u32>,
+    /// What it subscribes to, if it's a source (`source.rs`). The node's too.
+    pub source: Option<Arc<crate::source::Cfg>>,
 }
 
 /// How an idle session sleeps (`hibernate`): the host keeps what its cell
@@ -312,7 +314,7 @@ impl App {
 
     /// One program, the old routes.
     pub fn single(wasm: &[u8], max_concurrent: usize) -> App {
-        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), cpu: None, callers: vec![], owns: vec![], fetch: vec![], builtin: None };
+        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), cpu: None, callers: vec![], owns: vec![], fetch: vec![], builtin: None, source: None };
         let tenant = Tenant { org: String::new(), app: "main".into(), domains: vec![], environ: Arc::default(), pools: vec![], statics: None };
         let prog = Prog { wasm: wasm.into(), kind: None, what: "the module".into() };
         App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router { headers: exports(wasm, HEADERS), ..Router::legacy() }, by_hash: HashMap::new(), gone: vec![] }
@@ -468,6 +470,10 @@ impl App {
                     callers: p.callers.iter().filter_map(|c| index(c)).collect(),
                     fetch: p.fetch.clone(),
                     builtin,
+                    source: match p.kind == crate::source::KIND.name {
+                        true => Some(Arc::new(crate::source::cfg(name, &a.resolved.processes).map_err(|e| format!("{key}/{name}: {e}"))?)),
+                        false => None,
+                    },
                     owns: a.resolved.pools.iter().filter(|(_, pool)| pool.owners.contains(name)).map(|(n, _)| n.clone()).collect(),
                 });
                 for r in &p.routes {

@@ -143,6 +143,15 @@ async fn worker(req: Request<'_>) -> Response {
             }
             Response::json(status, &json!({ "retry": retry }))
         }
+        // A source's message: count it, by the source's name. A stream's says
+        // in its fields how long to take, and how often to fail.
+        ("SOURCE", _) => {
+            let v = req.json();
+            let n = |k: &str| v["fields"][k].as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+            task::sleep(n("slow")).await;
+            task::call(&json!({ "to": "object", "id": v["source"], "method": "POST", "path": format!("/count?as={}", heard(&v)) })).await;
+            Response::text(if v["attempts"].as_u64() <= Some(n("fail")) && n("fail") > 0 { 500 } else { 200 }, "")
+        }
         // A durable send's: which, and which try this is.
         ("POST", "told") => {
             task::call(&json!({ "to": "object", "id": "told", "method": "POST", "path": format!("/count?as={:?}", req.message_id().map(|m| m.1)) })).await;
@@ -158,6 +167,17 @@ async fn worker(req: Request<'_>) -> Response {
         // of these meet. A failure drops the session, which rolls it back.
         ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
         _ => Response::text(404, "not found"),
+    }
+}
+
+/// A source's message, in a word.
+fn heard(v: &Value) -> String {
+    match (&v["missed"], &v["too_big"], &v["fields"]["k"], &v["message"]) {
+        (Value::Bool(true), ..) => "missed".into(),
+        (_, Value::Bool(true), ..) => format!("too_big:{}", v["attempts"]),
+        (.., Value::String(k), _) => k.clone(),
+        (.., Value::String(m)) => format!("{}:{m}{}", v["channel"].as_str().unwrap(), v["pattern"].as_str().unwrap_or("")),
+        _ => "bytes".into(),
     }
 }
 
@@ -269,6 +289,10 @@ fn object(req: Request) -> Response {
         }
         ("JOBDONE", _) => {
             count("leaked"); // the host's own: no cell should see one
+            Response::text(200, "")
+        }
+        ("SOURCE", _) => {
+            count(&heard(&req.json()));
             Response::text(200, "")
         }
         ("UNSENT", _) => {
