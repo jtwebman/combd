@@ -492,6 +492,51 @@ fn the_chat_example() {
     assert!(Ws::open(port, "/room/tea/ws").err().unwrap().starts_with("HTTP/1.1 400"));
 }
 
+/// The same in a fleet: the past, sent before the socket was accepted, comes
+/// to whoever connects at the room's node, and through the other.
+#[test]
+fn the_chat_example_in_a_fleet() {
+    let Some(base) = s3::S3::from_env() else {
+        eprintln!("skipping: set COMBD_S3 to test fleet mode against a real bucket");
+        return;
+    };
+    let dir = store::tempdir::Dir::new();
+    let chat = std::path::Path::new(ROOT).join("examples/chat");
+    std::fs::create_dir(dir.0.join("modules")).unwrap();
+    std::fs::copy(chat.join("target/wasm32-unknown-unknown/release/chat.wasm"), manifest::module_path(&dir.0, "chat")).unwrap();
+    std::fs::write(dir.0.join("combd.toml"), std::fs::read_to_string(chat.join("combd.toml")).unwrap().replace("domains = [\"chat.localhost\"]", "")).unwrap();
+    wire::make_certs(&dir.0.join("certs"), 2).unwrap();
+    let bucket = ready_bucket(&base);
+    let wports = free_ports(2);
+    let peers: HashMap<own::Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
+    let nodes: Vec<_> = (0..2)
+        .map(|n| {
+            let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 0, s3: s3::S3 { bucket: bucket.clone(), ..base.clone() }, peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(dir.0.join("certs")), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+            let eng = interp::Interp { max_pages: 16384 };
+            let (a, _) = http::load_app(&eng, &dir.0).unwrap();
+            server_app(eng, http::Config { fleet: Some(fc), ..cfg(&dir.0.join(format!("d{n}")), 1) }, move |_| a).0
+        })
+        .collect();
+    let recv = |s: &mut Ws| serde_json::from_str::<Value>(&s.recv_text()).unwrap();
+    let open = |n: usize, who: &str| {
+        let s = std::cell::RefCell::new(None);
+        assert!(eventually(60_000, || {
+            s.replace(Ws::open(nodes[n], &format!("/room/tea/ws?name={who}")).ok());
+            s.borrow().is_some()
+        }));
+        s.into_inner().unwrap()
+    };
+    let mut a = open(0, "ann");
+    assert_eq!((&recv(&mut a)["type"], &recv(&mut a)["n"]), (&json!("past"), &json!(1)));
+    a.text("hello");
+    assert_eq!(recv(&mut a)["text"], "hello");
+    let mut b = open(1, "bob");
+    assert_eq!((&recv(&mut b)["messages"][0]["text"], &recv(&mut b)["n"]), (&json!("hello"), &json!(2)));
+    assert_eq!(recv(&mut a)["n"], 2);
+    b.text("hi");
+    assert_eq!((&recv(&mut a)["text"], &recv(&mut b)["text"]), (&json!("hi"), &json!("hi")));
+}
+
 /// examples/channels: what's said in one hall is heard in all of them, in one
 /// order. A hall that empties goes, and is back with its next person.
 #[test]

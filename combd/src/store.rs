@@ -70,6 +70,10 @@ pub struct Db {
     tail: std::cell::Cell<(u64, u64)>,
     /// True while the host itself runs SQL (BEGIN, COMMIT).
     host: Arc<AtomicBool>,
+    /// An alarm part-way (`alarm_part`): it has the table, and its handler
+    /// is at work now.
+    parted: std::cell::Cell<bool>,
+    at_work: std::cell::Cell<bool>,
     /// What the statement at work has left (`allow`).
     steps: Arc<AtomicU32>,
     until: Arc<std::sync::Mutex<std::time::Instant>>,
@@ -176,6 +180,7 @@ impl Db {
         // The object's WebSockets, wherever their connections are. Kept here,
         // in the request's transaction, so they move with the object (D2, D3).
         conn.execute_batch("CREATE TABLE IF NOT EXISTS _combd_sockets (id INTEGER PRIMARY KEY)")?;
+        let parted = conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_combd_part'")?.exists([])?;
         for (limit, v) in [
             (Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE as i32),
             (Limit::SQLITE_LIMIT_SQL_LENGTH, 1 << 20),
@@ -223,7 +228,7 @@ impl Db {
         }))?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
-        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), host, steps, until })
+        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), parted: parted.into(), at_work: Default::default(), host, steps, until })
     }
 
     fn host_sql(&self, sql: &str) -> rusqlite::Result<()> {
@@ -275,12 +280,57 @@ impl Db {
         self.host.store(true, Relaxed);
         let r = self.conn.query_row("SELECT at FROM _combd_alarm", [], |r| r.get(0)).ok();
         self.host.store(false, Relaxed);
-        r
+        // One a crash cut off part-way is due again.
+        if self.at_work.get() { r } else { r.into_iter().chain(self.part()).min() }
+    }
+
+    /// The alarm that's part-way.
+    fn part(&self) -> Option<i64> {
+        if !self.parted.get() {
+            return None;
+        }
+        self.hosted(|c| c.query_row("SELECT at FROM _combd_part", [], |r| r.get(0))).ok()
+    }
+
+    /// Its handler waits, others running meanwhile (`max_concurrent`): the
+    /// alarm is kept here, in the open transaction, so a crash can't lose it
+    /// (`spec/Many.tla`). `None`: it's done.
+    pub fn alarm_part(&self, at: Option<i64>) -> rusqlite::Result<()> {
+        self.hosted_write(|c| match at {
+            Some(at) => {
+                c.execute_batch("CREATE TABLE IF NOT EXISTS _combd_part (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL)")?;
+                c.execute("INSERT OR REPLACE INTO _combd_part VALUES (1, ?)", [at])
+            }
+            None => c.execute("DELETE FROM _combd_part", []),
+        })?;
+        self.parted.set(true);
+        self.at_work.set(at.is_some());
+        Ok(())
+    }
+
+    /// Its handler didn't finish: it's due again.
+    pub fn alarm_cut(&self) {
+        self.at_work.set(false);
+    }
+
+    pub fn alarm_at_work(&self) -> bool {
+        self.at_work.get()
+    }
+
+    /// The alarm that's due goes to its handler, which can set a new one.
+    pub fn alarm_take(&self) -> rusqlite::Result<()> {
+        if self.part().is_some() { self.alarm_part(None) } else { self.set_alarm(None) }
     }
 
     /// When the object must next run: its alarm, or a message due (`jobs.rs`).
     /// This is what the alarm index holds.
     pub fn wake(&self) -> Option<i64> {
+        self.soon().into_iter().chain(if self.at_work.get() { self.part() } else { None }).min()
+    }
+
+    /// The same, but for an alarm whose handler is at work: here, nothing
+    /// need wake for that one.
+    pub fn soon(&self) -> Option<i64> {
         self.alarm().into_iter().chain(self.job_next()).min()
     }
 
@@ -300,6 +350,9 @@ impl Db {
 
     /// Set or clear the alarm, inside the open transaction.
     pub fn set_alarm(&self, at: Option<i64>) -> rusqlite::Result<()> {
+        if !self.at_work.get() && self.part().is_some() {
+            self.alarm_part(None)?; // in place of one cut off
+        }
         self.wrote.set(true);
         self.host.store(true, Relaxed);
         let r = match at {
@@ -828,6 +881,40 @@ mod tests {
         db.set_alarm(Some(456)).unwrap();
         db.commit().unwrap();
         assert_eq!(db.alarm(), Some(456));
+    }
+
+    /// An alarm whose handler waits (`max_concurrent`): kept until it's
+    /// done, and due again if that's cut off, here or by a restart.
+    #[test]
+    fn an_alarm_part_way_is_kept() {
+        let (_d, db) = db();
+        let run = |f: &dyn Fn()| {
+            db.begin().unwrap();
+            f();
+            db.commit().unwrap();
+        };
+        run(&|| db.set_alarm(Some(100)).unwrap());
+        run(&|| {
+            db.alarm_take().unwrap();
+            db.alarm_part(Some(100)).unwrap();
+        });
+        // At work: the cell sees none, the index still has it.
+        assert_eq!((db.alarm(), db.soon(), db.wake()), (None, None, Some(100)));
+        run(&|| db.set_alarm(Some(200)).unwrap());
+        assert_eq!((db.alarm(), db.soon(), db.wake()), (Some(200), Some(200), Some(100)));
+        // A new activation finds it due, and fires the one: the other goes on.
+        let again = Db::open(db.path()).unwrap();
+        assert_eq!(again.alarm(), Some(100));
+        drop(again);
+        db.alarm_cut();
+        assert_eq!(db.alarm(), Some(100));
+        run(&|| db.alarm_take().unwrap());
+        assert_eq!((db.alarm(), db.wake()), (Some(200), Some(200)));
+        // One set in place of one cut off.
+        run(&|| db.alarm_part(Some(200)).unwrap());
+        db.alarm_cut();
+        run(&|| db.set_alarm(Some(300)).unwrap());
+        assert_eq!((db.alarm(), db.wake()), (Some(300), Some(300)));
     }
 
     #[test]

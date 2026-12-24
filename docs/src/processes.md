@@ -200,7 +200,8 @@ A `durable` process has one object per id. The id comes from the route's
 `:id` segment, or from a `call` that names it. Each object:
 
 - runs **one request at a time**, in a warm cell, with its own SQLite
-  database.
+  database. It can [take others while one waits](#many-requests-at-once),
+  if you ask.
 - makes each request **one transaction**. If the cell crashes from a panic
   or a trap, the request's writes roll back and the cell is dropped. The
   next request gets a fresh one that loads from storage. An answer with an
@@ -222,6 +223,60 @@ transaction, and an answer each. Each request is framed as its length, a
 newline, then itself. The answers come back framed the same way. Batches
 form only from a queue, so they grow with the load. WebSocket events,
 alarms, and ticks always go one at a time.
+
+### Many requests at once
+
+An object that waits for a `call`, a `fetch`, or a database holds up
+everyone behind it. With `max_concurrent` over 1, it takes other requests
+while one waits, up to that many:
+
+```toml
+[durable.room]
+module = "app"
+max_concurrent = 32
+```
+
+Its module must have `on_request`, as an [event cell](#event-cells) does: in
+Rust, an [async handler](rust-sdk.md#in-a-durable-object). A module without
+it is refused at the deploy. Only one request computes at a time, so two
+never touch memory or storage at once. What changes is this:
+
+- **Each stretch between two waits is a transaction.** What a request wrote
+  is committed when it waits. Others then run, and may change what it read,
+  so read it again after the wait.
+- **A crash undoes only the stretch it's in**, and what the request
+  committed before stays. The cell's memory goes, so every request that's
+  part-way fails with it, a `500` each: `{"error":"the cell crashed"}`.
+  Some of the work may be done. Write each stretch so that a client can ask
+  again.
+- **Nothing leaves early.** A `call`, a `fetch`, a query, or a message to a
+  socket goes out once all the object wrote until then is safe, the same as
+  an answer. So a wait after a write costs what an answer does: an fsync, or
+  in a fleet, a round trip to the peers or the bucket.
+- **An alarm** is kept until its handler answers. If the handler crashes, or
+  its node dies halfway, it fires again, from the top. The next alarm waits
+  for it, and so does a tick for the tick before.
+- **A durable send** is done when its handler answers with a 2xx. One that's
+  cut off halfway comes again, from the top, so its first stretches may run
+  twice. The last runs once. While one is part-way, a repeat of it is
+  answered `503`, and comes later.
+- **WebSocket messages** can pass each other: a second one starts while the
+  first waits. What's sent to a socket before its handshake is answered
+  goes out after the `101`.
+- **Time.** A request gets 30 s to be answered, then a `504`, and 60 s in
+  all. Work after the answer is best effort: a crash, a move, or a restart
+  ends it.
+- **A deploy** lets the requests that are part-way finish on the old code.
+  New ones wait for the new code.
+- **Moves.** An object with requests part-way isn't put out of memory for
+  being idle. If its node dies, those requests are cut off, and what they
+  committed before anything of it left is there on the next node.
+- `call`, `fetch`, `pg_query`, and the rest that wait in place would hold
+  the transaction open, so they crash the request here. `handle_batch` isn't
+  used.
+
+Leave it off if you can: one request, one transaction is easier to get
+right. In a fleet, turn it on once every node runs 0.2.
 
 ### Alarms
 

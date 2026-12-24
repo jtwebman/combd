@@ -1,0 +1,20 @@
+[package]
+name = "combd-guest-many"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Its own workspace, so its release profile (panic = abort) never touches the host.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+combd-sdk = { path = "../sdk/rust" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

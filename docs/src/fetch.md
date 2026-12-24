@@ -143,7 +143,9 @@ An object handles one request at a time, so while it waits for an answer,
 its other requests wait too. Its writes commit when the request ends. If it
 fails after the `fetch`, the writes are undone and the request to the
 outside isn't. Where that matters, let a worker make the request and call the
-object with the result.
+object with the result. Or give the object
+[`max_concurrent`](processes.md#many-requests-at-once): it takes others
+meanwhile, and what it wrote before the `fetch` stays.
 
 ## Limits
 

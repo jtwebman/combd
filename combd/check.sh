@@ -14,8 +14,8 @@ cd "$(dirname "$0")"
 # connection's, a socket's, or another loop's or node's (the node hands
 # the cells tokens).
 grep -q "^impl<E: Engine> CellLoop" src/cells.rs || { echo "check: can't find impl CellLoop in src/cells.rs"; exit 1; }
-crossed=$(grep -nE "\bShared\b|\bLive\b|self\.sh\b|Origin::(Local|Remote|Wire|Socket|Call)|Msg::" src/cells.rs || true)
-[ -z "$crossed" ] || { printf '%s\n' "$crossed"; echo "check: the cells reach past the line (src/cells.rs)"; exit 1; }
+crossed=$(grep -nE "\bShared\b|\bLive\b|self\.sh\b|Origin::(Local|Remote|Wire|Socket|Call)|Msg::" src/cells.rs src/cells/*.rs || true)
+[ -z "$crossed" ] || { printf '%s\n' "$crossed"; echo "check: the cells reach past the line (src/cells.rs, src/cells/)"; exit 1; }
 # And the node loads no program, starts no cell: only the cells do.
 loads=$(grep -nE "\.load_as\(|eng\.(load|spawn|thaw)\(|CellLoop|cells::Progs::new|Code::empty" src/http.rs | grep -v "^[0-9]*:\s*//" || true)
 loads=$(printf '%s\n' "$loads" | grep -v "cells::Progs::new(), &" || true)
@@ -43,7 +43,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../guest-many ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 (cd ../examples/aws && cargo test -q >/dev/null) || { echo "check: examples/aws's tests failed"; exit 1; }
 for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1 || { echo "check: $ex/build.sh failed (run it to see why)"; exit 1; }; done
 out=$(mktemp) && trap 's=$?; rm -f "$out"; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT

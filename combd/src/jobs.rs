@@ -106,12 +106,16 @@ pub fn done(id: u64, status: u16, why: &str) -> CellReq {
 pub enum Settled {
     /// Off the list, or due again later: the cell has nothing to do.
     Kept,
-    /// Out of tries: off the list, if the cell takes this request.
-    GivenUp(CellReq),
+    /// Out of tries: off the list, if the cell takes this request. And its
+    /// row (`job_put`), for one that takes it in several stretches.
+    GivenUp(CellReq, Row),
     /// The same, with what it was answered: for combd's own objects, whose
     /// messages ask for it (`"tell"`).
     Answered(CellReq),
 }
+
+/// A message on the list: its id, its tries, and itself.
+pub type Row = (i64, u32, Vec<u8>);
 
 /// A message was answered (`done`). In the open transaction.
 pub fn settle(db: &Db, req: &CellReq, now: i64) -> rusqlite::Result<Settled> {
@@ -139,17 +143,17 @@ pub fn settle(db: &Db, req: &CellReq, now: i64) -> rusqlite::Result<Settled> {
     v["status"] = status.into();
     v["error"] = why.into();
     v["tries"] = tries.into();
-    Ok(Settled::GivenUp(CellReq::new(format!("do UNSENT /{id}"), v.to_string().as_bytes())))
+    Ok(Settled::GivenUp(CellReq::new(format!("do UNSENT /{id}"), v.to_string().as_bytes()), (id, tries, msg)))
 }
 
-/// Just before an object's commit: note the message it did (`done`), and
+/// Just before an object's commit: note the messages it did (`done`), and
 /// count and take what's due, to go out once the commit is safe. Whether it
 /// has messages at all. An error ends the transaction, so the commit that
 /// follows fails: what a message did never lands without its note.
-pub fn commit(db: &Db, done: Option<Note>, app: &App, proc: usize, out: &mut Vec<WsOut>) -> bool {
+pub fn commit(db: &Db, done: impl IntoIterator<Item = Note>, app: &App, proc: usize, out: &mut Vec<WsOut>) -> bool {
     let r = (|| {
-        if let Some(n) = &done {
-            db.job_note(n)?;
+        for n in done {
+            db.job_note(&n)?;
         }
         let now = crate::host::now_ms();
         if !db.job_next().is_some_and(|t| t <= now) {
@@ -264,7 +268,12 @@ impl Db {
         self.hosted(|c| c.query_row("SELECT tries, msg FROM _combd_out WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional())
     }
 
-    fn job_drop(&self, id: i64) -> rusqlite::Result<usize> {
+    /// Back on the list, as it was.
+    pub fn job_put(&self, (id, tries, msg): &Row, due: i64) -> rusqlite::Result<usize> {
+        self.hosted_write(|c| c.execute("INSERT INTO _combd_out VALUES (?, ?, ?, ?)", params![id, due, tries, msg]))
+    }
+
+    pub fn job_drop(&self, id: i64) -> rusqlite::Result<usize> {
         self.hosted_write(|c| c.execute("DELETE FROM _combd_out WHERE id = ?", [id]))
     }
 
@@ -363,7 +372,7 @@ mod tests {
             db.commit().unwrap();
             match (tries, r) {
                 (1, Settled::Kept) => assert_eq!(db.job_next(), Some(1060)),
-                (2, Settled::GivenUp(tell)) => {
+                (2, Settled::GivenUp(tell, _)) => {
                     let v: serde_json::Value = serde_json::from_slice(tell.body()).unwrap();
                     assert_eq!((tell.method(), &v["status"], &v["error"], &v["tries"], &v["to"]), ("UNSENT", &503.into(), &"no \"b\" yet".into(), &2.into(), &"b".into()));
                 }

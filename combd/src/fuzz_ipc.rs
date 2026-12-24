@@ -237,15 +237,26 @@ fn call_to(r: &mut Rng) -> CallTo {
     }
 }
 
+fn db_ask(r: &mut Rng) -> DbAsk {
+    match r.below(4) {
+        0 => DbAsk::Open(text(r).into_bytes()),
+        1 => DbAsk::Query(text(r).into_bytes()),
+        2 => DbAsk::Fetch(text(r).into_bytes()),
+        _ => DbAsk::QueryOn(num(r), text(r).into_bytes()),
+    }
+}
+
 fn ws_out(r: &mut Rng, seen: &Seen) -> Vec<WsOut> {
     (0..r.below(4))
         .map(|_| {
             let id = pick(r, &seen.socks, num);
-            match r.below(5) {
+            match r.below(7) {
                 0 => WsOut::Send(id, text(r)),
                 1 => WsOut::Binary(id, bytes(r)),
                 2 => WsOut::Close(id, r.next() as u16),
-                3 => WsOut::Source,
+                3 => WsOut::Call(call_to(r), text(r).into_bytes()),
+                4 => WsOut::Db(call_to(r), db_ask(r)),
+                5 => WsOut::Source,
                 _ => WsOut::Message(text(r).into_bytes()),
             }
         })
@@ -260,7 +271,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
     let req = |r: &mut Rng| pick(r, &seen.reqs, num);
     let act = |r: &mut Rng| pick(r, &seen.acts, num);
     let image = |r: &mut Rng| r.chance(0.3).then(|| (text(r), bytes(r)));
-    match r.below(18) {
+    match r.below(19) {
         0..=3 => Up::Answer { token: pick(r, &seen.tokens, num), reply: reply(r) },
         4 => Up::Call { to: r.chance(0.5).then(|| pick(r, &seen.calls, call_to)), from: proc(r), msg: text(r).into_bytes() },
         5 => Up::Ws { name: name(r), out: ws_out(r, seen) },
@@ -283,14 +294,10 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
         11 => Up::Idle((0..r.below(5)).map(|_| name(r)).collect()),
         12 => Up::Anchor { name: name(r), on: r.chance(0.5) },
         13 => Up::Behind(r.chance(0.5)),
-        14 => {
-            let ask = match r.below(4) {
-                0 => DbAsk::Open(text(r).into_bytes()),
-                1 => DbAsk::Query(text(r).into_bytes()),
-                2 => DbAsk::Fetch(text(r).into_bytes()),
-                _ => DbAsk::QueryOn(num(r), text(r).into_bytes()),
-            };
-            Up::Db { to: pick(r, &seen.calls, call_to), proc: proc(r), ask }
+        14 => Up::Db { to: pick(r, &seen.calls, call_to), proc: proc(r), ask: db_ask(r) },
+        17 => {
+            let wrote = r.chance(0.5).then(|| r.chance(0.5).then(|| num(r) as i64));
+            Up::Part { name: name(r), wrote, ws: ws_out(r, seen) }
         }
         15 => Up::DbClose(num(r)),
         16 => Up::Stats(Counts { objects_live: num(r), procs: (0..r.below(3)).map(|_| (text(r), num(r), num(r), Kind::Compiled)).collect(), ..Default::default() }),

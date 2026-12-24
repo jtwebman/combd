@@ -228,6 +228,11 @@ pub enum Event {
     /// acknowledged, it's done now, with no round to the peers. (A read would
     /// need one: a node that just lost the object mustn't answer for it.)
     Ran { obj: Obj, act: Act, req: ReqId, changed: bool, proof: bool },
+    /// A stretch of a request still at work committed (an object that takes
+    /// others while one waits), and wants to let something out: `req` is the
+    /// stretch, a number of its own, answered once (`Done`: it may leave).
+    /// The request stays with what's running until its own `Ran`.
+    Part { obj: Obj, act: Act, req: ReqId, changed: bool },
     /// The changes since the last seal: the next entry.
     Sealed { obj: Obj, act: Act, changes: Vec<u8> },
     /// The executor rebuilt the object from its segments (or couldn't).
@@ -355,6 +360,9 @@ pub struct Bugs {
     /// The executor lost everything (`Event::Lost`), and the core serves on
     /// as if it hadn't.
     pub ignore_lost: bool,
+    /// A stretch's writes don't count (`Event::Part`): what it lets out
+    /// leaves with no seal.
+    pub part_unchanged: bool,
 }
 
 /// For a store that lost its disk and is relearning `o` (record at `epoch`):
@@ -1112,6 +1120,18 @@ impl Core {
                     }
                 }
                 // From an activation that's over: its request was failed then.
+            }
+            Event::Part { obj, act, req, changed } => {
+                let unchanged = self.bugs.part_unchanged;
+                match self.serving(obj, act) {
+                    Some(s) => {
+                        s.batch.push(req);
+                        s.dirty |= changed && !unchanged;
+                        self.flush(obj);
+                    }
+                    // From an activation that's over: what it wrote may be gone.
+                    None => self.answer(req, Answer::Failed),
+                }
             }
             Event::Sealed { obj, act, changes } => {
                 if let Some(s) = self.serving(obj, act) {

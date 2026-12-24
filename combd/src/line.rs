@@ -37,7 +37,7 @@ pub enum Asked {
 }
 
 /// A database call a cell makes (`pg.rs`).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DbAsk {
     /// Lease a connection, for a handle (`pg_open`).
     Open(Vec<u8>),
@@ -103,6 +103,8 @@ pub enum Down {
     BodyEnd { token: u64, end: stream::End },
     /// The client took this much of a streamed answer: room for more.
     AnswerMore { token: u64, n: usize },
+    /// Fleet mode: this much of what `name` let out (`Up::Part`) has left.
+    Left { name: String, bytes: usize },
 }
 
 /// From the cells to the node. A request the node handed the cells
@@ -121,6 +123,10 @@ pub enum Up {
     /// now) if it wrote, the sends that wait with the answer, and the
     /// answers of the rest of its batch.
     Ran { name: String, req: ReqId, reply: Reply, wrote: Option<Option<i64>>, ws: Vec<WsOut>, rest: Vec<(ReqId, Reply)> },
+    /// Fleet mode: a stretch of requests still at work on `name` committed
+    /// (`max_concurrent`): what it wrote, as `Ran` has it, and what leaves
+    /// once that's proven.
+    Part { name: String, wrote: Option<Option<i64>>, ws: Vec<WsOut> },
     /// An alarm request found nothing due: done, and nothing changed.
     Skipped { name: String, req: ReqId },
     /// The seal: its changes (or why it failed: the object's gone), and
@@ -530,6 +536,11 @@ impl Down {
                 w.u64(*token);
                 w.end(*end);
             }
+            Down::Left { name, bytes } => {
+                w.u8(20);
+                w.str(name);
+                w.u64(*bytes as u64);
+            }
             Down::AnswerMore { token, n } => {
                 w.u8(19);
                 w.u64(*token);
@@ -559,6 +570,7 @@ impl Down {
             17 => Down::Body { token: r.u64()?, bytes: r.bytes()? },
             18 => Down::BodyEnd { token: r.u64()?, end: r.end()? },
             19 => Down::AnswerMore { token: r.u64()?, n: r.usize()? },
+            20 => Down::Left { name: r.str()?, bytes: r.usize()? },
             _ => return None,
         };
         r.0.is_empty().then_some(m)
@@ -668,25 +680,7 @@ impl Up {
                 w.u8(11);
                 w.call_to(to);
                 w.u64(*proc as u64);
-                match ask {
-                    DbAsk::Open(r) => {
-                        w.u8(0);
-                        w.bytes(r);
-                    }
-                    DbAsk::Query(r) => {
-                        w.u8(1);
-                        w.bytes(r);
-                    }
-                    DbAsk::QueryOn(h, r) => {
-                        w.u8(2);
-                        w.u64(*h);
-                        w.bytes(r);
-                    }
-                    DbAsk::Fetch(r) => {
-                        w.u8(3);
-                        w.bytes(r);
-                    }
-                }
+                w.db_ask(ask);
             }
             Up::DbClose(h) => {
                 w.u8(12);
@@ -722,6 +716,12 @@ impl Up {
                 w.u64(*token);
                 w.end(*end);
             }
+            Up::Part { name, wrote, ws } => {
+                w.u8(18);
+                w.str(name);
+                w.opt(wrote, |w, a| w.opt(a, |w, at| w.u64(*at as u64)));
+                w.list(ws, |w, o| w.ws(o));
+            }
         }
     }
 
@@ -751,14 +751,7 @@ impl Up {
             10 => Up::Behind(r.bool()?),
             11 => {
                 let (to, proc) = (r.call_to()?, r.usize()?);
-                let ask = match r.u8()? {
-                    0 => DbAsk::Open(r.bytes()?),
-                    1 => DbAsk::Query(r.bytes()?),
-                    2 => DbAsk::QueryOn(r.u64()?, r.bytes()?),
-                    3 => DbAsk::Fetch(r.bytes()?),
-                    _ => return None,
-                };
-                Up::Db { to, proc, ask }
+                Up::Db { to, proc, ask: r.db_ask()? }
             }
             12 => Up::DbClose(r.u64()?),
             13 => {
@@ -769,6 +762,7 @@ impl Up {
             15 => Up::AnswerStart { token: r.u64()?, reply: r.reply()? },
             16 => Up::AnswerBytes { token: r.u64()?, bytes: r.bytes()? },
             17 => Up::AnswerEnd { token: r.u64()?, end: r.end()? },
+            18 => Up::Part { name: r.str()?, wrote: r.opt(alarm)?, ws: r.list(Rd::ws)? },
             _ => return None,
         };
         r.0.is_empty().then_some(m)
@@ -958,6 +952,27 @@ impl W<'_> {
         self.list(&p.callers, |w, c| w.u64(*c as u64));
         self.list(&p.owns, |w, o| w.str(o));
     }
+    fn db_ask(&mut self, ask: &DbAsk) {
+        match ask {
+            DbAsk::Open(r) => {
+                self.u8(0);
+                self.bytes(r);
+            }
+            DbAsk::Query(r) => {
+                self.u8(1);
+                self.bytes(r);
+            }
+            DbAsk::QueryOn(h, r) => {
+                self.u8(2);
+                self.u64(*h);
+                self.bytes(r);
+            }
+            DbAsk::Fetch(r) => {
+                self.u8(3);
+                self.bytes(r);
+            }
+        }
+    }
     fn ws(&mut self, o: &WsOut) {
         match o {
             WsOut::Send(id, m) => {
@@ -982,10 +997,20 @@ impl W<'_> {
                 self.u32(j.tries);
                 self.bytes(&j.msg);
             }
-            WsOut::Source => self.u8(5),
+            WsOut::Source => self.u8(7),
             WsOut::Message(m) => {
                 self.u8(3);
                 self.bytes(m);
+            }
+            WsOut::Call(to, m) => {
+                self.u8(5);
+                self.call_to(to);
+                self.bytes(m);
+            }
+            WsOut::Db(to, ask) => {
+                self.u8(6);
+                self.call_to(to);
+                self.db_ask(ask);
             }
         }
     }
@@ -1146,6 +1171,15 @@ impl<'a> Rd<'a> {
             owns: self.list(Rd::str)?,
         })
     }
+    fn db_ask(&mut self) -> Option<DbAsk> {
+        Some(match self.u8()? {
+            0 => DbAsk::Open(self.bytes()?),
+            1 => DbAsk::Query(self.bytes()?),
+            2 => DbAsk::QueryOn(self.u64()?, self.bytes()?),
+            3 => DbAsk::Fetch(self.bytes()?),
+            _ => return None,
+        })
+    }
     fn ws(&mut self) -> Option<WsOut> {
         Some(match self.u8()? {
             0 => WsOut::Send(self.u64()?, self.str()?),
@@ -1153,7 +1187,9 @@ impl<'a> Rd<'a> {
             2 => WsOut::Close(self.u64()?, self.u16()?),
             3 => WsOut::Message(self.bytes()?),
             4 => WsOut::Job(crate::jobs::Job { id: self.u64()?, low: self.u64()?, tries: self.u32()?, msg: self.bytes()? }),
-            5 => WsOut::Source,
+            5 => WsOut::Call(self.call_to()?, self.bytes()?),
+            6 => WsOut::Db(self.call_to()?, self.db_ask()?),
+            7 => WsOut::Source,
             _ => return None,
         })
     }
@@ -1192,6 +1228,7 @@ mod tests {
             Down::BodyEnd { token: 9, end: stream::End::Whole },
             Down::BodyEnd { token: 9, end: stream::End::Cut },
             Down::AnswerMore { token: 9, n: 1 << 17 },
+            Down::Left { name: "o".into(), bytes: 5 },
         ]
     }
 
@@ -1245,6 +1282,8 @@ mod tests {
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(503, "x"), wrote: Some(Some(-1)), ws: vec![], rest: vec![(6, Reply::new(200, "a"))] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: Some(None), ws: vec![WsOut::Send(1, "m".into())], rest: vec![] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: None, ws: vec![], rest: vec![] },
+            Up::Part { name: "o".into(), wrote: Some(Some(9)), ws: vec![WsOut::Call(CallTo::Ev(usize::MAX, 2, 3), vec![1]), WsOut::Db(CallTo::Ev(1, 2, 3), DbAsk::QueryOn(4, vec![5]))] },
+            Up::Part { name: "o".into(), wrote: None, ws: vec![WsOut::Db(CallTo::Ev(1, 2, 3), DbAsk::Fetch(vec![]))] },
             Up::Skipped { name: "o".into(), req: 8 },
             Up::Sealed { name: "o".into(), act: 1, changes: Ok(vec![1, 2, 3]), image: Some(("k".into(), vec![4])) },
             Up::Sealed { name: "o".into(), act: 1, changes: Err("bad".into()), image: None },

@@ -18,6 +18,12 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
   `combd watch` warns before a certificate ends.
 - Suspected bugs, seen while making the tests steady (each needs a test that
   shows it first):
+  - From reading, not shown yet: an object that takes one request at a time
+    can make a `call` or a `fetch` that rests on a write that isn't safe yet
+    (the one before it, still on its way to the disk or the bucket).
+  - The same: after a seal that failed, the ownership core isn't told, and may
+    wait for it for good. And if an object is dropped and restored while an
+    old task of it runs, that task may act on the new one.
   - The limits on a statement (100 ms) and on a request's host time (1 s) are
     wall time, so a busy machine can stop a request that did little.
     `a_big_wal_is_checkpointed_once` may fail there for this reason.
@@ -55,7 +61,7 @@ its own.
 8. **Pub/sub: one way to subscribe to anything.** Sources from Redis (`SUBSCRIBE`, Streams) and Postgres (`LISTEN`) to one process or object are done on the branch `0.2` (CHANGELOG.md, `docs/src/sources.md`, `combd/src/source.rs`). Left for later, when something needs it: counts in `/_combd/stats`, a cap on a stream message's tries, retries sooner than the consumer's `timeout_ms`, order by key, several consumers for one source, and the Postgres outbox example. The rest of the plan: every source is its own dedicated durable object, of a new type, `source`. It brings messages in from one broker and passes them to the objects that subscribe, through the same handler whatever the broker.
    - **Why an object:** one owner in the fleet, takeover when a node dies, and its own SQLite for settings, subscribers, and position. All of that exists today.
    - **Pull, call, acknowledge (the default):** the source takes a message, calls the worker or object, and waits. A 2xx answer: acknowledge it to the broker. An error, a timeout, or a dead node: don't, and the broker sends it again. combd stores nothing per message; the broker's own retries and dead-letter queue do the work.
-   - **Many at once, for durable objects too (opt-in):** an object runs one request at a time today, so waiting on a call blocks it. With this on, it takes other requests while one waits, as event cells do. Writes commit before each wait, so a request is no longer one transaction, and state can change across a wait. One at a time stays the default. Sources use it, up to a limit, and extend the broker's hold on slow messages. Spec and simulator first.
+   - **Many at once, for durable objects too (opt-in):** done on the branch `0.2` (`max_concurrent` on a durable process: CHANGELOG.md, `docs/src/processes.md`, `spec/Many.tla`). Left for sources: extending the broker's hold on slow messages.
    - **Save first (only where needed):** combd topics, several subscribers for one message, and brokers that can't redeliver. The source commits the message, then delivers it with durable sends (7).
    - **Who gets the messages:** the manifest can point a source at one process, like the `api` worker, with no subscribing code; or objects subscribe while running. Deliveries to a worker run in parallel up to a limit, or in order by key.
    - **The contract:** connect, receive, acknowledge, resume, and whether the broker can redeliver.

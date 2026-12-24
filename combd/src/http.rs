@@ -2671,6 +2671,22 @@ impl Loop<'_> {
                 }
                 continue;
             }
+            let out = match out {
+                WsOut::Call(to, m) => {
+                    if let Err(e) = self.call_from(name, &m, Some(Asker::Cell(to)), "") {
+                        self.call_reply(to, json_err(&e));
+                    }
+                    continue;
+                }
+                WsOut::Db(to, ask) => {
+                    match self.app.object_proc(name) {
+                        Some(proc) => self.db_ask(to, proc, ask),
+                        None => self.call_reply(to, json_err("its app is gone")),
+                    }
+                    continue;
+                }
+                o => o,
+            };
             let id = out.id();
             if let WsOut::Close(..) = out {
                 self.down(Down::SockClosed { name: name.to_string(), sock: id });
@@ -2679,7 +2695,7 @@ impl Loop<'_> {
                 WsOut::Send(_, m) => (1, m.into_bytes()),
                 WsOut::Binary(_, b) => (2, b),
                 WsOut::Close(_, code) => (8, code.to_be_bytes().to_vec()),
-                WsOut::Message(_) | WsOut::Job(_) | WsOut::Source => unreachable!("sent above"),
+                WsOut::Message(_) | WsOut::Job(_) | WsOut::Source | WsOut::Call(..) | WsOut::Db(..) => unreachable!("sent above"),
             };
             if Self::sock_node(id) != me {
                 if let Some(f) = &self.sh.fleet {
@@ -2821,7 +2837,7 @@ impl Loop<'_> {
         // The cells run anyone's code: what they say is checked as a host
         // call's is (a process they name: `start_call`, `db_ask`). What only
         // a fleet's cells say, to a node in none, is dropped.
-        if self.core.is_none() && matches!(m, Up::Ran { .. } | Up::Skipped { .. } | Up::Sealed { .. } | Up::Restored { .. } | Up::Idle(_) | Up::Anchor { .. }) {
+        if self.core.is_none() && matches!(m, Up::Ran { .. } | Up::Part { .. } | Up::Skipped { .. } | Up::Sealed { .. } | Up::Restored { .. } | Up::Idle(_) | Up::Anchor { .. }) {
             eprintln!("combd     the cells sent a fleet's message to a node in no fleet: dropped");
             return Ok(());
         }
@@ -2850,6 +2866,10 @@ impl Loop<'_> {
             }
             Up::Ran { name, req, reply, wrote, ws, rest } => {
                 self.core_ran(name, req, reply, wrote, ws, rest);
+                Ok(())
+            }
+            Up::Part { name, wrote, ws } => {
+                self.core_part(name, wrote, ws);
                 Ok(())
             }
             Up::Skipped { name, req } => {
@@ -4154,9 +4174,21 @@ impl Loop<'_> {
         match e {
             Effect::Call { op, call } => self.job(Job::Call { op, call, back: self.me }),
             Effect::Answer { req, ans } => {
-                let Some(fr) = self.freqs.remove(&req) else { return };
-                if matches!(ans, own::Answer::Done { .. }) && !fr.ws.is_empty() {
-                    let _ = self.apply_ws(&fr.name, fr.ws.clone());
+                let Some(mut fr) = self.freqs.remove(&req) else { return };
+                // A stretch's (`core_part`) has no answer.
+                let part = (fr.resp.is_none() && !fr.ws.is_empty()).then(|| fr.ws.iter().map(WsOut::len).sum());
+                let mut ws = std::mem::take(&mut fr.ws);
+                if !matches!(ans, own::Answer::Done { .. }) {
+                    // It never left: what the cell waits on is an error.
+                    for out in ws.drain(..) {
+                        if let WsOut::Call(to, _) | WsOut::Db(to, _) = out {
+                            self.call_reply(to, b"{\"error\":\"retry\",\"kind\":\"busy\",\"sent\":false}".to_vec());
+                        }
+                    }
+                }
+                let name = fr.name.clone();
+                if let Some(bytes) = part {
+                    self.down(Down::Left { name: fr.name.clone(), bytes });
                 }
                 // Its answer proves the state it ran on: alarm keys only
                 // older states needed may go.
@@ -4186,6 +4218,9 @@ impl Loop<'_> {
                     own::Answer::Redirect(_) | own::Answer::Moved(_) => Reply::new(503, "{\"error\":\"retry\"}"),
                 };
                 let _ = self.deliver(fr.origin, reply);
+                // After its answer: a socket it accepts is open from then on,
+                // and what's sent to it before would be lost.
+                let _ = self.apply_ws(&name, ws);
             }
             Effect::Run { obj: _, act, req } => {
                 let Some(fr) = self.freqs.get_mut(&req) else { return };
@@ -4360,6 +4395,26 @@ impl Loop<'_> {
         for (act, req, proof) in rest {
             self.core_on(own::Event::Ran { obj: own::obj_id(&name), act, req, changed: false, proof });
         }
+    }
+
+    /// The node's side of `Part`: a request of its own to the core, which
+    /// says when what it lets out may go. It's for the activation the cells
+    /// have: the line is in order, so what they said before a restore came
+    /// before it was heard of here.
+    fn core_part(&mut self, name: String, wrote: Option<Option<i64>>, ws: Vec<WsOut>) {
+        let own = self.owned.get_mut(&name).map(|f| {
+            if let Some(alarm) = wrote {
+                f.keys.committed(alarm);
+            }
+            (f.act, f.keys.seq())
+        });
+        let (act, seq) = own.unzip();
+        self.next_req += 1;
+        let req = self.next_req;
+        let act = act.unwrap_or_default();
+        self.freqs.insert(req, FReq { origin: Origin::Discard, name: name.clone(), cell_req: "".into(), hops: 0, act, resp: None, ws, retries: 0, seq });
+        self.reconcile(&name);
+        self.core_on(own::Event::Part { obj: own::obj_id(&name), act, req, changed: wrote.is_some() });
     }
 
     /// The node's side of `Skipped`.

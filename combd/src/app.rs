@@ -284,6 +284,13 @@ pub struct ForCells {
     pub gone: Vec<usize>,
 }
 
+impl Proc {
+    /// Its objects take other requests while one waits.
+    pub fn many(&self) -> bool {
+        self.durable && self.max_concurrent > 1
+    }
+}
+
 impl App {
     /// What the cells need of this `App`, if they have its programs up to
     /// `from`.

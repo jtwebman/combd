@@ -231,6 +231,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             "pin?" = { type = "string", pattern = "^[a-z0-9-]+(,[a-z0-9-]+)*$" }
             fallback = { type = "enum", values = ["nearest", "none"], default = "nearest" }
             scope = { type = "enum", values = ["zone", "region", "fleet"], default = "region" }
+            max_concurrent = { type = "int", min = 1, max = 1000, default = 1 }
             "body_kb?" = { type = "int", min = 1, max = 65536 }
             "memory_kb?" = { type = "int", min = 64, max = 4194304 }
             "#
@@ -291,7 +292,7 @@ fn settings_of(kind: &str) -> BTreeMap<String, Spec> {
     // module of the app's or requests from the internet, and its own.
     if let Some(k) = crate::builtin::find(kind) {
         let mut all = settings_of("combd:durable");
-        all.retain(|s, _| !["batch", "body_kb", "memory_kb"].contains(&s.as_str()));
+        all.retain(|s, _| !["batch", "body_kb", "memory_kb", "max_concurrent"].contains(&s.as_str()));
         all.extend(read(k.settings));
         return all;
     }
@@ -1400,6 +1401,10 @@ impl Manifest {
                 let at = format!("{}.{n}", p.ty());
                 // One combd ships runs as the app's own do, with settings of its own too.
                 let mut settings = if p.ty() == "pool" { BTreeMap::new() } else { fill(&at, "combd:user", &p.settings, &mut errs) };
+                // An object takes one request at a time, unless it says.
+                if p.ty() == "durable" && !p.settings.contains_key("max_concurrent") {
+                    settings.insert("max_concurrent".into(), 1.into());
+                }
                 if p.kind.starts_with("combd:") {
                     settings.extend(fill(&at, &p.kind, &p.settings, &mut errs));
                 }
@@ -1745,7 +1750,7 @@ routes = ["/slow"]
 hibernate_ms = 5
 [durable.obj]
 module = "api"
-max_concurrent = 4
+max_concurrent = 1001
 routes = ["/obj/:name"]
 [ws.api]
 module = "api"
@@ -1778,7 +1783,7 @@ callers = ["ghost"]
             "http.lonely: nothing can reach it",
             "http.ghost.module: no module modules/nomodule.wasm",
             "http.slow.hibernate_ms: unknown setting",
-            "durable.obj.max_concurrent: unknown setting",
+            "durable.obj.max_concurrent: 1001 is outside 1 to 1000",
             "durable.obj.routes: \"/obj/:name\": a durable object's route names it with :id",
             "ws.api: http.api has that name already",
             "ws.nowhere.routes: a ws process starts when a socket connects",

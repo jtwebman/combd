@@ -99,7 +99,9 @@ are no files, no sockets, and no sleeping.
 ### Event cells
 
 An `http` process whose module exports `on_request` is an event cell. One
-instance takes many requests at once.
+instance takes many requests at once. So does a `durable` one with
+[`max_concurrent`](processes.md#many-requests-at-once), which has the calls
+of an object too, but for those that wait.
 
 - `on_request(id: u64, ptr, len)` is a new request, its text at `ptr`
   from `alloc`.

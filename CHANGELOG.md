@@ -142,6 +142,13 @@
   the one managing the pool, those counted against `max` for good, until that
   node was back. With all of them on it, no query got a connection. Now
   they're given up once the node was quiet for a lease.
+- Durable objects can take other requests while one waits for a `call`, a
+  `fetch`, or a database: `max_concurrent` on a durable process, off by
+  default. Each stretch between two waits is a transaction of its own, and
+  nothing leaves at a wait before what the object wrote is safe. In
+  `combd-sdk`: `cell_async!(worker, async object)`.
+- Fixed: in a fleet, what an object sent to a WebSocket before accepting it
+  was lost, like the past messages `examples/chat` sends to who joins.
 
 ## 0.1.0 (2026-12-23)
 

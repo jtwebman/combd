@@ -1509,6 +1509,7 @@ mod tests {
     mod jobs;
     mod hostile;
     mod node_id;
+    mod many;
     mod queue;
     mod sources;
     mod env;

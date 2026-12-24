@@ -238,6 +238,32 @@ fail:
 | the receiver notes no ids | Once |
 | the receiver forgets ids under `low`, but not `low` itself | Once |
 
+**Many at once** (`Many.tla`, 2026-12-24). An object with `max_concurrent`
+takes other requests while one waits. A request runs in stretches, each a
+transaction that commits before what it asked for goes out. Four claims:
+nothing leaves, at a wait or at the end, that rests on a state the object
+could still lose (`Gate`); a message answered as done has done all its work
+(`NotLost`), and its last stretch never happens twice (`Once`); and an alarm
+is there to fire until its handler is done (`AlarmKept`). A crash or a
+takeover restores any state from the last proven one on, and a trap takes
+only the cell's memory. The first stretch may happen again: that's documented,
+not claimed. The code is `combd/src/cells/many.rs`. In a fleet, what a
+stretch lets out is an answer nobody waits for, to the ownership core
+(`Event::Part` in `combd/src/own.rs`), and the simulator runs requests in
+parts too.
+
+5,176,772 distinct states, no errors (42 seconds). Six known-bad versions
+must fail:
+
+| Bug | Caught by |
+|---|---|
+| a call leaves at its wait, before the state is proven | Gate |
+| ...only from a stretch that wrote nothing | Gate |
+| a stretch counts for whichever activation is current | Gate |
+| the first stretch notes the message as done | NotLost |
+| a repeat runs while the first is part-way | Once |
+| the first stretch clears the alarm | AlarmKept |
+
 Run `./check.sh` (needs Java; it fetches TLC 1.7.4 and checks its hash). The
 whole run takes about four and a half hours: an hour for the model with no
 wipes, an hour and a half for the wipe model, an hour and 20 minutes for

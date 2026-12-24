@@ -245,6 +245,7 @@ Each type takes these, all optional, checked against these ranges.
 | `timeout_ms` | 30000 (1 to 900000) | The longest a `call` to it waits for an answer. |
 | `mailbox` | 1000 (1 to 1000000) | Requests that may wait for an object. Past it, new ones get `503 {"error":"overloaded"}`. |
 | `batch` | 100 (1 to 10000) | The most waiting requests an object takes at once, if its module exports `handle_batch`. |
+| `max_concurrent` | 1 (1 to 1000) | Requests an object takes at once, others running [while one waits](processes.md#many-requests-at-once). Over 1, its module needs `on_request`, and `batch` isn't used. |
 | `placement` | `"nearest"` | In a fleet: `nearest`, `first`, `spread`, or `pin`. See [Running a fleet](fleet.md#placement). |
 | `pin` | none | Required for `placement = "pin"`. Regions or areas, like `"fra1,ams3"` or `"eu"`. |
 | `fallback` | `"nearest"` | For `pin`. `nearest` runs elsewhere while none of its regions is up. `none` waits. |
