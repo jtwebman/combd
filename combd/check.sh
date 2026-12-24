@@ -5,6 +5,8 @@
 # testsuite, and short runs of the differential and host fuzzers.
 # ./check.sh quick skips compiled modules, the spec testsuite, and the fuzzers.
 set -e
+# Never stop without a word: `set -e` alone says nothing.
+trap 's=$?; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT
 cd "$(dirname "$0")"
 # The line (plan.md, the second wall): a loop's cells (`cells.rs`) reach its
 # node only through it. They get their settings and deploys as messages,
@@ -42,8 +44,8 @@ fi
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
 for app in ../guest-sdk ../examples/quotes ../examples/chat; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
-for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1; done
-out=$(mktemp) && trap 'rm -f "$out"' EXIT
+for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1 || { echo "check: $ex/build.sh failed (run it to see why)"; exit 1; }; done
+out=$(mktemp) && trap 's=$?; rm -f "$out"; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT
 cargo test --release -q >"$out" 2>&1 || true
 grep -E "test result|FAILED|panicked" "$out"
 grep -q "test result: ok" "$out" && ! grep -q FAILED "$out" || { grep -E "^error" -A8 "$out" | head -30; echo "check: tests failed"; exit 1; }

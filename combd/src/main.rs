@@ -4442,9 +4442,14 @@ callers = ["api"]
         // by org, its batch is done long before acme's.
         let mut n = 20;
         loop {
-            let t = Instant::now();
-            assert_eq!(http_to(port, &host("acme", "shop"), "GET", &format!("/api/fib/{n}"), "").0, 200);
-            if t.elapsed() >= Duration::from_millis(20) || n >= 32 {
+            // The best of three: one slow answer on a busy machine would settle
+            // for less work, and then any stall outweighs it.
+            let best = (0..3).map(|_| {
+                let t = Instant::now();
+                assert_eq!(http_to(port, &host("acme", "shop"), "GET", &format!("/api/fib/{n}"), "").0, 200);
+                t.elapsed()
+            }).min().unwrap();
+            if best >= Duration::from_millis(20) || n >= 32 {
                 break;
             }
             n += 1;
