@@ -1,0 +1,12 @@
+# A chat: static/index.html, and one durable object per room.
+[app]
+name = "chat"
+# Locally, browsers send chat.localhost to 127.0.0.1.
+domains = ["chat.localhost"]
+
+[modules.chat]
+engine = "interpreted"
+
+[durable.room]
+module = "chat"
+routes = ["/room/:id/ws"]

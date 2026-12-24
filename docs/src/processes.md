@@ -141,8 +141,7 @@ once its writes are safe. The object's sockets are kept in its storage.
 When it goes quiet and leaves memory, its sockets stay open, and the next
 message wakes it. Pings never wake it.
 
-The Rust SDK doesn't wrap the WebSocket calls yet. See
-[Other languages](languages.md#the-host-abi).
+In Rust, that's the SDK's [`ws` module](rust-sdk.md#websockets-ws).
 
 ## WebSocket sessions
 

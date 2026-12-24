@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>chat</title>
+<style>
+  body { font: 16px/1.5 system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem }
+  #log { list-style: none; padding: 0; height: 60vh; overflow-y: auto; overflow-wrap: anywhere }
+  form { display: flex; gap: .5rem }
+  #text { flex: 1 }
+  input, button { font: inherit }
+</style>
+<h1 id="title"></h1>
+<p id="state" role="status">connecting</p>
+<ul id="log" aria-live="polite"></ul>
+<form id="form"><input id="text" aria-label="Message" maxlength="1000" autocomplete="off" autofocus><button>Send</button></form>
+<script>
+// The room is in the address: /?room=tea
+const $ = id => document.getElementById(id);
+const room = new URLSearchParams(location.search).get("room") || "lobby";
+const name = (prompt("Your name?") || "someone").trim().slice(0, 40) || "someone";
+$("title").textContent = document.title = room;
+let ws;
+
+function show(m) {
+  const li = document.createElement("li"), who = document.createElement("b");
+  who.textContent = m.name;
+  li.append(who, " " + m.text); // text, never HTML
+  $("log").append(li);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${scheme}://${location.host}/room/${encodeURIComponent(room)}/ws?name=${encodeURIComponent(name)}`);
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === "past") { $("log").replaceChildren(); m.messages.forEach(show); }
+    if (m.type === "said") show(m);
+    if (m.type === "here") $("state").textContent = `${m.n} here`;
+  };
+  ws.onclose = () => { $("state").textContent = "reconnecting"; setTimeout(connect, 1000 + Math.random() * 1000); };
+}
+
+$("form").onsubmit = e => {
+  e.preventDefault();
+  if (ws.readyState !== WebSocket.OPEN || !$("text").value.trim()) return;
+  ws.send($("text").value);
+  $("text").value = "";
+};
+connect();
+</script>
+</html>

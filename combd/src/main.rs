@@ -1456,6 +1456,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
+    mod sdk;
+
     const REQS: [&str; 5] = ["hello", "fib 20", "sieve 10000", "sort 5000", "nope"];
 
     fn answers<E: Engine>(eng: &E) -> Vec<Result<String, String>> {

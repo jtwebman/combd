@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed
+  events; accept or refuse; send, close, list, and broadcast, to all or all
+  but one. And `tick_every`. `examples/chat` is a chat, one object per room.
+
 ## 0.1.0 (2026-12-23)
 
 The first release: Durable Objects on your own machines, as one binary.
