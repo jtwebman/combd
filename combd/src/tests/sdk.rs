@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
-const GUEST_SDK: &str = r#"
+pub(super) const GUEST_SDK: &str = r#"
 [app]
 name = "sdk"
 [secrets]
@@ -16,12 +16,13 @@ REDIS_URL = { secret = "redis-url", type = "url" }
 [http.worker]
 module = "guest"
 routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*", "/fetch/*", "/quit/*", "/redis", "/claim/*"]
+callers = ["object"]
 max_concurrent = 1000
 fetch = ["127.0.0.1"]
 [durable.object]
 module = "guest"
 routes = ["/o/:id/*"]
-callers = ["worker"]
+callers = ["worker", "object"]
 fetch = ["127.0.0.1"]
 [pool.main]
 module = "combd:postgres"
@@ -37,7 +38,7 @@ callers = ["worker", "object"]
 
 /// A server for the crate in `dir` (built), with its manifest, or
 /// `manifest` in place of it.
-fn app(dir: &str, module: &str, manifest: Option<&str>) -> (u16, store::tempdir::Dir) {
+pub(super) fn app(dir: &str, module: &str, manifest: Option<&str>) -> (u16, store::tempdir::Dir) {
     let (from, app) = (std::path::Path::new(ROOT).join(dir), store::tempdir::Dir::new());
     // (An example's own, but for its domain: the tests ask for localhost.)
     let own = || std::fs::read_to_string(from.join("combd.toml")).unwrap().replace(&format!("domains = [\"{module}.localhost\"]"), "");
@@ -63,12 +64,12 @@ fn app(dir: &str, module: &str, manifest: Option<&str>) -> (u16, store::tempdir:
     (port, data)
 }
 
-fn get(port: u16, path: &str) -> (u16, Value) {
+pub(super) fn get(port: u16, path: &str) -> (u16, Value) {
     let (code, body) = http(port, "GET", path, "");
     (code, serde_json::from_str(&body).unwrap_or(json!(body)))
 }
 
-fn post(port: u16, path: &str, body: Value) -> (u16, Value) {
+pub(super) fn post(port: u16, path: &str, body: Value) -> (u16, Value) {
     let (code, body) = http(port, "POST", path, &body.to_string());
     (code, serde_json::from_str(&body).unwrap_or(json!(body)))
 }

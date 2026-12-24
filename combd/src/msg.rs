@@ -52,6 +52,12 @@ impl CellReq {
         (end, body, true)
     }
 
+    /// Its headers, a line each, if it has any.
+    pub fn head(&self) -> Option<&str> {
+        let (end, body, has) = self.split();
+        has.then(|| std::str::from_utf8(&self.0[end + 1..body.max(end + 1)]).ok())?
+    }
+
     pub fn body(&self) -> &[u8] {
         &self.0[self.split().1..]
     }

@@ -117,6 +117,11 @@ async fn worker(req: Request<'_>) -> Response {
         ("GET", "big") => Response::text(200, &"x".repeat(17 << 20)),
         ("GET", "big-ask") => ok(task::call(&json!({ "to": "object", "body": "x".repeat(2 << 20) })).await),
         ("POST", "call") => ok(task::call(&req.json()).await),
+        // A durable send's: which, and which try this is.
+        ("POST", "told") => {
+            task::call(&json!({ "to": "object", "id": "told", "method": "POST", "path": format!("/count?as={:?}", req.message_id().map(|m| m.1)) })).await;
+            Response::text(if req.header("combd-message-try") == Some("1") { 500 } else { 200 }, "")
+        }
         ("POST", "send") => Response::json(if task::send(&req.json()) { 202 } else { 507 }, &json!({})),
         ("POST", "pg") => {
             let v = req.json();
@@ -202,11 +207,45 @@ fn object(req: Request) -> Response {
             told(asked(&req.json()).send())
         }
         ("GET", "/kv") => Response::json(200, &json!(sql::run("SELECT k, v FROM kv ORDER BY k", &[]).unwrap_or_default())),
+        // Durable sends. `/post`: each of a list, then a crash if asked.
+        ("POST", "/post") => {
+            let ids: Vec<_> = req.json().as_array().unwrap().iter().map(combd_sdk::send_durable).collect();
+            assert!(req.query("crash").is_none(), "as asked");
+            Response::json(200, &json!(ids))
+        }
+        // `/take?as=<k>&fail=<n>`: count it, failing the first n times.
+        ("POST", "/take") => {
+            assert!(req.message_id().is_some());
+            let k = req.query("as").unwrap();
+            count(k);
+            let tries = sql::run("SELECT v FROM kv WHERE k = ?", &[json!(k)]).unwrap()[0][0].as_u64().unwrap();
+            let fail = req.query("fail").and_then(|n| n.parse().ok()).unwrap_or(0);
+            Response::text(if tries <= fail { 500 } else { 200 }, "")
+        }
+        // Done late: past the time its sender waits.
+        ("POST", "/slow") => {
+            combd_sdk::call(&json!({ "to": "worker", "method": "GET", "path": "/sleep/700" }));
+            count("slow");
+            Response::text(200, "")
+        }
+        ("JOBDONE", _) => {
+            count("leaked"); // the host's own: no cell should see one
+            Response::text(200, "")
+        }
+        ("UNSENT", _) => {
+            let m = req.json();
+            count(&format!("unsent {} {} {}", m["path"].as_str().unwrap(), m["status"], m["tries"]));
+            Response::text(200, "")
+        }
         ("POST", "/say") => match ws::broadcast(req.body, None) {
             Ok(n) => Response::json(200, &json!({ "sent": n })),
             Err(e) => Response::text(500, &e.to_string()),
         },
         ("POST", "/bytes") => reversed(req),
+        ("POST", "/count") => {
+            count(req.query("as").unwrap());
+            Response::text(200, "")
+        }
         ("TICK", _) => {
             let _ = ws::broadcast(&format!("tick {}", req.body), None);
             if req.body == "3" {

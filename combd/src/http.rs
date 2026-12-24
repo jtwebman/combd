@@ -574,6 +574,13 @@ pub enum Origin {
     Token(u64),
 }
 
+/// Who a `call`'s answer is for.
+enum Asker {
+    Cell(CallTo),
+    /// An object's durable send (`jobs.rs`), by its id.
+    Job(String, u64),
+}
+
 /// Between loops.
 enum Msg {
     /// Run this request on an object you own.
@@ -1715,7 +1722,7 @@ struct Loop<'a> {
     pg_handles: HashMap<u64, crate::pg::Lease>,
     next_handle: u64,
     /// `call`s out: id -> who waits, and when it gives up.
-    calls: HashMap<u64, (CallTo, Instant)>,
+    calls: HashMap<u64, (Asker, Instant)>,
     next_call: u64,
     /// The node's: where each request it handed the cells came from.
     tokens: HashMap<u64, Origin>,
@@ -2609,8 +2616,12 @@ impl Loop<'_> {
     fn apply_ws(&mut self, name: &str, ws: Vec<WsOut>) -> std::io::Result<()> {
         let me = self.sh.fleet.as_ref().map_or(0, |f| f.cfg.node);
         for out in ws {
+            if let WsOut::Job(j) = out {
+                self.job_send(name, j)?;
+                continue;
+            }
             if let WsOut::Message(m) = &out {
-                if let Err(e) = self.start_call(self.app.object_proc(name), m, None) {
+                if let Err(e) = self.start_call(self.app.object_proc(name), m, None, "") {
                     eprintln!("send from {name}: {e}");
                 }
                 continue;
@@ -2623,7 +2634,7 @@ impl Loop<'_> {
                 WsOut::Send(_, m) => (1, m.into_bytes()),
                 WsOut::Binary(_, b) => (2, b),
                 WsOut::Close(_, code) => (8, code.to_be_bytes().to_vec()),
-                WsOut::Message(_) => unreachable!("sent above"),
+                WsOut::Message(_) | WsOut::Job(_) => unreachable!("sent above"),
             };
             if Self::sock_node(id) != me {
                 if let Some(f) = &self.sh.fleet {
@@ -2775,7 +2786,7 @@ impl Loop<'_> {
                 None => Ok(()),
             },
             Up::Call { to, from, msg } => {
-                if let Err(e) = self.start_call(from, &msg, to) {
+                if let Err(e) = self.start_call(from, &msg, to.map(Asker::Cell), "") {
                     match to {
                         Some(to @ CallTo::Park(_)) => self.down(Down::Back { to, back: Back::Answer(json_err(&e)) }),
                         Some(to) => self.down(Down::Back { to, back: Back::Answer(json_err(&e)) }),
@@ -3617,7 +3628,7 @@ impl Loop<'_> {
     /// `call` (with someone to tell) or `send` (`to: None`) from process
     /// `from`. The manifest's `callers` decide; `Err` says why not. A call
     /// always ends in exactly one answer: the target's, or a timeout.
-    fn start_call(&mut self, from: usize, msg: &[u8], to: Option<CallTo>) -> Result<(), String> {
+    fn start_call(&mut self, from: usize, msg: &[u8], to: Option<Asker>, head: &str) -> Result<(), String> {
         let v: serde_json::Value = serde_json::from_slice(msg).map_err(|_| "want JSON: {\"to\", \"method\", \"path\", \"body\"}".to_string())?;
         let target = v["to"].as_str().ok_or("name the process: \"to\"")?;
         // The cells never have a newer app than the node's: a process past
@@ -3639,7 +3650,7 @@ impl Loop<'_> {
         }
         let bytes = v["body_b64"].as_str().map(|b| crate::ws::unbase64(b).ok_or("body_b64: not base64")).transpose()?;
         let body = bytes.as_deref().unwrap_or(v["body"].as_str().unwrap_or("").as_bytes());
-        let line = |kind: &str| CellReq::new(format!("{kind} {method} {path}"), body);
+        let line = |kind: &str| CellReq::with_head(format!("{kind} {method} {path}"), head, body);
         let timeout = v["timeout_ms"].as_u64().map_or(proc.timeout, |ms| Duration::from_millis(ms).min(proc.timeout));
         if v.get("ws").is_some() && (to.is_some() || !proc.socket) {
             return Err("\"ws\" goes straight to a session's socket: send it to a socket process, don't call".into());
@@ -3731,6 +3742,10 @@ impl Loop<'_> {
     /// A `call` is answered: tell whoever waits (once; a late answer is dropped).
     fn call_done(&mut self, id: u64, r: Reply) {
         let Some((to, _)) = self.calls.remove(&id) else { return };
+        let to = match to {
+            Asker::Cell(to) => to,
+            Asker::Job(name, id) => return self.job_answered(name, id, r.status, &String::from_utf8_lossy(&r.body[..r.body.len().min(500)])),
+        };
         // Bytes that aren't text can't go in JSON as they are: `body_b64` has
         // them, and `body` what can be read.
         let mut v = serde_json::json!({ "status": r.status, "body": String::from_utf8_lossy(&r.body) });
@@ -3750,7 +3765,26 @@ impl Loop<'_> {
         let late: Vec<u64> = self.calls.iter().filter(|(_, (_, at))| *at <= now).map(|(&id, _)| id).collect();
         for id in late {
             let (to, _) = self.calls.remove(&id).unwrap();
-            self.call_reply(to, json_err("timeout"));
+            match to {
+                Asker::Job(name, id) => self.job_answered(name, id, 0, "timeout"),
+                Asker::Cell(to) => self.call_reply(to, json_err("timeout")),
+            }
+        }
+    }
+
+    /// A durable send goes to its process, with what lets a receiving object
+    /// tell a repeat (`jobs.rs`).
+    fn job_send(&mut self, name: &str, j: crate::jobs::Job) -> std::io::Result<()> {
+        if let Err(e) = self.start_call(self.app.object_proc(name), &j.msg, Some(Asker::Job(name.to_string(), j.id)), &j.head(name)) {
+            self.job_answered(name.to_string(), j.id, 0, &e);
+        }
+        Ok(())
+    }
+
+    /// What came of it goes to its object, wherever that runs now.
+    fn job_answered(&mut self, name: String, id: u64, status: u16, why: &str) {
+        if let Err(e) = self.run_obj(Origin::Discard, name, crate::jobs::done(id, status, why)) {
+            eprintln!("a message's answer: {e}");
         }
     }
 
@@ -3788,6 +3822,7 @@ impl Loop<'_> {
         // mailbox, check; a core's request is new if what it carries is.
         let host_owes = |o: &Origin| matches!(o, Origin::Alarm { .. } | Origin::Tick);
         let new = !req.starts_with("do WSCLOSE ")
+            && !req.starts_with("do JOBDONE ")
             && match origin {
                 Origin::Fleet(r) => self.freqs.get(&r).is_some_and(|fr| !host_owes(&fr.origin)),
                 o => !host_owes(&o),

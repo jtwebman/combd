@@ -8,6 +8,7 @@
 use crate::stream;
 use crate::app::{App, ForCells, Sleep};
 use crate::cpu::{self, Cpu};
+use crate::jobs::{self, Note, Settled};
 use crate::engine::{CellVm, Engine, Outcome};
 use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
 use crate::msg::{frame, unframe, CellReq, Reply};
@@ -376,6 +377,21 @@ struct Task<E: Engine> {
     more: Vec<Origin>,
 }
 
+/// What came of starting a request on an object.
+enum Runs {
+    /// Its cell is at it.
+    Yes,
+    /// The host answered it (`finish_alone`).
+    Done,
+    /// There was nothing to do.
+    No,
+}
+
+/// A 2xx: a message answered so is done.
+fn ok_status(a: &[u8]) -> bool {
+    (200..300).contains(&crate::msg::status_of(a))
+}
+
 /// Who waits for an answer from the node.
 enum Waiter<E: Engine> {
     /// A cell of this loop's, and how it's paused (`park`'s `interp`).
@@ -443,6 +459,10 @@ struct Object<E: Engine> {
     /// Postgres handles it holds (pinned connections), and when one was last used.
     pg: Vec<u64>,
     pg_used: Instant,
+    /// The message the request at work is (`jobs.rs`): noted if it's done.
+    doing: Option<Note>,
+    /// What the alarm index was last told (one node), to tell it only of a change.
+    wake: Option<i64>,
 }
 
 impl<E: Engine> Object<E> {
@@ -462,6 +482,8 @@ impl<E: Engine> Object<E> {
             socks: None,
             pg: vec![],
             pg_used: Instant::now(),
+            doing: None,
+            wake: None,
         }
     }
 }
@@ -1886,8 +1908,11 @@ impl<E: Engine> CellLoop<'_, E> {
         let o = self.objects.get_mut(&name).expect("object of a running task");
         o.busy = false;
         o.last_used = Instant::now();
-        let dirty = std::mem::take(&mut cell.host().alarm_dirty) || matches!(origin, Origin::Alarm { .. });
+        let fired = std::mem::take(&mut cell.host().alarm_dirty) || matches!(origin, Origin::Alarm { .. });
+        let doing = o.doing.take();
+        let mut ws = ws;
         let mut ok = false;
+        let mut dirty = false;
         let mut new_alarm = None;
         let mut wrote = false;
         let mut joined = None;
@@ -1900,9 +1925,11 @@ impl<E: Engine> CellLoop<'_, E> {
                     Reply::new(500, "{\"error\":\"storage\"}")
                 }
                 Ok(a) => {
-                    let alarm = if dirty { db.alarm() } else { None };
+                    let jobs = jobs::commit(&db, doing.filter(|_| ok_status(&a)), &self.app, cell.proc, &mut ws);
+                    let alarm = if fired || jobs { db.wake() } else { None };
+                    dirty = fired || (jobs && alarm != o.wake);
                     // A new alarm goes in the index before the commit, so it can't be lost.
-                    if let Some(at) = alarm {
+                    if let Some(at) = alarm.filter(|_| dirty) {
                         if let Err(e) = self.cells.index.lock().unwrap().set(&name, Some(at)) {
                             eprintln!("object {name:?}: alarm index: {e}");
                         }
@@ -1931,6 +1958,10 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
             }
         };
+        // Its writes are gone, so what it would have sent is too.
+        if !ok {
+            ws.clear();
+        }
         // The rest of a batch: their own answers if it committed, else the
         // first's failure.
         let rest: Vec<(Origin, Reply)> = rest.into_iter().map(|(o, a)| (o, match a { Ok(a) if ok => Reply::from_cell(a), _ => reply.clone() })).collect();
@@ -1938,13 +1969,7 @@ impl<E: Engine> CellLoop<'_, E> {
             self.sockets_committed(&name, joined, &ws_drop);
         }
         if ok && dirty {
-            match new_alarm {
-                Some(at) => self.alarms.push(Reverse((at, name.clone()))),
-                // A cleared alarm leaves the index only after the commit.
-                None => {
-                    let _ = self.cells.index.lock().unwrap().set(&name, None);
-                }
-            }
+            self.next_wake(&name, new_alarm);
         }
         if let Origin::Alarm { tries, .. } = origin {
             self.alarm_done(&name, ok, tries);
@@ -1973,6 +1998,68 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         self.next_waiting(&name);
         out
+    }
+
+    /// One node: an object's next wake changed, and that's committed.
+    fn next_wake(&mut self, name: &str, at: Option<i64>) {
+        if let Some(o) = self.objects.get_mut(name) {
+            o.wake = at;
+        }
+        match at {
+            Some(at) => self.alarms.push(Reverse((at, name.to_string()))),
+            // A cleared alarm leaves the index only after the commit.
+            None => {
+                let _ = self.cells.index.lock().unwrap().set(name, None);
+            }
+        }
+    }
+
+    /// A request the host answers by itself, with no cell: a message's
+    /// answer or repeat, or messages that are due. Its transaction is open.
+    fn finish_alone(&mut self, name: &str, origin: Origin, reply: Reply) {
+        let proc = self.app.object_proc(name);
+        let Some(o) = self.objects.get_mut(name) else { return };
+        let mut ws = vec![];
+        let db = o.db.lock().unwrap();
+        jobs::commit(&db, None, &self.app, proc, &mut ws);
+        let at = db.wake();
+        if self.set.node.is_none() {
+            if let Err(e) = at.map_or(Ok(()), |at| self.cells.index.lock().unwrap().set(name, Some(at))) {
+                eprintln!("object {name:?}: alarm index: {e}");
+            }
+        }
+        let done = db.commit();
+        if let Err(e) = &done {
+            eprintln!("object {name:?}: commit failed: {e}");
+            db.rollback();
+        }
+        drop(db);
+        let (reply, wrote, mut ws) = match done {
+            Ok(w) => (reply, w, ws),
+            Err(_) => (Reply::new(500, "{\"error\":\"storage\"}"), false, vec![]),
+        };
+        if let Origin::Fleet(req) = origin {
+            let _ = self.up(Up::Ran { name: name.to_string(), req, reply, wrote: wrote.then_some(at), ws, rest: vec![] });
+            return;
+        }
+        if wrote {
+            o.committed += 1;
+            self.cells.stats.commits.fetch_add(1, Relaxed);
+        }
+        let held = o.committed > o.synced;
+        if held {
+            o.held.push((o.committed, origin, reply.clone(), std::mem::take(&mut ws)));
+        }
+        // (An alarm that fired is off the heap: put the next one on it, even
+        // if it's for the same time, as when there's more due than goes at once.)
+        if wrote && (at != o.wake || matches!(origin, Origin::Alarm { .. })) {
+            self.next_wake(name, at);
+        }
+        if held {
+            self.kick_sync(name);
+        } else {
+            let _ = self.release(Some(name), origin, reply, ws);
+        }
     }
 
     /// Start an fsync for an object if it has commits that aren't on disk
@@ -2059,7 +2146,11 @@ impl<E: Engine> CellLoop<'_, E> {
         if let Some(o) = self.objects.get(name) {
             let db = o.db.lock().unwrap();
             if db.begin().is_ok() && db.set_alarm(None).is_ok() && db.commit().is_ok() {
-                let _ = self.cells.index.lock().unwrap().set(name, None);
+                let next = db.wake();
+                let _ = self.cells.index.lock().unwrap().set(name, next);
+                if let Some(at) = next {
+                    self.alarms.push(Reverse((at, name.to_string())));
+                }
             } else {
                 db.rollback();
             }
@@ -2217,16 +2308,17 @@ impl<E: Engine> CellLoop<'_, E> {
             let (req, more) = self.batch_after(name, origin, req);
             let n = 1 + more.len() as u64;
             match self.run_object(name, origin, req, more.clone()) {
-                Ok(true) => {
+                Ok(Runs::Yes) => {
                     if n > 1 {
                         self.cells.stats.batched.fetch_add(n, Relaxed);
                     }
                     return;
                 }
-                Ok(false) => {
+                Ok(Runs::No) => {
                     self.fleet_skip(name, origin); // a stale alarm: nothing ran
                     continue;
                 }
+                Ok(Runs::Done) => continue,
                 Err(reply) => {
                     for o in std::iter::once(origin).chain(more) {
                         let _ = self.answer(o, reply.clone());
@@ -2242,7 +2334,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// WebSocket events, alarms, and beats go one at a time.
     fn batch_after(&mut self, name: &str, origin: Origin, first: CellReq) -> (CellReq, Vec<Origin>) {
         let max = self.app.procs[self.app.object_proc(name)].batch;
-        let plain = |o: &Origin, r: &CellReq| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.method(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS");
+        let plain = |o: &Origin, r: &CellReq| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.method(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") && jobs::note_of(r).is_none();
         let Some(o) = self.objects.get_mut(name) else { return (first, vec![]) };
         let takes = max > 1 && plain(&origin, &first) && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) && o.cell.as_mut().is_some_and(|c| c.vm.has_export("handle_batch"));
         if !takes {
@@ -2474,8 +2566,8 @@ impl<E: Engine> CellLoop<'_, E> {
             return;
         }
         match self.run_object(&name, origin, req, vec![]) {
-            Ok(true) => {}
-            Ok(false) => self.fleet_skip(&name, origin),
+            Ok(Runs::Yes | Runs::Done) => {}
+            Ok(Runs::No) => self.fleet_skip(&name, origin),
             Err(reply) => {
                 let _ = self.answer(origin, reply);
             }
@@ -2483,10 +2575,10 @@ impl<E: Engine> CellLoop<'_, E> {
     }
 
     /// Begin one request on an object: its warm cell (or a fresh one), inside
-    /// a transaction. `Ok(false)`: nothing to run (a stale alarm).
+    /// a transaction. `Ok(No)`: nothing to run (a stale alarm).
     /// `more`: a batch, the requests after the first (`req` holds them all,
     /// framed for `handle_batch`).
-    fn run_object(&mut self, name: &str, origin: Origin, mut req: CellReq, more: Vec<Origin>) -> Result<bool, Reply> {
+    fn run_object(&mut self, name: &str, origin: Origin, mut req: CellReq, more: Vec<Origin>) -> Result<Runs, Reply> {
         let (eng, app, code) = (self.eng, self.app.clone(), self.code.clone());
         let ticking = self.ticks.contains_key(name);
         let proc = app.object_proc(name);
@@ -2511,6 +2603,9 @@ impl<E: Engine> CellLoop<'_, E> {
         let gone: BTreeSet<u64> = self.ws_gone.get(name).cloned().unwrap_or_default();
         let o = self.objects.get_mut(name).unwrap();
         o.last_used = Instant::now();
+        o.doing = None;
+        // Answered by the host, with no cell.
+        let mut alone = None;
         {
             let db = o.db.lock().unwrap();
             if let Err(e) = db.begin() {
@@ -2523,9 +2618,10 @@ impl<E: Engine> CellLoop<'_, E> {
                     Some(t) if t <= now_ms() => {
                         let _ = db.set_alarm(None); // the handler can set a new one
                     }
+                    _ if db.wake().is_some_and(|t| t <= now_ms()) => alone = Some(Reply::new(200, "")),
                     _ => {
                         db.rollback();
-                        return Ok(false);
+                        return Ok(Runs::No);
                     }
                 }
             }
@@ -2535,18 +2631,39 @@ impl<E: Engine> CellLoop<'_, E> {
                     Some(t) if t <= now_ms() => {
                         let _ = db.set_alarm(None); // the handler can set a new one
                     }
-                    t => {
+                    _ if db.wake().is_some_and(|t| t <= now_ms()) => alone = Some(Reply::new(200, "")),
+                    _ => {
+                        let t = db.wake();
                         db.rollback();
                         if let Some(t) = t.filter(|t| *t != at) {
                             self.alarms.push(Reverse((t, name.to_string())));
                         }
-                        return Ok(false);
+                        return Ok(Runs::No);
                     }
                 }
+            }
+            let kept = if req.starts_with("do JOBDONE ") {
+                jobs::settle(&db, &req, now_ms()).map(|s| match s {
+                    Settled::Kept => alone = Some(Reply::new(200, "")),
+                    Settled::GivenUp(tell) => req = tell,
+                })
+            } else {
+                jobs::note_of(&req).map_or(Ok(()), |n| {
+                    db.job_seen(&n).map(|seen| if seen { alone = Some(Reply::new(200, "{\"repeat\":true}")) } else { o.doing = Some(n) })
+                })
+            };
+            if let Err(e) = kept {
+                eprintln!("object {name:?}: its messages: {e}");
+                db.rollback();
+                return Err(Reply::new(500, "{\"error\":\"storage\"}"));
             }
             if o.socks.is_none() {
                 o.socks = Some(db.sockets().into_iter().collect());
             }
+        }
+        if let Some(reply) = alone {
+            self.finish_alone(name, origin, reply);
+            return Ok(Runs::Done);
         }
         // Gone sockets leave the list in this request's transaction; the
         // rest are the ones it may use (and, for a handshake, its own: sends
@@ -2591,7 +2708,7 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         o.busy = true;
         self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), ws_open, ws_drop, pg: vec![], ev: None, more });
-        Ok(true)
+        Ok(Runs::Yes)
     }
 
     /// The cells' side of a drop: the object leaves memory, and its file goes.
@@ -2649,7 +2766,7 @@ impl<E: Engine> CellLoop<'_, E> {
             Ok(db) => {
                 self.cells.stats.objects_live.fetch_add(1, Relaxed);
                 self.cells.stats.objects_opened.fetch_add(1, Relaxed);
-                let alarm = db.alarm();
+                let alarm = db.wake();
                 self.objects.insert(name.clone(), Object::new(db));
                 Some(alarm)
             }
@@ -2703,6 +2820,7 @@ impl<E: Engine> CellLoop<'_, E> {
         o.busy = false;
         o.last_used = Instant::now();
         let (mut committed, mut wrote) = (None, None);
+        let (doing, mut ws) = (o.doing.take(), ws);
         let reply = {
             let db = o.db.lock().unwrap();
             match answer {
@@ -2710,11 +2828,11 @@ impl<E: Engine> CellLoop<'_, E> {
                     db.rollback();
                     Reply::new(500, "{\"error\":\"storage\"}")
                 }
-                Ok(a) => match db.commit() {
+                Ok(a) => match { jobs::commit(&db, doing.filter(|_| ok_status(&a)), &self.app, cell.proc, &mut ws); db.commit() } {
                     Ok(w) => {
                         o.cell = Some(cell);
                         committed = Some(ws_accepted(&a, ws_open));
-                        wrote = w.then(|| db.alarm());
+                        wrote = w.then(|| db.wake());
                         Reply::from_cell(a)
                     }
                     Err(e) => {

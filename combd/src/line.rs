@@ -975,6 +975,13 @@ impl W<'_> {
                 self.u64(*id);
                 self.u16(*code);
             }
+            WsOut::Job(j) => {
+                self.u8(4);
+                self.u64(j.id);
+                self.u64(j.low);
+                self.u32(j.tries);
+                self.bytes(&j.msg);
+            }
             WsOut::Message(m) => {
                 self.u8(3);
                 self.bytes(m);
@@ -1141,6 +1148,7 @@ impl<'a> Rd<'a> {
             1 => WsOut::Binary(self.u64()?, self.bytes()?),
             2 => WsOut::Close(self.u64()?, self.u16()?),
             3 => WsOut::Message(self.bytes()?),
+            4 => WsOut::Job(crate::jobs::Job { id: self.u64()?, low: self.u64()?, tries: self.u32()?, msg: self.bytes()? }),
             _ => return None,
         })
     }
@@ -1225,7 +1233,7 @@ mod tests {
             Up::Answer { token: 7, reply: Reply::new(200, "{}") },
             Up::Call { to: Some(CallTo::Ev(1, 2, 3)), from: 4, msg: b"{\"to\":\"x\"}".to_vec() },
             Up::Call { to: None, from: 0, msg: vec![] },
-            Up::Ws { name: "o".into(), out: vec![WsOut::Send(1, "hi".into()), WsOut::Binary(2, vec![9]), WsOut::Close(3, 1011), WsOut::Message(vec![1])] },
+            Up::Ws { name: "o".into(), out: vec![WsOut::Send(1, "hi".into()), WsOut::Binary(2, vec![9]), WsOut::Close(3, 1011), WsOut::Message(vec![1]), WsOut::Job(crate::jobs::Job { id: 7, low: 5, tries: 2, msg: vec![1, 2] })] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(503, "x"), wrote: Some(Some(-1)), ws: vec![], rest: vec![(6, Reply::new(200, "a"))] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: Some(None), ws: vec![WsOut::Send(1, "m".into())], rest: vec![] },
             Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: None, ws: vec![], rest: vec![] },

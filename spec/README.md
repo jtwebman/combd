@@ -219,6 +219,25 @@ versions must fail:
 
 All five were in the code.
 
+**Durable sends** (`Jobs.tla`, 2026-12-23). An object keeps a message with
+its writes and sends it until it's answered. Two claims: a message its
+sender heard was done has done its work in every state the receiver could
+come back in (`NotLost`), and none does its work twice (`Once`). Each message
+carries `low`, the id under which all of its sender's are finished, so the
+receiver can forget those. The code is `combd/src/jobs.rs`; its test walks
+the same world at random on real tables.
+
+360,817 distinct states, no errors (seconds). Five known-bad versions must
+fail:
+
+| Bug | Caught by |
+|---|---|
+| a message leaves before its state is proven | NotLost |
+| `low` is read from a state not yet proven | NotLost |
+| the receiver answers before it's proven | NotLost |
+| the receiver notes no ids | Once |
+| the receiver forgets ids under `low`, but not `low` itself | Once |
+
 Run `./check.sh` (needs Java; it fetches TLC 1.7.4 and checks its hash). The
 whole run takes about four and a half hours: an hour for the model with no
 wipes, an hour and a half for the wipe model, an hour and 20 minutes for

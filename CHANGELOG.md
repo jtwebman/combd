@@ -69,6 +69,13 @@
   loops keep serving. A line with a limit (`queue`), turns between
   organizations, a hard time limit (`run_ms`), and a job whose client hangs
   up is stopped. `examples/render`.
+- Durable sends: `send_durable` keeps an object's message with its writes and
+  sends it until it's answered with a 2xx, across crashes, restarts, and
+  moves. A receiving object does each one once. With a delay, retries that
+  back off, and an `UNSENT` request if it's given up on. The protocol is
+  model-checked (`spec/Jobs.tla`).
+- If an object's commit fails on a single node, what its request would have
+  sent (WebSocket messages, `send`s) is no longer sent.
 
 ## 0.1.0 (2026-12-23)
 

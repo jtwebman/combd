@@ -103,6 +103,12 @@ impl<'a> Request<'a> {
         self.header("combd-client-ip")
     }
 
+    /// For a durable send (`send_durable`): which object it's from and its
+    /// number there, the same each time it comes. No client can make it up.
+    pub fn message_id(&self) -> Option<(&'a str, u64)> {
+        Some((self.header("combd-message-from")?, self.header("combd-message-id")?.parse().ok()?))
+    }
+
     /// The path without its query string.
     pub fn route(&self) -> &'a str {
         self.path.split('?').next().unwrap_or("")
@@ -232,6 +238,7 @@ mod host {
         pub fn call(ptr: *const u8, len: u32) -> u32;
         pub fn fetch(ptr: *const u8, len: u32) -> u32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
+        pub fn send_durable(ptr: *const u8, len: u32) -> i64;
         pub fn pg_read(ptr: *mut u8, cap: u32) -> u32;
         pub fn pg_query(handle: u64, ptr: *const u8, len: u32) -> u32;
         pub fn body_read(cap: u32) -> i32;
@@ -402,6 +409,25 @@ pub fn call(msg: &Value) -> Value {
 pub fn send(msg: &Value) -> bool {
     let m = to_json(msg);
     unsafe { host::send(m.as_ptr(), m.len() as u32) == 1 }
+}
+
+/// Tell another process, for certain: an object's only. The message is kept
+/// with this request's writes (a request that fails sends nothing), and sent
+/// until it's answered with a 2xx, across crashes and restarts. As `send`'s,
+/// with two settings more: `"delay_ms"`, to go later, and `"max_retries"`
+/// (20, about an hour). After those, this object gets an `UNSENT` request,
+/// its body the message with the last `"status"` and `"error"`.
+///
+/// A receiving object does each message once; a worker may see one twice,
+/// and tells by `Request::message_id`. Its id is the result; `None`: 10,000
+/// are waiting already.
+#[cfg(target_arch = "wasm32")]
+pub fn send_durable(msg: &Value) -> Option<u64> {
+    let m = to_json(msg);
+    match unsafe { host::send_durable(m.as_ptr(), m.len() as u32) } {
+        0 => None,
+        id => Some(id as u64),
+    }
 }
 
 /// An environment variable: the app's vars and secrets (`combd.toml`,

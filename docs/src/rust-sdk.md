@@ -198,6 +198,19 @@ request succeeds. It returns `false` if too much is queued. The target
 must list this process in its `callers`. The fields are in
 [Processes](processes.md#calls-between-processes).
 
+In an object, `send_durable` sends a message for certain, across crashes and
+restarts ([how it works](processes.md#durable-sends)):
+
+```rust
+let id = combd_sdk::send_durable(&json!({
+    "to": "mailer", "path": "/welcome", "body": user, "max_retries": 5,
+}));                                     // None: 10,000 are waiting already
+```
+
+If it's given up on, the object gets an `UNSENT` request. In a worker that
+receives one, `req.message_id()` is the same each time it comes: the object
+it's from, and its number there.
+
 ## `env` and `now_ms`
 
 ```rust

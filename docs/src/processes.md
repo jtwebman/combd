@@ -330,3 +330,40 @@ out. If the answer isn't text, `body_b64` has its bytes too. A waiting cell is p
 object, that's once its writes are safe. It's refused when too much is
 queued, past 1 MB a message or 16 MB a request in all. A process may list
 itself in its own `callers`, to send itself a message after it answers.
+
+### Durable sends
+
+A `send` is in memory until it goes out, so a crash can lose it. An object
+can send one for certain, with `send_durable`. The message is the same JSON,
+and is kept in the object's storage:
+
+- It commits with the request's writes. A request that fails sends nothing.
+- It's sent until it's answered with a 2xx. An error, a timeout, or a dead
+  node, and it goes again: after 1 s, then twice as long each time, up to 5
+  minutes between tries. It outlives restarts, and in a fleet, its node.
+- **A receiving object does each message once.** The host notes its id in the
+  same commit as the work, and answers a repeat by itself. An answer that
+  isn't a 2xx means "not done": its writes are kept, as always, and the
+  message comes again.
+- **A worker may see a message twice**, as it has nowhere to note it. It gets
+  `combd-message-from` and `combd-message-id`, the same each time, and
+  `combd-message-try`. No client can make these up.
+- Messages can pass each other. Don't count on their order.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `delay_ms` | 0 | Go this much later, up to a year. |
+| `max_retries` | 20 (about an hour) | Tries after the first, up to 1000. |
+| `timeout_ms` | the process's | How long to wait for each answer. |
+
+After the last try, the sender gets an `UNSENT` request, `do UNSENT /<id>`,
+with the message as its body and the last `status` (0: no answer), `error`,
+and `tries` added. The work may still have been done, if only the answer was
+lost.
+
+An object can have 10,000 messages waiting, of up to 1 MB each. Past that,
+`send_durable` says no. Nobody waits for an answer: a receiver that has one
+to give sends a message back.
+
+While a fleet updates from 0.1, a node still on 0.1 sends no durable
+messages, and an object there can't tell a repeat.

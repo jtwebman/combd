@@ -142,19 +142,22 @@ pub enum WsOut {
     Close(u64, u16),
     /// `send` to another process (its JSON).
     Message(Vec<u8>),
+    /// A durable send, on its way (again): `jobs.rs`.
+    Job(crate::jobs::Job),
 }
 
 impl WsOut {
     pub fn id(&self) -> u64 {
         match self {
             WsOut::Send(id, _) | WsOut::Binary(id, _) | WsOut::Close(id, _) => *id,
-            WsOut::Message(_) => 0,
+            WsOut::Message(_) | WsOut::Job(_) => 0,
         }
     }
     fn len(&self) -> usize {
         match self {
             WsOut::Send(_, m) => m.len(),
             WsOut::Binary(_, b) | WsOut::Message(b) => b.len(),
+            WsOut::Job(j) => j.msg.len(),
             WsOut::Close(..) => 0,
         }
     }
@@ -341,6 +344,19 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 st.ws_out.push(WsOut::Message(mem.read(arg(0)? as u32, len as u32).ok_or("send: bad pointer")?));
                 1
             }
+        }
+        // `send_durable(ptr, len)`: the same message, kept in the object's
+        // storage with this request's writes, and sent until it's answered
+        // with a 2xx (`jobs.rs`). Its id is the result; 0: too many wait.
+        ("combd", "send_durable") => {
+            let db = st.db.as_ref().ok_or("send_durable: this cell has no storage: only an object can")?;
+            let len = arg(1)?;
+            if len > crate::jobs::MAX_MSG as u64 {
+                return Err("send_durable: over 1 MB".into());
+            }
+            let msg = mem.read(arg(0)? as u32, len as u32).ok_or("send_durable: bad pointer")?;
+            let due = crate::jobs::first_due(&msg, now_ms())?;
+            db.lock().unwrap().job_add(&msg, due).map_err(|e| format!("send_durable: {e}"))?.unwrap_or(0)
         }
         ("combd", name @ ("pg_open" | "pg_query" | "pg_close" | "call" | "fetch")) => {
             if !st.can_park {

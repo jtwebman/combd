@@ -277,6 +277,26 @@ impl Db {
         r
     }
 
+    /// When the object must next run: its alarm, or a message due (`jobs.rs`).
+    /// This is what the alarm index holds.
+    pub fn wake(&self) -> Option<i64> {
+        self.alarm().into_iter().chain(self.job_next()).min()
+    }
+
+    /// The host's own statements: the authorizer lets them at `_combd...`.
+    pub(crate) fn hosted<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        self.host.store(true, Relaxed);
+        let r = f(&self.conn);
+        self.host.store(false, Relaxed);
+        r
+    }
+
+    /// The same, for ones that write, in the open transaction.
+    pub(crate) fn hosted_write<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        self.wrote.set(true);
+        self.hosted(f)
+    }
+
     /// Set or clear the alarm, inside the open transaction.
     pub fn set_alarm(&self, at: Option<i64>) -> rusqlite::Result<()> {
         self.wrote.set(true);

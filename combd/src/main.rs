@@ -58,6 +58,7 @@ mod fuzz_host;
 mod fuzz_ipc;
 mod http;
 mod interp;
+mod jobs;
 mod kv;
 mod line;
 #[cfg(feature = "wasmtime")]
@@ -1459,6 +1460,7 @@ mod tests {
     mod events;
     mod cpu;
     mod edge;
+    mod jobs;
     mod streams;
     use super::*;
     use std::collections::HashMap;
