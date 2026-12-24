@@ -258,7 +258,7 @@ impl Db {
 
     /// Is that message still on its way (or waiting for its next try)?
     pub fn job_waits(&self, id: i64) -> rusqlite::Result<bool> {
-        Ok(self.job(id)?.is_some())
+        Ok(self.has_jobs() && self.hosted(|c| c.prepare_cached("SELECT 1 FROM _combd_out WHERE id = ?")?.exists([id]))?)
     }
 
     fn job(&self, id: i64) -> rusqlite::Result<Option<(u32, Vec<u8>)>> {

@@ -176,6 +176,9 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
     if !line.ends_with(b"\r\n") {
         return Err(odd("Redis closed in the middle of an answer, or doesn't speak its protocol"));
     }
+    if line.len() < 3 {
+        return Err(odd("an empty line"));
+    }
     let fits = spend(line.len() + EACH);
     if !fits && !on {
         return Ok(Val::Big);
@@ -187,8 +190,9 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
         b'+' => Ok(Val::Bytes(text.to_vec())),
         b'-' => Ok(Val::Error(String::from_utf8_lossy(text).into_owned())),
         b':' => number().map(Val::Int),
+        // (Even a nil takes room, in a list of them that never ends.)
         b'$' => match number()? {
-            -1 => Ok(Val::Nil),
+            -1 => Ok(if fits { Val::Nil } else { Val::Big }),
             n if n >= 0 => {
                 if !fits || !spend(n as usize) {
                     let all = n as u64 + 2;
@@ -208,7 +212,7 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
             _ => Err(odd("a length below nothing")),
         },
         b'*' => match number()? {
-            -1 => Ok(Val::Nil),
+            -1 => Ok(if fits { Val::Nil } else { Val::Big }),
             n if n >= 0 && depth < MAX_DEPTH => {
                 let mut l = vec![];
                 for _ in 0..n {
@@ -218,7 +222,7 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
                         v => l.push(v),
                     }
                 }
-                Ok(Val::List(l))
+                Ok(if fits { Val::List(l) } else { Val::Big })
             }
             _ => Err(odd("a list below nothing, or too deep")),
         },

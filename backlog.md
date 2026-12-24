@@ -21,6 +21,12 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
   - The limits on a statement (100 ms) and on a request's host time (1 s) are
     wall time, so a busy machine can stop a request that did little.
     `a_big_wal_is_checkpointed_once` may fail there for this reason.
+- An object with a timer far off that also sends many durable messages: each
+  receiver remembers all of them until that timer goes (the sender's lowest
+  id on its list doesn't move). A delayed message could get its id as it goes.
+- A `call`'s message is read as JSON on the event loop, up to its size limit.
+- One row of a hostile Postgres can still be as big as its protocol allows:
+  the client library reads it whole.
 - Articles: the 11 days down and the $90 of writes; moving off celld.
 
 ## 0.2.0, in order: ready to host a real product

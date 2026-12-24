@@ -228,11 +228,18 @@ pub fn answered(db: &Db, cfg: &Cfg, job: i64, ok: Option<&[u8]>, now: i64) -> Re
     tables(db)?;
     // An answer that isn't JSON (`ok`, or nothing) lists none to try again.
     let v: Value = ok.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
+    // (The first, if it names one twice.)
+    let mut said = std::collections::HashMap::new();
+    for m in v["retry"].as_array().into_iter().flatten() {
+        if let Some(id) = m["id"].as_i64() {
+            said.entry(id).or_insert(m);
+        }
+    }
     let again = |id: i64| -> Option<i64> {
         if ok.is_none() {
             return Some(cfg.delay);
         }
-        let m = v["retry"].as_array()?.iter().find(|m| m["id"].as_i64() == Some(id))?;
+        let m = said.get(&id)?;
         Some(delay(m).flatten().unwrap_or(cfg.delay))
     };
     let rows: Vec<(i64, u32)> = db.hosted(|c| c.prepare_cached("SELECT id, tries FROM _combd_queue WHERE batch = ? ORDER BY id")?.query_map([job], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()).map_err(sql)?;
@@ -252,6 +259,8 @@ pub fn answered(db: &Db, cfg: &Cfg, job: i64, ok: Option<&[u8]>, now: i64) -> Re
     Ok(())
 }
 
+const BEHIND: &str = "queue: its dead_letter_queue is behind";
+
 /// Out of tries.
 fn bury(db: &Db, cfg: &Cfg, id: i64, tries: u32, now: i64) -> Result<(), String> {
     let Some(dead) = &cfg.dead else {
@@ -264,7 +273,7 @@ fn bury(db: &Db, cfg: &Cfg, id: i64, tries: u32, now: i64) -> Result<(), String>
     let msg = json!({ "to": dead, "method": "POST", "path": "/", "body": put, "max_retries": 1000 });
     // Too many on their way already: this fails, and the batch's answer
     // comes again, so it isn't lost.
-    db.job_add(msg.to_string().as_bytes(), now).map_err(sql)?.map(|_| ()).ok_or("queue: its dead_letter_queue is behind".into())
+    db.job_add(msg.to_string().as_bytes(), now).map_err(sql)?.map(|_| ()).ok_or(BEHIND.into())
 }
 
 /// Send what's ready, as many batches as may be at work, and say when to
@@ -274,13 +283,17 @@ pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<Option<i64>, String> {
     // A batch whose send is over, and whose answer never got here (the
     // object crashed on it, over and over): its messages are out no more.
     let outs: Vec<i64> = db.hosted(|c| c.prepare_cached("SELECT DISTINCT batch FROM _combd_queue WHERE batch > 0")?.query_map([], |r| r.get(0))?.collect()).map_err(sql)?;
+    let mut wake = None;
     for job in outs {
         if !db.job_waits(job).map_err(sql)? {
-            answered(db, cfg, job, None, now)?;
+            match answered(db, cfg, job, None, now) {
+                // What's left of it is looked at again.
+                Err(e) if e == BEHIND => wake = Some(now + 5000),
+                r => r?,
+            }
         }
     }
     let mut out: usize = db.hosted(|c| c.query_row("SELECT count(DISTINCT batch) FROM _combd_queue WHERE batch > 0", [], |r| r.get::<_, i64>(0))).map_err(sql)? as usize;
-    let mut wake = None;
     while out < cfg.at_once {
         let mut ready: Vec<(i64, i64, i64, u32, String)> = vec![];
         let mut bytes = 0;
@@ -311,14 +324,18 @@ pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<Option<i64>, String> {
         if ready.is_empty() || next.is_some() {
             // One that's due later may fill it: look then too.
             let later: Option<i64> = db.hosted(|c| c.query_row("SELECT min(due) FROM _combd_queue WHERE batch = 0 AND due > ?", [now], |r| r.get(0))).map_err(sql)?;
-            wake = next.into_iter().chain(later).min();
+            wake = wake.into_iter().chain(next).chain(later).min();
             break;
         }
         let messages: Vec<Value> = ready.iter().map(|(id, _, at, tries, body)| json!({ "id": id, "time": at, "attempts": tries + 1, "body": serde_json::from_str::<Value>(body).unwrap_or_default() })).collect();
         let body = json!({ "queue": cfg.name, "messages": messages }).to_string();
         // Its own retries, not the send's: each of its messages counts them.
         let msg = json!({ "to": cfg.consumer, "method": "QUEUE", "path": "/", "body": body, "max_retries": 0, "tell": true });
-        let Some(job) = db.job_add(msg.to_string().as_bytes(), now).map_err(sql)? else { break };
+        let Some(job) = db.job_add(msg.to_string().as_bytes(), now).map_err(sql)? else {
+            // Too many on their way, dead letters: their answers don't come here.
+            wake = Some(now + 5000);
+            break;
+        };
         db.hosted_write(|c| {
             let mut st = c.prepare_cached("UPDATE _combd_queue SET batch = ?, tries = tries + 1 WHERE id = ?")?;
             ready.iter().try_for_each(|r| st.execute([job as i64, r.0]).map(|_| ()))
@@ -402,6 +419,39 @@ mod tests {
         answer(&db, &c, 1, Some(Value::Null), 1400);
         assert_eq!(out(&db)[&3], [(5, 1), (6, 1), (7, 1)]);
         assert_eq!(sums(&db).unwrap().0, 4, "1, 2 and 3 are done");
+    }
+
+    /// Its dead letters have nowhere to go, and are as many as may wait: the
+    /// queue looks again by itself, as their answers don't come to it.
+    #[test]
+    fn a_queue_behind_on_its_dead_looks_again() {
+        let dir = Dir::new();
+        let (db, mut c) = (Db::open(&path_for(&dir.0, "a")).unwrap(), cfg());
+        (c.dead, c.retries) = (Some("lost".into()), 0);
+        putting(&db, &c, 0, &[json!("a"), json!("b"), json!("c")]);
+        tx(&db, || {
+            while db.job_add(b"{}", 1 << 50).map_err(sql)?.is_some() {}
+            Ok(())
+        });
+        // Its batch is over, and the answer never came: all three are to be
+        // buried, and there's room for only the one the batch had.
+        tx(&db, || {
+            crate::jobs::settle(&db, &crate::jobs::done(1, 200, ""), 10).unwrap();
+            beat_to(&db, &c, 10)
+        });
+        assert_eq!((sums(&db).unwrap().0, db.alarm()), (2, Some(5010)), "one went, two wait");
+        // And one that has nothing out, and no room for its batch.
+        tx(&db, || {
+            db.hosted_write(|c| c.execute("DELETE FROM _combd_queue", [])).map_err(sql)?;
+            let Put::Ids(_) = put(&db, br#"{"messages":[{"body":1},{"body":2},{"body":3}]}"#, 20)? else { panic!() };
+            beat_to(&db, &c, 20)
+        });
+        assert_eq!(db.alarm(), Some(5020));
+        tx(&db, || {
+            db.hosted_write(|c| c.execute("DELETE FROM _combd_out", [])).map_err(sql)?;
+            beat_to(&db, &c, 5020)
+        });
+        assert_eq!(out(&db).len(), 1, "there's room, and it goes");
     }
 
     #[test]

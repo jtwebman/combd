@@ -269,10 +269,10 @@ fn work_part_way_outlives_its_node() {
 }
 
 fn part_way(port: u16) {
-    assert_eq!(post(port, "/o/a/alarm?ms=2500", json!("")).0, 200);
-    assert_eq!(post(port, "/o/a/post", json!([to("b", "/take?as=m&ms=2500")])).0, 200);
-    let _two = go(port, "POST", "/o/c/two?ms=2500&as=c");
-    assert!(eventually(2000, || kv(port, "a") == json!({ "alarm first": 1 }) && kv(port, "b") == json!({ "m first": 1 }) && kv(port, "c") == json!({ "c before": 1 })), "{} {}", kv(port, "a"), kv(port, "b"));
+    assert_eq!(post(port, "/o/a/alarm?ms=8000", json!("")).0, 200);
+    assert_eq!(post(port, "/o/a/post", json!([to("b", "/take?as=m&ms=8000")])).0, 200);
+    let _two = go(port, "POST", "/o/c/two?ms=8000&as=c");
+    assert!(eventually(7000, || kv(port, "a") == json!({ "alarm first": 1 }) && kv(port, "b") == json!({ "m first": 1 }) && kv(port, "c") == json!({ "c before": 1 })), "{} {}", kv(port, "a"), kv(port, "b"));
 }
 
 fn finished(port: u16) {

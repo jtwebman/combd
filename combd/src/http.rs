@@ -782,8 +782,11 @@ struct Owned {
     act: Act,
     keys: AlarmKeys,
     seal_wait: Option<(Act, Vec<u8>)>,
-    /// An image taken at a seal, until the core says to put it.
+    /// An image taken at a seal, until the core says to put it. `asked` is
+    /// its key, from when the cells were asked for it: the one they say
+    /// could be any key of the bucket's, if a cell broke out.
     image: Option<(String, Vec<u8>)>,
+    asked: Option<String>,
 }
 
 /// A parsed request.
@@ -1689,7 +1692,7 @@ struct Loop<'a> {
     owned: HashMap<String, Owned>,
     /// Restores the cells are doing: what the bucket listed of each one's
     /// alarm keys.
-    restore_index: HashMap<(String, Act), Vec<String>>,
+    restore_index: HashMap<(String, Act), (Vec<String>, Option<String>)>,
     /// Objects the cells say hold a database session or have a beat
     /// (`Up::Anchor`); and, the cells', what they've said.
     anchored: std::collections::HashSet<String>,
@@ -2577,7 +2580,12 @@ impl Loop<'_> {
             CallTo::Park(_) => ("pg_open", "pg_query"),
             CallTo::Ev(..) => ("pg_open_async", "pg_query_async"),
         };
-        let binding = |req: &[u8]| serde_json::from_slice::<serde_json::Value>(req).ok().and_then(|v| v["db"].as_str().map(String::from));
+        // Only that: the rest can be megabytes, and this is everyone's loop.
+        #[derive(serde::Deserialize)]
+        struct Bound {
+            db: Option<String>,
+        }
+        let binding = |req: &[u8]| serde_json::from_slice::<Bound>(req).ok().and_then(|b| b.db);
         if proc >= self.app.procs.len() {
             return self.db_failed(to, format!("no process {proc}"));
         }
@@ -4241,6 +4249,9 @@ impl Loop<'_> {
             }
             Effect::Seal { obj, act, image } => {
                 if let Some(name) = self.names.get(&obj).cloned() {
+                    if let Some(f) = self.owned.get_mut(&name) {
+                        f.asked = image.clone();
+                    }
                     self.down(Down::Seal { name, act, image });
                 }
             }
@@ -4310,7 +4321,7 @@ impl Loop<'_> {
             d => d,
         };
         self.owned.remove(&name);
-        self.restore_index.insert((name.clone(), act), index);
+        self.restore_index.insert((name.clone(), act), (index, image.clone()));
         self.down(Down::Restore { name, act, segs, image });
     }
 
@@ -4332,12 +4343,14 @@ impl Loop<'_> {
     /// from what the bucket listed and the alarm it holds; then the core.
     fn restored(&mut self, name: String, act: Act, alarm: Option<Option<i64>>, image: Option<(String, Vec<u8>)>) {
         let obj = own::obj_id(&name);
-        let index = self.restore_index.remove(&(name.clone(), act)).unwrap_or_default();
-        if let Some((key, entry)) = image {
+        // (Not one we asked for: nothing.)
+        let Some((index, key)) = self.restore_index.remove(&(name.clone(), act)) else { return };
+        // The key is the one asked for, whatever the cells say (`Owned`).
+        if let (Some(key), Some((_, entry))) = (key, image) {
             self.job(Job::Image { obj, act, key, entry, back: self.me });
         }
         if let Some(alarm) = alarm {
-            self.owned.insert(name.clone(), Owned { act, keys: AlarmKeys::restored(obj, alarm, index, Default::default()), seal_wait: None, image: None });
+            self.owned.insert(name.clone(), Owned { act, keys: AlarmKeys::restored(obj, alarm, index, Default::default()), seal_wait: None, image: None, asked: None });
             self.reconcile(&name);
         }
         self.core_on(own::Event::Restored { obj, act, ok: alarm.is_some() });
@@ -4353,8 +4366,8 @@ impl Loop<'_> {
         let Ok(changes) = changes else {
             return self.core_on(own::Event::Gone { obj: own::obj_id(&name), act });
         };
-        if let Some(f) = self.owned.get_mut(&name) {
-            f.image = image;
+        if let Some(f) = self.owned.get_mut(&name).filter(|f| f.act == act) {
+            f.image = f.asked.take().zip(image).map(|(key, (_, entry))| (key, entry));
         }
         if let Some(f) = self.owned.get_mut(&name).filter(|f| !f.keys.sealable()) {
             f.seal_wait = Some((act, changes));

@@ -89,7 +89,8 @@ A small slice of WASI preview 1, from `wasi_snapshot_preview1`:
 - `clock_time_get` and `clock_res_get`, rounded to 1 ms on purpose.
 - `random_get`.
 - `environ_sizes_get` and `environ_get`, with the app's vars and secrets,
-  and `COMBD_ORG`, `COMBD_APP`, `COMBD_PROCESS`, `COMBD_NODE`.
+  and `COMBD_ORG`, `COMBD_APP`, `COMBD_PROCESS`,
+  `COMBD_NODE`, `COMBD_TIMEOUT_MS`.
 - `args_sizes_get`, with no args, and `sched_yield`.
 - `proc_exit`, which crashes the cell.
 

@@ -185,8 +185,8 @@ wait 400 ms finish in about 400 ms on one instance.
   before combd starts another.
 - A request may be answered early with `respond`, and work go on after
   it, like `waitUntil`.
-- A request gets 30 s to be answered, then a `504`, and 60 s in all, work
-  after the answer included.
+- A request gets 30 s to be answered, or `timeout_ms` if that's longer, then
+  a `504`. Work after the answer has 30 s more.
 - The cost: a crash fails every unanswered request on that instance, and
   work after an answer is best effort.
 
@@ -263,8 +263,8 @@ never touch memory or storage at once. What changes is this:
 - **WebSocket messages** can pass each other: a second one starts while the
   first waits. What's sent to a socket before its handshake is answered
   goes out after the `101`.
-- **Time.** A request gets 30 s to be answered, then a `504`, and 60 s in
-  all. Work after the answer is best effort: a crash, a move, or a restart
+- **Time.** A request gets 30 s to be answered, or `timeout_ms` if that's
+  longer, then a `504`, and 30 s more in all. Work after the answer is best effort: a crash, a move, or a restart
   ends it.
 - **A deploy** lets the requests that are part-way finish on the old code.
   New ones wait for the new code.

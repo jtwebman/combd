@@ -124,7 +124,7 @@ never sees more than 100.
 
 In a fleet, a pool's URL comes from a deploy, so a node checks where it
 points. A database on a public or private network works with no setting.
-A pool can't reach the node itself, link-local addresses, where the
+A pool can't reach the node itself, at any of its addresses, link-local addresses, where the
 cloud's metadata service lives, or a Unix socket. So an app can't log in
 to a Postgres on the node that trusts local users, or probe the node's
 own ports. The name is looked up once, and the connection goes to the

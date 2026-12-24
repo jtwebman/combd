@@ -157,6 +157,23 @@
   stopped its event loop's cells.
 - Fixed: in a fleet, an object whose changes couldn't be read to upload them
   took requests and never answered.
+- Security, from a review before the release: a cell that broke out of its
+  process could name any new key in a fleet's bucket, the catalog's too (the
+  node now uses only keys it chose). A hostile Redis could fill a node's
+  memory through a source, or kill a pool's connection for good. A hostile
+  Postgres's rows were all held before the size check. A cell could hold up
+  its loop with a `fetch` of megabytes of JSON.
+- In a fleet, a pool can't reach the node at any of its own addresses, as the
+  docs said, not only loopback. If a database runs on the node itself, list
+  its address in `COMBD_POOL_ALLOW`.
+- An async handler (`cell_async!`) has its process's `timeout_ms` to answer,
+  when that's over 30 s: it was cut off at 30 s whatever it said, and a long
+  scheduled run was tried again beside itself.
+- Fixed: on one node, an alarm or a due message whose object couldn't start
+  just then (no file handles left, a full disk) was forgotten until a restart.
+- Fixed: on one node, a power cut at the wrong moment could leave an alarm or
+  a due message waiting until something else woke its object.
+- Fixed: a queue whose dead letters have nowhere to go looks again by itself.
 
 ## 0.1.0 (2026-12-23)
 

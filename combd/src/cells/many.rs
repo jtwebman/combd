@@ -22,8 +22,7 @@ pub(super) const MANY: usize = usize::MAX;
 const MAX_UNPROVEN: usize = 2 * MAX_WS_OUT;
 /// A message given up on is off the list once its object, told so, answers.
 /// If it never does (a crash), it's due again: past a request's time.
-const TOLD_MS: i64 = 90_000;
-const _: () = assert!(TOLD_MS as u64 > EV_TOTAL.as_millis() as u64);
+const TOLD_MS: i64 = 30_000;
 
 const CRASHED: &str = "{\"error\":\"the cell crashed\"}";
 const STORAGE: &str = "{\"error\":\"storage\"}";
@@ -321,7 +320,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 fired = true;
             }
             if let Some(row) = &mut p.unsent {
-                db.job_put(row, now_ms() + TOLD_MS).map_err(storage)?;
+                db.job_put(row, now_ms() + self.app.procs[proc].lasts().as_millis() as i64 + TOLD_MS).map_err(storage)?;
                 row.2 = vec![];
             }
         }
@@ -329,10 +328,8 @@ impl<E: Engine> CellLoop<'_, E> {
         s.wake = db.wake();
         s.dirty = fired || (s.jobs && s.wake != o.wake);
         // As `finish_task`: in the index before the commit.
-        if let Some(at) = s.wake.filter(|_| s.dirty && self.set.node.is_none()) {
-            if let Err(e) = self.cells.index.lock().unwrap().set(name, Some(at)) {
-                eprintln!("object {name:?}: alarm index: {e}");
-            }
+        if s.dirty && self.set.node.is_none() {
+            sooner(self.cells, name, &mut o.indexed, s.wake);
         }
         s.wrote = db.commit().map_err(storage)?;
         Ok(s)
@@ -453,20 +450,23 @@ impl<E: Engine> CellLoop<'_, E> {
     /// Requests past their time, as an event cell's (`ev_tick`).
     pub(super) fn many_late(&mut self) {
         for name in self.many.values().cloned().collect::<Vec<_>>() {
+            let app = self.app.clone();
             let Some(o) = self.objects.get_mut(&name) else { continue };
             let Some(m) = o.many.as_mut() else { continue };
+            let Some(p) = app.proc_of(&name) else { continue };
+            let (answer_in, lasts) = (p.answer_in(), p.lasts());
             let mut late = vec![];
-            for p in m.reqs.values_mut().filter(|p| !p.q.responded && p.q.start.elapsed() > EV_ANSWER) {
+            for p in m.reqs.values_mut().filter(|p| !p.q.responded && p.q.start.elapsed() > answer_in) {
                 p.q.responded = true;
                 late.push(p.q.origin);
             }
             // (One may be in the middle of a stretch: next time.)
-            let over = !o.busy && m.reqs.values().any(|p| p.q.start.elapsed() > EV_TOTAL);
+            let over = !o.busy && m.reqs.values().any(|p| p.q.start.elapsed() > lasts);
             for origin in late {
                 self.refuse(&name, origin, Reply::new(504, "{\"error\":\"the cell didn't answer in time\"}"));
             }
             if over {
-                self.many_reap(&name, |p| p.q.start.elapsed() > EV_TOTAL);
+                self.many_reap(&name, |p| p.q.start.elapsed() > lasts);
                 self.next_waiting(&name);
             }
         }

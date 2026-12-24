@@ -564,17 +564,29 @@ fn stream(feed: &Feed, c: &mut Conn, key: &str, group: &str, let_go: &AtomicBool
         if t.room == 0 {
             continue;
         }
-        let n = t.room.min(AT_ONCE).to_string();
+        // What comes is held to what was asked: the server is the app's, and
+        // may be anything.
+        let most = t.room.min(AT_ONCE);
+        let n = most.to_string();
         // What a reader left (it died, or its call failed): one at a time, so
         // one that can't be read doesn't keep the others.
         if Instant::now() >= look {
             look = Instant::now() + LOOK;
-            for (id, tries) in left_of(ask(c, &["XPENDING", key, group, "IDLE", &left, "-", "+", &n], Duration::ZERO)?) {
+            for (id, tries) in left_of(ask(c, &["XPENDING", key, group, "IDLE", &left, "-", "+", &n], Duration::ZERO)?).into_iter().take(most) {
                 if feed.has(&id) {
                     continue;
                 }
+                if feed.st().bytes >= MAX_BYTES {
+                    break;
+                }
                 let got = ask(c, &["XCLAIM", key, group, ME, &left, &id], Duration::ZERO)?;
-                for e in entries(got) {
+                // Trimmed from the stream before it was done (Redis 6 says so
+                // with a nil; 7 forgets it by itself): there's nothing to do.
+                if got == Val::List(vec![Val::Nil]) {
+                    ask(c, &["XACK", key, group, &id], Duration::ZERO)?;
+                    continue;
+                }
+                if let Some(e) = entries(got).into_iter().find(|e| e.id == id) {
                     feed.push_entry(e, tries + 1);
                     look = Instant::now();
                 }
@@ -585,10 +597,14 @@ fn stream(feed: &Feed, c: &mut Conn, key: &str, group: &str, let_go: &AtomicBool
         let wait = if t.out > 0 { WAIT / 4 } else { WAIT };
         let ms = wait.as_millis().to_string();
         // [[key, entries]], or nil for none.
+        let mut left = most;
         if let Val::List(l) = ask(c, &["XREADGROUP", "GROUP", group, ME, "COUNT", &n, "BLOCK", &ms, "STREAMS", key, ">"], wait)? {
             for s in l {
                 let Val::List(mut s) = s else { continue };
-                s.pop().into_iter().flat_map(entries).for_each(|e| feed.push_entry(e, 1));
+                for e in s.pop().into_iter().flat_map(entries).take(left) {
+                    left -= 1;
+                    feed.push_entry(e, 1);
+                }
             }
         }
     }

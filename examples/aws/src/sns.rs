@@ -26,7 +26,9 @@ pub fn check(m: &Value, topics: &str, region: &str, now: i64) -> Result<(), &'st
     if of("SignatureVersion") != "2" {
         return Err("set the topic's SignatureVersion to 2");
     }
-    if !amazons(of("SigningCertURL"), region) {
+    // Its certificates' own path: not whatever else SNS answers with.
+    let cert = of("SigningCertURL");
+    if !amazons(cert, region) || !cert.contains(".com/SimpleNotificationService-") || !cert.ends_with(".pem") || cert.contains(['?', '#']) {
         return Err("the certificate isn't at Amazon");
     }
     let at = of("Timestamp");
@@ -110,7 +112,7 @@ mod tests {
             m[k] = v.into();
             check(&m, TOPIC, "us-east-1", NOW).unwrap_err()
         };
-        for url in ["http://sns.us-east-1.amazonaws.com/c.pem", "https://sns.us-east-1.amazonaws.com.evil.example/c.pem", "https://sns.us-east-1.amazonaws.com@evil.example/", "https://bucket.s3.amazonaws.com/c.pem", "https://sns.eu-west-1.amazonaws.com/c.pem"] {
+        for url in ["http://sns.us-east-1.amazonaws.com/c.pem", "https://sns.us-east-1.amazonaws.com.evil.example/c.pem", "https://sns.us-east-1.amazonaws.com@evil.example/", "https://bucket.s3.amazonaws.com/c.pem", "https://sns.eu-west-1.amazonaws.com/c.pem", "https://sns.us-east-1.amazonaws.com/?Action=X&A=/SimpleNotificationService-1.pem", "https://sns.us-east-1.amazonaws.com/c.pem"] {
             assert_eq!(not("SigningCertURL", url), "the certificate isn't at Amazon");
         }
         assert_eq!(not("TopicArn", "arn:aws:sns:us-east-1:123456789012:other"), "not a topic of ours");

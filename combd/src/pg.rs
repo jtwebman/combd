@@ -359,7 +359,7 @@ impl Egress {
 
     pub fn allows(&self, ip: std::net::IpAddr) -> bool {
         let ip = v4(ip);
-        ordinary(ip) || self.0.iter().any(|&(net, bits)| within(ip, net, bits))
+        (ordinary(ip) && !crate::fetch::own(ip)) || self.0.iter().any(|&(net, bits)| within(ip, net, bits))
     }
 
     /// `pg` with each host pinned to an address it allows, resolved now, so
@@ -403,7 +403,7 @@ pub fn v4(ip: std::net::IpAddr) -> std::net::IpAddr {
 }
 
 /// Somewhere a database could be, public or private: not this machine,
-/// not link-local or a cloud's metadata service (169.254.169.254, AWS's
+/// (nor at its other addresses: `fetch::own`), not link-local or a cloud's metadata service (169.254.169.254, AWS's
 /// fd00:ec2::254, Alibaba's 100.100.100.200), not multicast or reserved.
 fn ordinary(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -938,7 +938,15 @@ impl Agent {
                 let egress = self.fleet.as_ref().map(|f| f.egress.clone());
                 std::thread::Builder::new()
                     .name("pg-conn".into())
-                    .spawn(move || run_member(key, to, egress, retries, lease, lease_ms, jobs, me, work, let_go))
+                    .spawn(move || {
+                        // A panic on what a server said: the member is gone,
+                        // not its place in the pool.
+                        let tell = me.clone();
+                        let run = std::panic::AssertUnwindSafe(move || run_member(key, to, egress, retries, lease, lease_ms, jobs, me, work, let_go));
+                        if std::panic::catch_unwind(run).is_err() {
+                            let _ = tell.send(Msg::Gone(key));
+                        }
+                    })
                     .expect("pg connection thread");
             }
             Net::Grant { ask, asker, member, lease } => match self.members.get_mut(&(epoch, member)) {
@@ -1325,6 +1333,8 @@ pub struct PgLink {
 /// What a server says on its own (`NOTIFY`): kept only once a source listens
 /// (`on`), this many at most.
 const MAX_NOTES: usize = 100;
+/// Postgres's own limit on one is under 8,000 bytes.
+const MAX_NOTE: usize = 8 << 10;
 
 struct Notes {
     rx: tokio::sync::mpsc::Receiver<(String, String)>,
@@ -1349,7 +1359,7 @@ impl Notes {
 impl Heard {
     fn take(&self, m: tokio_postgres::AsyncMessage) {
         if let tokio_postgres::AsyncMessage::Notification(n) = m {
-            if self.on.load(Relaxed) && self.tx.try_send((n.channel().into(), n.payload().into())).is_err() {
+            if self.on.load(Relaxed) && (n.channel().len() + n.payload().len() > MAX_NOTE || self.tx.try_send((n.channel().into(), n.payload().into())).is_err()) {
                 self.dropped.store(true, Relaxed);
             }
         }
@@ -1663,6 +1673,45 @@ fn err(e: tokio_postgres::Error) -> Json {
     json!({ "error": msg, "code": code })
 }
 
+/// A statement's rows, as JSON, made as each one comes: past `MAX_ANSWER` none
+/// is kept, and the rest are only read, so the connection stays in step.
+async fn rows(c: &tokio_postgres::Client, stmt: &tokio_postgres::Statement, args: &[&(dyn ToSql + Sync)]) -> Result<Result<Json, Json>, tokio_postgres::Error> {
+    use futures_util::TryStreamExt;
+    let mut all = std::pin::pin!(c.query_raw(stmt, args.iter().copied()).await?);
+    let (mut out, mut size, mut bad) = (vec![], 0usize, None);
+    while let Some(row) = all.try_next().await? {
+        if bad.is_some() {
+            continue;
+        }
+        let mut r = Vec::with_capacity(row.len());
+        for (i, col) in row.columns().iter().enumerate() {
+            let v = match column(&row, i, col.type_()) {
+                Ok(v) => v,
+                Err(e) => {
+                    bad = Some(e);
+                    break;
+                }
+            };
+            size += match &v {
+                Json::String(s) => s.len() + 8,
+                _ => 24,
+            };
+            if size > MAX_ANSWER {
+                bad = Some(json!({ "error": "result too large" }));
+                break;
+            }
+            r.push(v);
+        }
+        if bad.is_some() {
+            out = vec![];
+        } else {
+            out.push(Json::Array(r));
+        }
+    }
+    let n = out.len();
+    Ok(bad.map_or_else(|| Ok(json!({ "rows": out, "changes": n })), Err))
+}
+
 async fn exec(c: &tokio_postgres::Client, stmts: &mut Stmts, req: &[u8]) -> Result<Json, Json> {
     let req: Json = serde_json::from_slice(req).map_err(|e| json!({ "error": format!("bad request: {e}") }))?;
     let q = req["q"].as_str().ok_or_else(|| json!({ "error": "missing q" }))?;
@@ -1692,37 +1741,14 @@ async fn exec(c: &tokio_postgres::Client, stmts: &mut Stmts, req: &[u8]) -> Resu
         }
         let owned: Vec<Box<dyn ToSql + Sync>> = stmt.params().iter().zip(ps).enumerate().map(|(i, (t, v))| param(i + 1, t, v)).collect::<Result<_, _>>()?;
         let args: Vec<&(dyn ToSql + Sync)> = owned.iter().map(|b| b.as_ref()).collect();
-        let res = if stmt.columns().is_empty() { c.execute(&stmt, &args).await.map(|n| (vec![], n)) } else { c.query(&stmt, &args).await.map(|r| (r, 0)) };
-        let (rows, n) = match res {
-            Ok(r) => r,
+        let res = if stmt.columns().is_empty() { c.execute(&stmt, &args).await.map(|n| Ok(json!({ "rows": [], "changes": n }))) } else { rows(c, &stmt, &args).await };
+        match res {
             Err(e) if again && cached.is_some() && stale(&e) => {
                 again = false;
                 stmts.remove(q);
-                continue;
             }
-            Err(e) => return Err(err(e)),
-        };
-        if stmt.columns().is_empty() {
-            return Ok(json!({ "rows": [], "changes": n }));
+            r => return r.map_err(err)?,
         }
-        let mut out = Vec::with_capacity(rows.len());
-        let mut size = 0usize;
-        for row in &rows {
-            let mut r = Vec::with_capacity(row.len());
-            for (i, col) in row.columns().iter().enumerate() {
-                let v = column(row, i, col.type_())?;
-                size += match &v {
-                    Json::String(s) => s.len() + 8,
-                    _ => 24,
-                };
-                if size > MAX_ANSWER {
-                    return Err(json!({ "error": "result too large" }));
-                }
-                r.push(v);
-            }
-            out.push(Json::Array(r));
-        }
-        return Ok(json!({ "rows": out, "changes": rows.len() }));
     }
 }
 
@@ -1782,6 +1808,12 @@ mod tls_tests {
         }
         for s in ["8.8.8.8", "10.1.2.3", "172.16.0.1", "192.168.1.1", "100.64.0.1", "::ffff:10.0.0.1", "fd00::1", "2606:4700::1111"] {
             assert!(none.allows(ip(s)), "{s}");
+        }
+        // This machine's own address, whatever it is (none sent: UDP).
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if let Ok(me) = s.connect("192.0.2.1:9").and_then(|()| s.local_addr()) {
+            assert!(!none.allows(me.ip()), "{me}");
+            assert!(Egress::parse(&format!("{}/32", me.ip())).allows(me.ip()));
         }
         let lan = Egress::parse("127.0.0.1/32, junk, 1.2.3.4/40");
         assert_eq!(lan.0.len(), 1, "bad entries left out");

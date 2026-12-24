@@ -224,10 +224,29 @@ fn a_giant_is_read_past() {
     // However many there are, one mark stands for them.
     let s = format!("*50000\r\n{}:9\r\n", "$1\r\na\r\n".repeat(50_000));
     let mut r = BufReader::new(s.as_bytes());
-    assert_eq!(read_most(&mut r, &mut 0, 0, true).unwrap(), Val::List(vec![Val::Big]));
+    assert_eq!(read_most(&mut r, &mut (EACH + 10), 0, true).unwrap(), Val::List(vec![Val::Big]));
     assert_eq!(read_most(&mut r, &mut MAX_ANSWER.clone(), 0, true).unwrap(), Val::Int(9));
     // Cut short in the middle of it, or a list with no end: an error, not a wait.
     for s in ["$100\r\nxx", "*9000000000\r\n:1\r\n", "$9223372036854775807\r\nx"] {
         assert!(read_most(&mut s.as_bytes(), &mut 0, 0, true).is_err(), "{s:?}");
+    }
+}
+
+/// A server that isn't Redis, and answers to use up the node's memory: a list
+/// of nothings that never ends is read, and not kept.
+#[test]
+fn a_hostile_answer_takes_no_room() {
+    let kept = |v: &Val| if let Val::List(l) = v { l.len() } else { 0 };
+    for each in ["$-1\r\n", "*-1\r\n", "*0\r\n", "$0\r\n\r\n", ":1\r\n", "*1\r\n$-1\r\n"] {
+        let (n, room) = (10_000, 1000);
+        let all = format!("*{n}\r\n{}:7\r\n", each.repeat(n));
+        let mut r = all.as_bytes();
+        let mut left = room;
+        let v = read_most(&mut r, &mut left, 0, true).unwrap();
+        assert!(kept(&v) <= room / EACH + 1, "{each:?}: {} kept", kept(&v));
+        assert_eq!(read_val(&mut r, &mut 100, 0).unwrap(), Val::Int(7), "still in step");
+    }
+    for odd in ["\r\n", "\n", "*2\r\n\r\n"] {
+        assert!(read_most(&mut odd.as_bytes(), &mut 1000, 0, true).is_err(), "{odd:?}");
     }
 }

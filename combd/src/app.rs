@@ -285,6 +285,18 @@ pub struct ForCells {
 }
 
 impl Proc {
+    /// A cell that waits (`on_request`): how long a request has to be
+    /// answered, `timeout_ms` if that's over the 30 s any gets.
+    pub fn answer_in(&self) -> Duration {
+        self.timeout.max(Duration::from_secs(30))
+    }
+
+    /// And how long in all, work after the answer included. (The SDK's
+    /// `task::request_ms` is this.)
+    pub fn lasts(&self) -> Duration {
+        self.answer_in() + Duration::from_secs(30)
+    }
+
     /// Its objects take other requests while one waits.
     pub fn many(&self) -> bool {
         self.durable && self.max_concurrent > 1

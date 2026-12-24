@@ -202,6 +202,7 @@ dependencies = [
  "combd-mem",
  "combd-wall",
  "corosensei",
+ "futures-util",
  "hmac 0.12.1",
  "httparse",
  "mio",

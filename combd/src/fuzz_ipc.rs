@@ -8,6 +8,7 @@
 //! - it never stalls: its own check (`/_combd/ping`) answers within `SLOW`
 //!   all along,
 //! - each loop keeps reading its line,
+//! - in a fleet, nothing is in the bucket under a key the cells made up,
 //! - and last, bytes that don't decode close only the line they came on
 //!   (a real node's cells are stopped then, and start again), and the node
 //!   goes on. So does a word a stream's state doesn't allow (seeds 3, 7, 11,
@@ -35,6 +36,10 @@ use std::time::{Duration, Instant};
 pub const SLOW: Duration = Duration::from_millis(500);
 /// How long to wait for what must happen, however busy the machine.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Where fake cells say an object's image goes in the bucket: the node must
+/// put it under the key it asked for, or not at all.
+const STRAY: &str = "stray/";
 
 /// What the node has said to its cells, to make messages it will take
 /// for real ones.
@@ -270,7 +275,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
     let proc = |r: &mut Rng| pick(r, &seen.procs, |r| num(r) as usize);
     let req = |r: &mut Rng| pick(r, &seen.reqs, num);
     let act = |r: &mut Rng| pick(r, &seen.acts, num);
-    let image = |r: &mut Rng| r.chance(0.3).then(|| (text(r), bytes(r)));
+    let image = |r: &mut Rng| r.chance(0.3).then(|| (format!("{STRAY}{}", r.next()), bytes(r)));
     match r.below(19) {
         0..=3 => Up::Answer { token: pick(r, &seen.tokens, num), reply: reply(r) },
         4 => Up::Call { to: r.chance(0.5).then(|| pick(r, &seen.calls, call_to)), from: proc(r), msg: text(r).into_bytes() },
@@ -358,6 +363,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     let data = std::env::temp_dir().join(format!("combd-fuzz-ipc-{}-{seed}", std::process::id()));
     let threads = 2;
     let mut cfg = http::Config { data: data.clone(), threads, cells_child: false, lockdown: false, ..http::Config::from_env() };
+    let mut bucket = None;
     if fleet {
         let Some(base) = crate::s3::S3::from_env() else {
             st.problems.push("a fleet needs a bucket: set COMBD_S3, COMBD_S3_KEY, and COMBD_S3_SECRET".into());
@@ -373,6 +379,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
                 return st;
             }
         }
+        bucket = Some(crate::s3::S3 { bucket: s3.bucket.clone(), ..s3.clone() });
         crate::wire::make_certs(&data.join("certs"), 1).unwrap();
         let wire_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         cfg.fleet = Some(crate::fleet::FleetCfg {
@@ -514,6 +521,12 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     let up = (0..20).any(|_| ask(port, "GET", "/_combd/ping", SLOW).0 == 200);
     if !up {
         st.problems.push(format!("seed {seed}: the node stopped answering its check after a loop's junk"));
+    }
+    if let Some(b) = bucket {
+        match b.list(STRAY) {
+            Ok(keys) if keys.is_empty() => {}
+            r => st.problems.push(format!("seed {seed}: the cells chose a key in the bucket: {r:?}")),
+        }
     }
     st.slowest = *slowest.lock().unwrap();
     if st.slowest > SLOW {

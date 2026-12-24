@@ -458,3 +458,12 @@ fn fetch_fuzz() {
     }
     assert!(taken > 10_000 && whole > 10_000, "{taken} URLs and {whole} answers: too few to say anything");
 }
+
+/// What isn't the body is small, or refused before it's read as JSON.
+#[test]
+fn a_huge_request_line_is_refused_unread() {
+    let ask = |pad: usize, body: usize| Ask::parse(format!("{{\"url\":\"http://a.example/\",\"x\":[{}0]}}\n{}", "[],".repeat(pad), "b".repeat(body)).into_bytes());
+    assert!(ask(10, 1 << 20).is_ok());
+    let e = ask(1 << 20, 1).map(|_| ()).unwrap_err();
+    assert!(e.contains("over 64 KB"), "{e}");
+}

@@ -115,7 +115,8 @@ default, since it would never be missing.
 
 Names are `A-Z`, `0-9` and `_`, not starting with a digit. `COMBD_` names
 are the host's. Every process also gets `COMBD_ORG`, `COMBD_APP`,
-`COMBD_PROCESS` (its own name), and `COMBD_NODE`.
+`COMBD_PROCESS` (its own name), `COMBD_NODE`, and `COMBD_TIMEOUT_MS` (its
+`timeout_ms`).
 
 Set them on a fleet with `combd vars`. See [Deploying](deploying.md). While a
 version is live, a value is checked against its type before it's taken.

@@ -236,7 +236,7 @@ let now = combd_sdk::now_ms();   // ms since the epoch
 ```
 
 `env` reads the app's vars and secrets, and the host's `COMBD_ORG`,
-`COMBD_APP`, `COMBD_PROCESS`, and `COMBD_NODE`. The clock is coarse on
+`COMBD_APP`, `COMBD_PROCESS`, `COMBD_NODE`, and `COMBD_TIMEOUT_MS`. The clock is coarse on
 purpose, to 1 ms.
 
 `json!`, `Value`, and `to_json` come from `serde_json`.
@@ -309,14 +309,15 @@ What to know:
 - **Only waiting lets others run.** A long computation holds up every
   request on the instance. So do `pg::query` and `call` from outside
   `task`.
-- **Use `task::send`, not `send`.** What the plain one queues in an async
-  handler is never sent.
+- **Use `task::send`, not `send`.** A message that's too big is an error
+  there. The plain one takes the instance down.
 - **A panic takes the instance**, and every request on it that isn't
   answered gets a `500`. Return errors. Keep what must not be lost before
   the answer, or in a durable object: work after it is best effort.
 - **State is shared.** A `thread_local!` is every request's on that
   instance, and may change while you wait.
-- A request gets 30 s to answer and 60 s in all, spawned work included.
+- A request gets 30 s to answer, or its process's `timeout_ms` if that's
+  longer. Spawned work has 30 s more.
   After the answer it's kept only while something it asked for is on its
   way.
 - A wait you drop, like the loser of a race with a `sleep`, is cancelled

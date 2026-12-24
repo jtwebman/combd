@@ -294,12 +294,6 @@ enum EvCall {
     Event { ticket: u64, req: u64, payload: Vec<u8> },
 }
 
-/// An event cell request gets this long to answer, and this long in all
-/// (work after answering included: waitUntil).
-const EV_ANSWER: Duration = Duration::from_secs(30);
-
-const EV_TOTAL: Duration = Duration::from_secs(60);
-
 /// Make a cell ready for one callback, for requests `ids`. It gets a fresh
 /// host-time budget, as a classic cell gets one per request: an instance
 /// lives long, and it would run out.
@@ -495,10 +489,24 @@ struct Object<E: Engine> {
     doing: Option<Note>,
     /// What the alarm index was last told (one node), to tell it only of a change.
     wake: Option<i64>,
+    /// What the index holds for it, never later than what's safely on disk
+    /// says; and whether `wake` is news to it (`synced`).
+    indexed: Option<i64>,
+    reindex: bool,
     /// It takes other requests while one waits: those part-way, for its cell.
     many: Option<Box<many::Many>>,
     /// Bytes those let out that wait to be proven.
     unproven: usize,
+}
+
+/// One node, before a commit: the index hears of a wake that's sooner than
+/// what it holds, so none is lost. A later one waits for the fsync.
+fn sooner(cells: &Cells, name: &str, indexed: &mut Option<i64>, at: Option<i64>) {
+    let Some(at) = at.filter(|at| indexed.is_none_or(|had| *at < had)) else { return };
+    match cells.index.lock().unwrap().set(name, Some(at)) {
+        Ok(()) => *indexed = Some(at),
+        Err(e) => eprintln!("object {name:?}: alarm index: {e}"),
+    }
 }
 
 impl<E: Engine> Object<E> {
@@ -520,6 +528,8 @@ impl<E: Engine> Object<E> {
             pg_used: Instant::now(),
             doing: None,
             wake: None,
+            indexed: None,
+            reindex: false,
             many: None,
             unproven: 0,
         }
@@ -1230,14 +1240,16 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         for i in 0..self.ev.len() {
             let Some(inst) = self.ev[i].as_mut() else { continue };
+            let p = &self.app.procs[inst.proc];
+            let (answer_in, lasts) = (p.answer_in(), p.lasts());
             let mut late = vec![];
             let mut over = vec![];
             for (&id, q) in inst.reqs.iter_mut() {
-                if !q.responded && q.start.elapsed() > EV_ANSWER {
+                if !q.responded && q.start.elapsed() > answer_in {
                     q.responded = true;
                     late.push(q.origin);
                 }
-                if q.start.elapsed() > EV_TOTAL {
+                if q.start.elapsed() > lasts {
                     over.push(id);
                 }
             }
@@ -1366,8 +1378,8 @@ impl<E: Engine> CellLoop<'_, E> {
             return None;
         }
         // Still due, if it was an alarm: storage says so when it's looked at.
-        if let (Origin::Alarm { .. }, Some(name)) = (t.origin, t.obj) {
-            self.alarms.push(Reverse((now_ms() + ALARM_BACKOFF_MS, name)));
+        if let Some(name) = &t.obj {
+            self.again(name, t.origin);
         }
         let reply = Reply::new(500, "{\"error\":\"storage\"}");
         for origin in t.more {
@@ -2007,11 +2019,8 @@ impl<E: Engine> CellLoop<'_, E> {
                     let jobs = jobs::commit(&db, doing.filter(|_| ok_status(&a)), &self.app, cell.proc, &mut ws);
                     let alarm = if fired || jobs { db.wake() } else { None };
                     dirty = fired || (jobs && alarm != o.wake);
-                    // A new alarm goes in the index before the commit, so it can't be lost.
-                    if let Some(at) = alarm.filter(|_| dirty) {
-                        if let Err(e) = self.cells.index.lock().unwrap().set(&name, Some(at)) {
-                            eprintln!("object {name:?}: alarm index: {e}");
-                        }
+                    if dirty {
+                        sooner(self.cells, &name, &mut o.indexed, alarm);
                     }
                     match db.commit() {
                         Ok(w) => {
@@ -2094,17 +2103,14 @@ impl<E: Engine> CellLoop<'_, E> {
     /// One node: an object's next wake changed, and that's committed.
     fn next_wake(&mut self, name: &str, at: Option<i64>) {
         if let Some(o) = self.objects.get_mut(name) {
-            o.wake = at;
+            (o.wake, o.reindex) = (at, true);
             if let Some(t) = o.many.as_ref().and_then(|_| o.db.lock().unwrap().soon()) {
                 self.alarms.push(Reverse((t, name.to_string())));
             }
         }
-        match at {
-            Some(at) => self.alarms.push(Reverse((at, name.to_string()))),
-            // A cleared alarm leaves the index only after the commit.
-            None => {
-                let _ = self.cells.index.lock().unwrap().set(name, None);
-            }
+        // (The index hears of a later one, or none, once that's on disk: `synced`.)
+        if let Some(at) = at {
+            self.alarms.push(Reverse((at, name.to_string())));
         }
     }
 
@@ -2118,9 +2124,7 @@ impl<E: Engine> CellLoop<'_, E> {
         jobs::commit(&db, None::<Note>, &self.app, proc, &mut ws);
         let at = db.wake();
         if self.set.node.is_none() {
-            if let Err(e) = at.map_or(Ok(()), |at| self.cells.index.lock().unwrap().set(name, Some(at))) {
-                eprintln!("object {name:?}: alarm index: {e}");
-            }
+            sooner(self.cells, name, &mut o.indexed, at);
         }
         let done = db.commit();
         if let Err(e) = &done {
@@ -2128,6 +2132,7 @@ impl<E: Engine> CellLoop<'_, E> {
             db.rollback();
         }
         drop(db);
+        let failed = done.is_err();
         let (reply, wrote, mut ws) = match done {
             Ok(w) => (reply, w, ws),
             Err(_) => (Reply::new(500, "{\"error\":\"storage\"}"), false, vec![]),
@@ -2140,6 +2145,10 @@ impl<E: Engine> CellLoop<'_, E> {
             o.committed += 1;
             self.cells.stats.commits.fetch_add(1, Relaxed);
         }
+        if failed {
+            self.again(name, origin);
+        }
+        let Some(o) = self.objects.get_mut(name) else { return };
         let held = o.committed > o.synced;
         if held {
             o.held.push((o.committed, origin, reply.clone(), std::mem::take(&mut ws)));
@@ -2198,6 +2207,15 @@ impl<E: Engine> CellLoop<'_, E> {
         let ready: Vec<(Origin, Reply, Vec<WsOut>)> = if ok {
             o.synced = o.synced.max(gen);
             let synced = o.synced;
+            if o.reindex && o.committed <= synced {
+                o.reindex = false;
+                if o.indexed != o.wake {
+                    match self.cells.index.lock().unwrap().set(name, o.wake) {
+                        Ok(()) => o.indexed = o.wake,
+                        Err(e) => eprintln!("object {name:?}: alarm index: {e}"),
+                    }
+                }
+            }
             let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut o.held).into_iter().partition(|(g, ..)| *g <= synced);
             o.held = rest;
             if o.many.is_some() {
@@ -2609,7 +2627,7 @@ impl<E: Engine> CellLoop<'_, E> {
         let t = &self.app.tenants[p.tenant];
         let node = self.set.node.unwrap_or(0);
         let mut e = (*self.code.environ[p.tenant]).clone();
-        e.extend([format!("COMBD_ORG={}", t.org), format!("COMBD_APP={}", t.app), format!("COMBD_PROCESS={}", p.name), format!("COMBD_NODE={node}")].map(String::into_bytes));
+        e.extend([format!("COMBD_ORG={}", t.org), format!("COMBD_APP={}", t.app), format!("COMBD_PROCESS={}", p.name), format!("COMBD_NODE={node}"), format!("COMBD_TIMEOUT_MS={}", p.timeout.as_millis())].map(String::into_bytes));
         Arc::new(e)
     }
 
@@ -2655,13 +2673,14 @@ impl<E: Engine> CellLoop<'_, E> {
                 Ok(db) => db,
                 Err(e) => {
                     eprintln!("object {name:?}: can't open storage: {e}");
-                    let _ = self.answer(origin, Reply::new(500, "{\"error\":\"storage\"}"));
-                    return;
+                    return self.refuse(&name, origin, Reply::new(500, "{\"error\":\"storage\"}"));
                 }
             };
             self.cells.stats.objects_live.fetch_add(1, Relaxed);
             self.cells.stats.objects_opened.fetch_add(1, Relaxed);
+            let at = db.0.wake();
             let mut o = Object::new(db.0);
+            o.indexed = at;
             o.new_dirs = db.1;
             self.objects.insert(name.clone(), o);
         }
@@ -2684,7 +2703,16 @@ impl<E: Engine> CellLoop<'_, E> {
         if let Origin::Fleet(req) = origin {
             let _ = self.up(Up::Ran { name: name.to_string(), req, reply, wrote: None, ws: vec![], rest: vec![] });
         } else {
+            self.again(name, origin);
             let _ = self.answer(origin, reply);
+        }
+    }
+
+    /// One node: an alarm that never got to its cell, or whose end isn't
+    /// kept. It's off the heap, so it goes back; storage says what's due.
+    fn again(&mut self, name: &str, origin: Origin) {
+        if let Origin::Alarm { .. } = origin {
+            self.alarms.push(Reverse((now_ms() + ALARM_BACKOFF_MS, name.to_string())));
         }
     }
 
@@ -2962,6 +2990,7 @@ impl<E: Engine> CellLoop<'_, E> {
         if let Err(e) = &changes {
             eprintln!("object {name:?}: seal failed: {e}");
             self.remove_object(&name);
+            self.cells.stats.objects_live.fetch_sub(1, Relaxed);
         }
         let _ = self.up(Up::Sealed { name, act, changes, image });
     }
@@ -3018,10 +3047,10 @@ impl<E: Engine> CellLoop<'_, E> {
                 }))
             })
             .collect();
-        // What waited starts before the core hears, so the object takes its
-        // requests in order.
+        // Said before what waited starts: the host may answer that at once,
+        // and the node must hear of what each wrote in order.
+        let _ = self.up(Up::Ran { name: name.clone(), req, reply, wrote, ws: if ok { ws } else { vec![] }, rest });
         self.next_waiting(&name);
-        let _ = self.up(Up::Ran { name, req, reply, wrote, ws: if ok { ws } else { vec![] }, rest });
         None
     }
 
@@ -3064,12 +3093,12 @@ mod tests {
     type L<'a> = CellLoop<'a, crate::interp::Interp>;
 
     /// guest-sdk's cells, driven by hand: no node, no line.
-    fn driven(node: Option<u32>, f: impl FnOnce(&mut L, &str)) {
+    fn driven(node: Option<u32>, more: &str, f: impl FnOnce(&mut L, &str)) {
         let dir = crate::store::tempdir::Dir::new();
         let built = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-sdk/target/wasm32-unknown-unknown/release")).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "wasm")).unwrap();
         std::fs::create_dir(dir.0.join("modules")).unwrap();
         std::fs::copy(built, crate::manifest::module_path(&dir.0, "guest")).unwrap();
-        std::fs::write(dir.0.join("combd.toml"), "[app]\nname = \"x\"\n[http.worker]\nmodule = \"guest\"\nroutes = [\"/sleep/*\"]\ncallers = [\"object\"]\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\n").unwrap();
+        std::fs::write(dir.0.join("combd.toml"), "[app]\nname = \"x\"\n[http.worker]\nmodule = \"guest\"\nroutes = [\"/sleep/*\"]\ncallers = [\"object\"]\nMORE\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\n".replace("MORE", more)).unwrap();
         let eng = crate::interp::Interp { max_pages: 16384 };
         let (app, _) = crate::http::load_app(&eng, &dir.0).unwrap();
         let set = Settings { data: dir.0.join("data"), threads: 1, idle: Duration::from_secs(60), max_awake: 100, max_objects: 100, cpu_threads: 0, environ: Default::default(), node };
@@ -3092,7 +3121,7 @@ mod tests {
         c.take_ups().into()
     }
 
-    fn ask(c: &mut L, obj: &str, origin: Origin, req: &str) -> Vec<Up> {
+    fn ask(c: &mut L, obj: &str, origin: Origin, req: impl Into<CellReq>) -> Vec<Up> {
         c.on_down(Down::Run { origin, name: obj.into(), req: req.into(), new: true });
         turn(c)
     }
@@ -3114,7 +3143,7 @@ mod tests {
     /// of the new one, not its transaction, and not its cell.
     #[test]
     fn an_old_request_leaves_the_restored_object_alone() {
-        driven(Some(0), |c, obj| {
+        driven(Some(0), "", |c, obj| {
             let restore = |c: &mut L, act| {
                 c.on_down(Down::Restore { name: obj.into(), act, segs: Ok(vec![]), image: None });
                 assert!(matches!(&turn(c)[..], [Up::Restored { alarm: Some(_), .. }]));
@@ -3144,7 +3173,7 @@ mod tests {
     /// work. The object goes, that request fails, and the cells go on.
     #[test]
     fn an_fsync_fails_while_the_next_request_runs() {
-        driven(None, |c, obj| {
+        driven(None, "", |c, obj| {
             ask(c, obj, Origin::Token(1), "do POST /count?as=n");
             let at = waits(&ask(c, obj, Origin::Token(2), "do POST /slow"));
             c.synced(obj, 1, false).unwrap();
@@ -3152,6 +3181,90 @@ mod tests {
             assert_eq!(status(turn(c)), [(1, 500)]);
             assert_eq!(status(back(c, at)), [(2, 500)]);
             assert!(!c.objects.contains_key(obj));
+        });
+    }
+
+    /// A cell that waits has `timeout_ms` to answer, if that's over 30 s.
+    #[test]
+    fn a_waiting_request_has_its_process_time() {
+        for (more, at, late) in [("", 29, false), ("", 31, true), ("timeout_ms = 5000", 29, false), ("timeout_ms = 60000", 59, false), ("timeout_ms = 60000", 61, true)] {
+            driven(None, more, |c, _| {
+                let proc = c.app.procs.iter().position(|p| p.name == "worker").unwrap();
+                c.on_down(Down::Worker { origin: Origin::Token(7), proc, req: "api GET /sleep/20000".into() });
+                let ups = turn(c);
+                assert!(ups.is_empty(), "{ups:?}");
+                let ago = |c: &mut L, s| c.ev[0].as_mut().unwrap().reqs.values_mut().for_each(|q| q.start = Instant::now() - Duration::from_secs(s));
+                ago(c, at);
+                c.ev_tick();
+                assert_eq!(matches!(&turn(c)[..], [Up::Answer { token: 7, reply }] if reply.status == 504), late, "{more:?}, {at} s");
+                // And as long again as 30 s for the work after it.
+                assert_eq!(c.ev[0].as_ref().unwrap().reqs.len(), 1);
+                ago(c, if more.contains("60000") { 91 } else { 61 });
+                c.ev_tick();
+                assert!(c.ev[0].as_ref().unwrap().reqs.is_empty());
+            });
+        }
+    }
+
+    /// One node: an alarm whose object can't be opened, just now, is still due.
+    #[test]
+    fn an_alarm_that_cant_start_comes_again() {
+        driven(None, "", |c, obj| {
+            let path = store::path_for(&c.set.data, obj);
+            std::fs::create_dir_all(&path).unwrap(); // not a database
+            let now = now_ms();
+            ask(c, obj, Origin::Alarm { at: now, tries: 0 }, "do ALARM / 0");
+            assert!(!c.objects.contains_key(obj));
+            assert!(c.alarms.iter().any(|Reverse((at, n))| n == obj && *at > now && *at < now + 10_000), "{:?}", c.alarms);
+        });
+    }
+
+    /// One node: the alarm index never says later than what's safely on
+    /// disk. A sooner wake goes in before the commit; a later one, or none,
+    /// once the fsync is back.
+    #[test]
+    fn the_index_moves_later_only_after_the_fsync() {
+        driven(None, "", |c, obj| {
+            let index = |c: &L| c.cells.index.lock().unwrap().all().unwrap().first().map(|a| a.1);
+            let post = |c: &mut L, s: u64| {
+                let ups = ask(c, obj, Origin::Token(1), CellReq::new("do POST /post".to_string(), format!("[{{\"to\":\"object\",\"id\":\"b\",\"path\":\"/count\",\"delay_ms\":{}}}]", s * 1000).as_bytes()));
+                assert!(ups.is_empty(), "held for the fsync: {ups:?}");
+                c.objects[obj].wake.unwrap()
+            };
+            let sync = |c: &mut L| {
+                let gen = c.objects[obj].committed;
+                c.synced(obj, gen, true).unwrap();
+                turn(c);
+            };
+            let far = post(c, 1000);
+            assert_eq!(index(c), Some(far));
+            sync(c);
+            let near = post(c, 500);
+            assert!(near < far);
+            assert_eq!(index(c), Some(near), "sooner: before the commit");
+            sync(c);
+            ask(c, obj, Origin::Token(2), "do POST /unsend?id=2");
+            assert_eq!((index(c), c.objects[obj].wake), (Some(near), Some(far)), "later: not yet");
+            sync(c);
+            assert_eq!(index(c), Some(far));
+            ask(c, obj, Origin::Token(3), "do POST /unsend?id=1");
+            assert_eq!(index(c), Some(far));
+            sync(c);
+            assert_eq!(index(c), None);
+        });
+    }
+
+    /// A fleet's node hears of what each request wrote in the order they ran,
+    /// also when the host answers the second by itself.
+    #[test]
+    fn what_ran_is_said_in_order() {
+        driven(Some(0), "", |c, obj| {
+            c.on_down(Down::Restore { name: obj.into(), act: 1, segs: Ok(vec![]), image: None });
+            turn(c);
+            let at = waits(&ask(c, obj, Origin::Fleet(1), "do POST /slow"));
+            assert!(ask(c, obj, Origin::Fleet(2), "do JOBDONE /9 200").is_empty(), "it waits its turn");
+            let ran: Vec<_> = back(c, at).iter().filter_map(|u| if let Up::Ran { req, .. } = u { Some(*req) } else { None }).collect();
+            assert_eq!(ran, [1, 2]);
         });
     }
 }

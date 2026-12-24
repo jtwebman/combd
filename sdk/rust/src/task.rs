@@ -43,8 +43,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 /// The host drops a request, and whatever it waits on, this long after it
-/// came: nothing more arrives for it, so its tasks go too.
-const REQUEST_MS: u64 = 60_000;
+/// came (30 s to answer, or the process's `timeout_ms` if that's longer, and
+/// 30 s more): nothing more arrives for it, so its tasks go too.
+fn request_ms() -> u64 {
+    thread_local!(static MS: u64 = crate::env("COMBD_TIMEOUT_MS").and_then(|ms| ms.parse().ok()).unwrap_or(0).max(30_000) + 30_000);
+    MS.with(|ms| *ms)
+}
+
 /// The host's longest timer. A longer `sleep` is several.
 const MAX_TIMER_MS: u64 = 30_000;
 /// The host's largest message (a statement, a call). Over it, the host
@@ -201,8 +206,8 @@ fn drop_request(req: u64) {
 pub fn on_request<A: AsRef<[u8]>>(req: u64, answer: impl Future<Output = A> + 'static) {
     core(|c| c.asked = 0);
     // Memory grows only with new requests, so here is where the old go.
-    let now = host::monotonic_ms();
-    while let Some(old) = core(|c| c.reqs.first_key_value().filter(|(_, r)| now.saturating_sub(r.started) > REQUEST_MS).map(|(&id, _)| id)) {
+    let (now, lasts) = (host::monotonic_ms(), request_ms());
+    while let Some(old) = core(|c| c.reqs.first_key_value().filter(|(_, r)| now.saturating_sub(r.started) > lasts).map(|(&id, _)| id)) {
         drop_request(old);
     }
     start(req, Box::pin(async move { respond(req, answer.await.as_ref()) }));

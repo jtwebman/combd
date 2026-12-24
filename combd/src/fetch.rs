@@ -131,7 +131,7 @@ fn public(ip: IpAddr) -> bool {
 }
 
 /// Is it an address of this machine? Only then can a socket be bound to it.
-fn own(ip: IpAddr) -> bool {
+pub fn own(ip: IpAddr) -> bool {
     std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
@@ -304,6 +304,10 @@ fn token(s: &str) -> bool {
 impl Ask {
     fn parse(mut msg: Vec<u8>) -> Result<Ask, String> {
         let end = msg.iter().position(|&b| b == b'\n').unwrap_or(msg.len());
+        // Before it's read: this is on a loop everyone shares.
+        if end > MAX_HEAD {
+            return Err(format!("the request, without its body, is over {} KB (the body goes after a newline)", MAX_HEAD >> 10));
+        }
         let body = if end < msg.len() { msg.split_off(end + 1) } else { vec![] };
         let v: Value = serde_json::from_slice(&msg).map_err(|_| "want JSON, {\"url\", \"method\", \"headers\"}, then a newline and the body")?;
         let method = match v.get("method") {

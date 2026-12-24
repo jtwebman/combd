@@ -81,7 +81,8 @@ The consumer gets a `QUEUE` request:
 }
 ```
 
-- A 2xx answer means they're all done, but for the ones in `retry`.
+- A 2xx answer means they're all done, but for the ones in `retry`. Keep it
+  under 256 KB: a longer one can't be read, and the batch comes again.
 - Any other answer, a crash, or no answer in time, and the whole batch is
   tried again.
 - **A message is done at least once.** If a node dies, or an answer is lost, it
@@ -122,7 +123,8 @@ can send one.
 - **It never overlaps itself.** If a run is still going at its next time, that
   one starts once it's done (within 5 seconds).
 - **After downtime there's one run, not one for each time missed.** A schedule
-  that's new has missed none.
+  that's new has missed none. (If an app drops all its schedules and later
+  brings one back, that one may run once at once.)
 - A run that fails (not a 2xx, or past `timeout_ms`) is tried 3 more times,
   after 1, 2, and 4 seconds, and then the log says so. So a run can come twice,
   as when a node dies in the middle of one. `time` tells.

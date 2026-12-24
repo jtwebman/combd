@@ -4811,12 +4811,15 @@ callers = ["api"]
         let t = Instant::now();
         let (acme, acme_done) = batch(host("acme", "shop"), acme);
         std::thread::sleep(Duration::from_millis(30));
+        // (On a busy machine that sleep can be long.)
+        let already = acme_done.load(Relaxed);
         let (globex, _) = batch(host("globex", "shop"), globex);
         globex.into_iter().for_each(|h| h.join().unwrap());
-        let before = acme_done.load(Relaxed);
+        let before = acme_done.load(Relaxed) - already;
         acme.into_iter().for_each(|h| h.join().unwrap());
         eprintln!("fairness: fib {n}, connected in {dialed:?}, answered in {:?}", t.elapsed());
         eprintln!("fairness: {before} of acme's 100 were done before globex's 6");
+        assert!(already < 40, "too slow a machine to tell: {already} of acme's were done before globex asked");
         assert!(before < 50, "{before} of acme's 100 were done before globex's 6");
     }
 

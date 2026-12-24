@@ -200,7 +200,18 @@ struct Place {
 }
 
 fn places(db: &Db) -> Result<Vec<Place>, String> {
-    db.hosted(|c| c.prepare_cached("SELECT proc, id, done, job, missed FROM _combd_subs ORDER BY proc, id")?.query_map([], |r| Ok(Place { proc: r.get(0)?, id: r.get(1)?, done: r.get(2)?, job: r.get(3)?, missed: r.get(4)? }))?.collect()).map_err(sql)
+    places_where(db, "1", [])
+}
+
+/// Those with something to do: behind and none on its way, or one that's over
+/// (`beat`). Found by SQLite: each of a thousand answers looks at them all.
+fn places_to_go(db: &Db, last: i64) -> Result<Vec<Place>, String> {
+    let q = if db.has_jobs() { "CASE job WHEN 0 THEN done < ? ELSE NOT EXISTS (SELECT 1 FROM _combd_out WHERE _combd_out.id = job) END" } else { "job != 0 OR done < ?" };
+    places_where(db, q, [last])
+}
+
+fn places_where(db: &Db, which: &str, with: impl rusqlite::Params) -> Result<Vec<Place>, String> {
+    db.hosted(|c| c.prepare_cached(&format!("SELECT proc, id, done, job, missed FROM _combd_subs WHERE {which} ORDER BY proc, id"))?.query_map(with, |r| Ok(Place { proc: r.get(0)?, id: r.get(1)?, done: r.get(2)?, job: r.get(3)?, missed: r.get(4)? }))?.collect()).map_err(sql)
 }
 
 fn join(db: &Db, proc: &str, id: &str) -> Result<bool, String> {
@@ -289,11 +300,8 @@ fn beat(db: &Db, c: &Cfg, now: i64) -> Result<(), String> {
     let (last, topic): (i64, String) = db.hosted(|c| c.query_row("SELECT last, id FROM _combd_sums", [], |r| Ok((r.get(0)?, r.get(1)?)))).map_err(sql)?;
     // Most are at the same place, and get the same.
     let mut same: Option<(i64, Vec<(i64, i64, String)>)> = None;
-    for mut p in places(db)? {
+    for mut p in places_to_go(db, last)? {
         if p.job != 0 {
-            if db.job_waits(p.job).map_err(sql)? {
-                continue;
-            }
             // Over, and how it went never got here (`queue::beat`).
             went(db, c, p.job, false, false)?;
             let after = |k: &str| db.hosted(|c| c.query_row(&format!("SELECT {k} FROM _combd_subs WHERE proc = ? AND id = ?"), [&p.proc, &p.id], |r| r.get::<_, i64>(0))).map_err(sql);
