@@ -1760,18 +1760,20 @@ struct Loop<'a> {
 /// from which process (`boot`). Heard lately from another process: someone
 /// else has the id, or this node's last process only just died. Wait for it
 /// to go quiet (a restart takes up to a lease longer); still heard after
-/// three leases, it's a live duplicate: don't start.
+/// three leases, it's a live duplicate: don't start. A peer that hasn't
+/// answered hasn't said the id is free: it's free once half of them say so,
+/// or nobody has said a thing for a lease (they're down, or starting too).
 /// ponytail: the check's own short-lived wire stays (one thread, idle).
 pub fn node_id_free(fc: &FleetCfg, boot: u64) -> Result<(), String> {
     let peers: Vec<own::Node> = fc.peers.keys().copied().filter(|&n| n != fc.node).collect();
     if peers.is_empty() {
         return Ok(());
     }
-    struct Ask(Mutex<Sender<Reply>>);
+    struct Ask(Mutex<Sender<(u64, Reply)>>);
     impl wire::Sink for Ask {
         fn forward(&self, _: usize, _: u64, _: String, _: CellReq, _: Option<own::Node>) {}
-        fn reply(&self, _: usize, _: u64, reply: Reply) {
-            let _ = self.0.lock().unwrap().send(reply);
+        fn reply(&self, _: usize, id: u64, reply: Reply) {
+            let _ = self.0.lock().unwrap().send((id, reply));
         }
         fn peer(&self, _: usize, _: u64, _: own::PeerCall) {}
         fn peer_reply(&self, _: usize, _: u64, _: Option<own::PeerRes>) {}
@@ -1789,23 +1791,35 @@ pub fn node_id_free(fc: &FleetCfg, boot: u64) -> Result<(), String> {
     let (tx, rx) = channel();
     let w = wire::start(0, fc.peers.clone(), tls, Ask(Mutex::new(tx))).map_err(|e| format!("the wire: {e}"))?;
     let t = Instant::now();
+    let mut asked: HashMap<u64, own::Node> = HashMap::new();
+    // Each peer's last word: until when the id is another's (`None`: free).
+    // It holds until then, though the peer says no more.
+    let mut said: HashMap<own::Node, Option<Instant>> = HashMap::new();
+    let lease = Duration::from_millis(fc.lease_ms);
     loop {
         for &p in &peers {
-            w.send(p, Frame::Forward { id: rand_u64(), name: "_combd/node".into(), req: fc.node.to_string().into() }, 0);
+            // (An id of its own each time: the wire answers each once.)
+            let id = rand_u64();
+            asked.insert(id, p);
+            w.send(p, Frame::Forward { id, name: "_combd/node".into(), req: fc.node.to_string().into() }, 0);
         }
-        let mut busy = false;
         let deadline = Instant::now() + Duration::from_millis((fc.lease_ms / 3).max(200));
-        while let Ok(Reply { status: 200, body, .. }) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        while let Ok((id, Reply { status: 200, body, .. })) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            busy |= v["boot"].as_u64().is_some_and(|b| b != boot) && v["ms"].as_u64().is_some_and(|ms| ms < fc.lease_ms);
+            let ago = v["ms"].as_u64().filter(|&ms| ms < fc.lease_ms && v["boot"].as_u64().is_some_and(|b| b != boot));
+            let Some(&p) = asked.get(&id) else { continue };
+            said.insert(p, ago.map(|ms| Instant::now() + lease - Duration::from_millis(ms)));
         }
-        if !busy {
+        let busy = said.values().flatten().any(|&until| until > Instant::now());
+        if !busy && (said.len() * 2 >= peers.len() || t.elapsed() >= lease) {
             return Ok(());
         }
-        if t.elapsed() > Duration::from_millis(fc.lease_ms * 3) {
+        if t.elapsed() > lease * 3 {
             return Err(format!("node id {} is already in use by a running node: give this one another COMBD_NODE", fc.node));
         }
-        std::thread::sleep(Duration::from_millis(fc.lease_ms / 3));
+        if busy {
+            std::thread::sleep(lease / 3);
+        }
     }
 }
 

@@ -129,6 +129,9 @@
   `topic::publish`, `join`, and `leave`.
 - `examples/channels`: a chat channel too big for one object, spread over
   several, with a topic between them.
+- Fixed: a node could start with an id another running node has, if its peers
+  were slow to answer. It now waits until half of them say the id is free, or
+  for a lease if none answer.
 
 ## 0.1.0 (2026-12-23)
 

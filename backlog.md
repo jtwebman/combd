@@ -18,9 +18,6 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
   `combd watch` warns before a certificate ends.
 - Suspected bugs, seen while making the tests steady (each needs a test that
   shows it first):
-  - A second node with the same id can start: `node_id_free` takes one window
-    with no reply (a third of a lease) as "the id is free". `deploys_reach_every_node`
-    can fail on a busy machine because of it, and is left strict.
   - The limits on a statement (100 ms) and on a request's host time (1 s) are
     wall time, so a busy machine can stop a request that did little.
     `a_big_wal_is_checkpointed_once` may fail there for this reason.

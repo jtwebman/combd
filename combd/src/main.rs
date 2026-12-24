@@ -1507,6 +1507,7 @@ mod tests {
     mod edge;
     mod jobs;
     mod hostile;
+    mod node_id;
     mod queue;
     mod env;
     mod streams;
