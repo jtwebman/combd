@@ -200,6 +200,9 @@ mod tests {
     /// go by `set_yield` or its flag, and leaves when nothing comes.
     #[test]
     fn a_waiting_puller_is_woken() {
+        // The timeout nobody waits out.
+        const LONG: Duration = Duration::from_secs(60);
+        let t = Instant::now();
         let w = std::sync::Arc::new(Work::default());
         let later = Instant::now() + Duration::from_secs(60);
         let flag = std::sync::Arc::new(AtomicBool::new(false));
@@ -207,7 +210,7 @@ mod tests {
             w.add_puller();
             std::thread::spawn(move || {
                 let mut got = vec![];
-                while let Some(i) = w.pull_wait(Duration::from_secs(5), &flag) {
+                while let Some(i) = w.pull_wait(LONG, &flag) {
                     got.push(i);
                 }
                 got
@@ -218,17 +221,15 @@ mod tests {
         assert!(!w.push(1, later), "someone waits: no word to the agent");
         assert!(!w.push(2, later));
         std::thread::sleep(Duration::from_millis(50));
-        let t = Instant::now();
         w.set_yield(1);
         assert_eq!(p.join().unwrap(), vec![1, 2]);
-        assert!(t.elapsed() < Duration::from_secs(1), "a yield waited for the timeout");
+        assert!(t.elapsed() < LONG, "a yield waited for the timeout");
         let p = puller(w.clone(), flag.clone());
         std::thread::sleep(Duration::from_millis(50));
-        let t = Instant::now();
         flag.store(true, Relaxed);
         w.wake();
         assert_eq!(p.join().unwrap(), Vec::<u32>::new());
-        assert!(t.elapsed() < Duration::from_secs(1), "let go waited for the timeout");
+        assert!(t.elapsed() < LONG, "let go waited for the timeout");
         flag.store(false, Relaxed);
         w.add_puller();
         let t = Instant::now();

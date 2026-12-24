@@ -44,6 +44,12 @@ pub(crate) struct Conn {
 /// more than this many.
 const KEEP_IDLE: Duration = Duration::from_secs(10);
 const MAX_POOLED: usize = 16;
+/// How long to wait to connect, and for each read and write. Longer in the
+/// tests: what they check isn't these, and on a busy Mac whose connections
+/// go through a filter (a VPN's, an antivirus's), one to this same machine
+/// can take seconds.
+const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 2 });
+const IO: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
 
 /// HTTPS: Mozilla's root certificates, made once.
 pub fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
@@ -221,7 +227,7 @@ impl S3 {
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the bucket's name doesn't resolve");
         let addr = if self.host.contains(':') { self.host.clone() } else { format!("{}:{}", self.host, if self.tls { 443 } else { 80 }) };
         for a in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&a, Duration::from_secs(2)) {
+            match TcpStream::connect_timeout(&a, CONNECT) {
                 Ok(c) => {
                     s = Some(c);
                     break;
@@ -230,8 +236,8 @@ impl S3 {
             }
         }
         let s = s.ok_or(last)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        s.set_read_timeout(Some(IO))?;
+        s.set_write_timeout(Some(IO))?;
         s.set_nodelay(true)?;
         let s: Box<dyn ReadWrite + Send> = if self.tls {
             let name = rustls::pki_types::ServerName::try_from(self.host.split(':').next().unwrap_or_default().to_string()).map_err(std::io::Error::other)?;
@@ -619,7 +625,7 @@ mod tests {
             eprintln!("skipping: set COMBD_S3 to test against a real bucket");
             return;
         };
-        s3.check().unwrap();
+        crate::tests::bucket_passes(&s3);
         for i in 0..1005 {
             s3.put(&format!("_combd/list/{i:05}"), b"x", &Cond::Any).unwrap().unwrap();
         }

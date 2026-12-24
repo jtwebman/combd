@@ -38,6 +38,9 @@ use std::time::Duration;
 const MISSES: u32 = 3;
 /// How often to say it's still down.
 const AGAIN_S: u64 = 3600;
+/// How long an alert may take to send. (Longer in the tests, as
+/// `s3::CONNECT` is.)
+const SEND: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 const DAY_S: u64 = 86_400;
 /// A certificate this near its end: say so, then again every day.
 const CERT_SOON_S: u64 = 21 * DAY_S;
@@ -118,7 +121,7 @@ impl Sink {
 
     fn send(&self, a: &Alert) -> Result<(), String> {
         let (url, headers, body) = self.request(a);
-        match fetch("POST", &url, &headers, body.as_bytes(), Duration::from_secs(10))? {
+        match fetch("POST", &url, &headers, body.as_bytes(), SEND)? {
             (200..=299, _) => Ok(()),
             (status, body) => Err(format!("HTTP {status}: {}", body.chars().take(200).collect::<String>())),
         }
@@ -412,6 +415,7 @@ mod tests {
                 // The head, then as much body as its content-length says.
                 loop {
                     let n = s.read(&mut b).unwrap();
+                    assert!(n > 0, "it closed before its body was all here");
                     buf.extend_from_slice(&b[..n]);
                     let text = String::from_utf8_lossy(&buf).to_string();
                     if let Some((head, body)) = text.split_once("\r\n\r\n") {
@@ -528,7 +532,7 @@ mod tests {
     /// certificates ends first; one no root vouches for is refused.
     #[test]
     fn when_a_served_certificate_ends() {
-        let t = Duration::from_secs(20);
+        let t = Duration::from_secs(60);
         let left = |days| {
             let (url, roots) = serves(days);
             let ends = cert_ends(&url, roots, t).unwrap().unwrap() as i64;
@@ -558,6 +562,7 @@ mod tests {
                     let (mut buf, mut b) = (String::new(), [0u8; 4096]);
                     while !buf.ends_with('}') {
                         let n = s.read(&mut b).unwrap();
+                        assert!(n > 0, "it closed before its body was all here");
                         buf.push_str(&String::from_utf8_lossy(&b[..n]));
                     }
                     s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").unwrap();

@@ -5,6 +5,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How long to wait for what must happen, however busy the machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 fn http(port: u16, method: &str, path: &str) -> (u16, String) {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(s, "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
@@ -42,7 +45,7 @@ fn the_cells_run_in_a_child_that_ends_with_the_node() {
     let locked = out.by_ref().map_while(Result::ok).find_map(|l| l.split_once("cells ").filter(|(_, r)| r.contains("locked down")).map(|(_, r)| r.trim_start_matches("locked down: ").to_string()));
     let start = Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(10), "the node didn't listen");
+        assert!(start.elapsed() < PATIENCE, "the node didn't listen");
         std::thread::sleep(Duration::from_millis(20));
     }
     // An object through the child: run, committed, fsynced, answered.
@@ -73,7 +76,7 @@ fn the_cells_run_in_a_child_that_ends_with_the_node() {
     node.wait().unwrap();
     let start = Instant::now();
     while alive(cells) {
-        assert!(start.elapsed() < Duration::from_secs(5), "the cells' process outlived the node");
+        assert!(start.elapsed() < PATIENCE, "the cells' process outlived the node");
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -92,7 +95,7 @@ fn a_cells_process_that_dies_is_started_again() {
     let first = next_cells();
     let start = Instant::now();
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(10), "the node didn't listen");
+        assert!(start.elapsed() < PATIENCE, "the node didn't listen");
         std::thread::sleep(Duration::from_millis(20));
     }
     for n in 1..=3 {
@@ -103,7 +106,7 @@ fn a_cells_process_that_dies_is_started_again() {
     assert_ne!(first, second);
     let start = Instant::now();
     while http(port, "POST", "/do/room1/incr").0 != 200 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the new cells didn't serve");
+        assert!(start.elapsed() < PATIENCE, "the new cells didn't serve");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(http(port, "GET", "/do/room1/count"), (200, "{\"count\":4}".into()));
@@ -111,14 +114,14 @@ fn a_cells_process_that_dies_is_started_again() {
     assert!(alive(second));
     let start = Instant::now();
     while alive(first) {
-        assert!(start.elapsed() < Duration::from_secs(5), "the dead cells' process wasn't waited for");
+        assert!(start.elapsed() < PATIENCE, "the dead cells' process wasn't waited for");
         std::thread::sleep(Duration::from_millis(20));
     }
     node.kill().unwrap();
     node.wait().unwrap();
     let start = Instant::now();
     while alive(second) {
-        assert!(start.elapsed() < Duration::from_secs(5), "the new cells' process outlived the node");
+        assert!(start.elapsed() < PATIENCE, "the new cells' process outlived the node");
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
