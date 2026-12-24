@@ -32,13 +32,20 @@ use std::time::Duration;
 /// one.) Goes when nothing runs 0.1.
 const BYTES_BOOT: u64 = 0x6279_7465 << 32; // "byte"
 
+/// And of one that takes requests with their headers, too.
+const HEADERS_BOOT: u64 = 0x6865_6164 << 32; // "head"
+
 /// A boot number for this process, from random bits.
 pub fn boot_number(random: u64) -> u64 {
-    BYTES_BOOT | (random & 0xffff_ffff)
+    HEADERS_BOOT | (random & 0xffff_ffff)
 }
 
 fn takes_bytes(boot: u64) -> bool {
-    boot >> 32 == BYTES_BOOT >> 32
+    boot >> 32 == BYTES_BOOT >> 32 || takes_headers(boot)
+}
+
+fn takes_headers(boot: u64) -> bool {
+    boot >> 32 == HEADERS_BOOT >> 32
 }
 
 /// How long to wait to connect to a peer. (Longer in the tests, as
@@ -246,7 +253,7 @@ pub fn start(port: u16, peers: HashMap<Node, String>, tls: Option<Tls>, sink: im
     let mut listener = TcpListener::bind(([0, 0, 0, 0], port).into())?;
     poll.registry().register(&mut listener, LISTENER, Interest::READABLE)?;
     let (tx, rx) = channel();
-    let mut hub = Hub { poll, listener, peers, tls, sink, rx, conns: HashMap::new(), links: HashMap::new(), bytes: HashSet::new(), next: 0 };
+    let mut hub = Hub { poll, listener, peers, tls, sink, rx, conns: HashMap::new(), links: HashMap::new(), bytes: HashSet::new(), headless: HashSet::new(), next: 0 };
     std::thread::spawn(move || {
         if let Err(e) = hub.run() {
             eprintln!("wire: the hub stopped: {e}");
@@ -267,6 +274,9 @@ struct Hub<S: Sink> {
     links: HashMap<Node, usize>,
     /// Nodes whose last heartbeat said they take bytes (`BYTES_BOOT`).
     bytes: HashSet<Node>,
+    /// Nodes whose last heartbeat said they don't take headers. (One not
+    /// heard from yet most likely runs what we do.)
+    headless: HashSet<Node>,
     next: usize,
 }
 
@@ -347,7 +357,10 @@ impl<S: Sink> Hub<S> {
                     (None, _) => {}
                 }
             }
-            Cmd::Send { node, frame, back } => {
+            Cmd::Send { node, mut frame, back } => {
+                if let (true, Frame::Forward { req, .. }) = (self.headless.contains(&node), &mut frame) {
+                    *req = std::mem::take(req).without_head();
+                }
                 let (id, peer) = (frame.id(), matches!(frame, Frame::Peer { .. }));
                 if matches!(&frame, Frame::Forward { req, .. } if !self.bytes.contains(&node) && std::str::from_utf8(&req.0).is_err()) {
                     return self.sink.reply(back, id, Reply::new(503, NOT_TEXT));
@@ -512,6 +525,11 @@ impl<S: Sink> Hub<S> {
                     } else {
                         self.bytes.remove(&node);
                     }
+                    if takes_headers(boot) {
+                        self.headless.remove(&node);
+                    } else {
+                        self.headless.insert(node);
+                    }
                     self.sink.heartbeat(node, boot)
                 }
                 Ok(Frame::Pool { body }) if c.node.is_none() => self.sink.pool(body),
@@ -588,6 +606,34 @@ mod tests {
             };
             let _ = self.got.send((id, Reply::new(status, "peer")));
         }
+    }
+
+    /// A node still on an older version gets requests without their headers,
+    /// and one that takes them, or hasn't said, with.
+    #[test]
+    fn headers_go_to_nodes_that_take_them() {
+        let port = crate::tests::free_ports(2);
+        let peers: HashMap<Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", port[n as usize]))).collect();
+        let (a, ra) = hub(port[0], &peers, None);
+        let (b, _rb) = hub(port[1], &peers, None);
+        let with = CellReq::with_head("do GET /".into(), "a: b\n", b"");
+        let mut id = 0;
+        let mut ask = || {
+            id += 1;
+            a.send(1, Frame::Forward { id, name: "r".into(), req: with.clone() }, 0);
+            ra.recv_timeout(Duration::from_secs(60)).unwrap().1.body
+        };
+        let (whole, bare) = (b"r:do GET /\na: b\n\n".to_vec(), b"r:do GET /".to_vec());
+        assert_eq!(ask(), whole);
+        for (boot, want) in [(7, &bare), (boot_number(7), &whole), (BYTES_BOOT | 7, &bare)] {
+            b.push(0, Frame::Heartbeat { node: 1, boot });
+            let t = std::time::Instant::now();
+            while ask() != *want {
+                assert!(t.elapsed() < Duration::from_secs(60), "{boot:x}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(takes_bytes(boot_number(7)) && takes_bytes(BYTES_BOOT | 7));
     }
 
     fn hub(port: u16, peers: &HashMap<Node, String>, tls: Option<Tls>) -> (Wire, Receiver<(u64, Reply)>) {

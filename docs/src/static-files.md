@@ -50,6 +50,8 @@ Every file gets:
   with no body.
 - `cache-control: no-cache`. Browsers keep the file but ask again each
   time, and the answer is usually that cheap `304`.
+- `accept-ranges: bytes`. A `range` gets that part of the file, so a video
+  can seek and a download can go on where it stopped.
 - `x-content-type-options: nosniff`.
 
 ## Compressed copies

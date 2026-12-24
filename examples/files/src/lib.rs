@@ -2,7 +2,7 @@
 //! combd.toml.
 //!
 //!   PUT /files/<name>      an upload, checked as it arrives
-//!   GET /files             what's been uploaded
+//!   GET /files             what's been uploaded, or a 304 if that hasn't changed
 //!   GET /rows.csv?n=<n>    a download, made as it goes
 
 use combd_sdk::{call, cell, json, sql, stream, Request, Response, Value};
@@ -16,7 +16,18 @@ fn handle(req: Request) -> Response {
     }
     match (req.method, req.route()) {
         ("PUT", p) if p.len() > "/files/".len() && p.starts_with("/files/") => upload(&p["/files/".len()..]),
-        ("GET", "/files") => tell("GET", Value::Null),
+        ("GET", "/files") => {
+            let list = tell("GET", Value::Null);
+            let mut crc = Crc::new();
+            crc.add(&list.body);
+            let tag = format!("\"{:08x}\"", crc.end());
+            // (A process whose answers aren't streams just gives its `etag`:
+            // combd does this part.)
+            if list.status == 200 && req.header("if-none-match") == Some(&tag) {
+                return Response::text(304, "").header("etag", &tag);
+            }
+            list.header("etag", &tag)
+        }
         ("GET", "/rows.csv") => rows(req.query("n").and_then(|n| n.parse().ok()).unwrap_or(1000)),
         _ => Response::text(404, "PUT /files/<name>, GET /files, or GET /rows.csv?n=1000\n"),
     }

@@ -155,10 +155,73 @@ pub struct Router {
     domains: Vec<Vec<String>>,
     /// No manifest: the old fixed routes, all to process 0.
     pub legacy: bool,
+    /// `legacy`'s module takes headers.
+    pub headers: bool,
     /// Each app's static files, by app (`App::tenants`).
     statics: Vec<Option<Arc<crate::statics::Static>>>,
 }
 
+/// The export that says a module takes requests with their headers.
+pub const HEADERS: &str = "combd_headers";
+
+/// What a route says of the requests that take it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Way {
+    /// Its module takes headers. (Else they aren't even copied.)
+    pub headers: bool,
+    /// `body_kb`: the most a body from the internet may be, in bytes, if
+    /// that's less than the node takes.
+    pub body_max: usize,
+}
+
+impl Default for Way {
+    fn default() -> Way {
+        Way { headers: false, body_max: usize::MAX }
+    }
+}
+
+/// Does a module export function `name`? Read by hand, and never trusted:
+/// the node itself doesn't parse modules, its cells' process does.
+fn exports(wasm: &[u8], name: &str) -> bool {
+    fn leb(b: &mut &[u8]) -> Option<usize> {
+        let mut n = 0u32;
+        for i in 0..5 {
+            let (&x, rest) = b.split_first()?;
+            *b = rest;
+            n |= u32::from(x & 0x7f).checked_shl(7 * i)?;
+            if x < 0x80 {
+                return Some(n as usize);
+            }
+        }
+        None
+    }
+    fn find(wasm: &[u8], name: &[u8]) -> Option<bool> {
+        let mut b = wasm.strip_prefix(b"\0asm\x01\0\0\0")?;
+        while let Some((&id, rest)) = b.split_first() {
+            b = rest;
+            let n = leb(&mut b)?;
+            let mut s = b.get(..n)?;
+            b = &b[n..];
+            if id != 7 {
+                continue;
+            }
+            for _ in 0..leb(&mut s)? {
+                let n = leb(&mut s)?;
+                let got = s.get(..n)?;
+                let (&kind, rest) = s[n..].split_first()?;
+                s = rest;
+                leb(&mut s)?;
+                if got == name {
+                    return Some(kind == 0);
+                }
+            }
+        }
+        Some(false)
+    }
+    find(wasm, name.as_bytes()) == Some(true)
+}
+
+#[derive(Clone)]
 struct Target {
     route: Route,
     proc: usize,
@@ -168,6 +231,7 @@ struct Target {
     durable: bool,
     /// Its process's (`Proc::stream_max`).
     stream_max: u64,
+    way: Way,
 }
 
 pub enum Hit {
@@ -229,7 +293,7 @@ impl App {
             return None;
         }
         let tenants = d.tenants.into_iter().map(|(org, app, environ)| Tenant { org, app, domains: vec![], environ, pools: vec![], statics: None }).collect();
-        let router = Router { routes: vec![], domains: vec![], legacy: d.legacy, statics: vec![] };
+        let router = Router { routes: vec![], domains: vec![], legacy: d.legacy, headers: false, statics: vec![] };
         Some(App { progs, procs: d.procs, tenants, router, by_hash: HashMap::new(), gone: d.gone })
     }
 
@@ -238,7 +302,7 @@ impl App {
         let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), callers: vec![], owns: vec![], fetch: vec![] };
         let tenant = Tenant { org: String::new(), app: "main".into(), domains: vec![], environ: Arc::default(), pools: vec![], statics: None };
         let prog = Prog { wasm: wasm.into(), kind: None, what: "the module".into() };
-        App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router::legacy(), by_hash: HashMap::new(), gone: vec![] }
+        App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router { headers: exports(wasm, HEADERS), ..Router::legacy() }, by_hash: HashMap::new(), gone: vec![] }
     }
 
     /// For `fuzz-ipc`: `single`, but by a manifest's kind of routes: objects at
@@ -247,7 +311,7 @@ impl App {
         let mut a = App::single(wasm, 4);
         a.procs.push(Proc { name: "up".into(), stream_max: max, ..a.procs[0].clone() });
         a.procs[0].durable = true;
-        let target = |proc: usize, route: &str, name: &str| Target { route: crate::manifest::parse_route(route).unwrap(), proc, tenant: 0, name: format!("{}/{name}", a.tenants[0].key()), durable: proc == 0, stream_max: if proc == 1 { max } else { 0 } };
+        let target = |proc: usize, route: &str, name: &str| Target { route: crate::manifest::parse_route(route).unwrap(), proc, tenant: 0, name: format!("{}/{name}", a.tenants[0].key()), durable: proc == 0, stream_max: if proc == 1 { max } else { 0 }, way: Way::default() };
         let routes = vec![target(0, "/do/:id/*", "main"), target(1, "/up/*", "up")];
         a.router = Router::new(routes, vec![vec![]]);
         a
@@ -395,11 +459,15 @@ impl App {
             for (name, p) in a.resolved.processes.iter().filter(|(_, p)| !p.kind.starts_with("combd:")) {
                 let i = procs.iter().position(|x| x.tenant == t && !x.retired && &x.name == name).unwrap();
                 let (durable, stream_max) = (procs[i].durable, procs[i].stream_max);
-                targets.extend(p.routes.iter().map(|r| Target { route: r.clone(), proc: i, tenant: t, name: format!("{}/{name}", tenants[t].key()), durable, stream_max }));
+                let way = Way {
+                    headers: exports(&progs[procs[i].prog].wasm, HEADERS),
+                    body_max: p.settings.get("body_kb").and_then(serde_json::Value::as_u64).map_or(usize::MAX, |kb| (kb as usize) << 10),
+                };
+                targets.extend(p.routes.iter().map(|r| Target { route: r.clone(), proc: i, tenant: t, name: format!("{}/{name}", tenants[t].key()), durable, stream_max, way }));
             }
         }
         // ...and those of apps this deploy didn't touch.
-        targets.extend(self.router.routes.iter().filter(|x| !procs[x.proc].retired && !gone.contains(&x.tenant)).map(|x| Target { route: x.route.clone(), proc: x.proc, tenant: x.tenant, name: x.name.clone(), durable: x.durable, stream_max: x.stream_max }));
+        targets.extend(self.router.routes.iter().filter(|x| !procs[x.proc].retired && !gone.contains(&x.tenant)).cloned());
         let domains = tenants.iter().enumerate().map(|(t, x)| if gone.contains(&t) { vec![] } else { x.domains.clone() }).collect();
         let mut router = Router::new(targets, domains);
         router.statics = tenants.iter().enumerate().map(|(t, x)| if gone.contains(&t) { None } else { x.statics.clone() }).collect();
@@ -443,6 +511,31 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_modules_exports_are_found_and_a_broken_one_has_none() {
+        let wasm = wat::parse_str(r#"(module (memory (export "combd_header") 1) (global (export "g") i32 (i32.const 0)) (func (export "a")) (func (export "combd_headers")) (data (i32.const 0) "combd_bytes"))"#).unwrap();
+        assert!(exports(&wasm, "combd_headers") && exports(&wasm, "a"));
+        for no in ["combd_bytes", "combd_header", "g", "", "combd_headersx"] {
+            assert!(!exports(&wasm, no), "{no:?}");
+        }
+        // Cut anywhere, or with any byte changed to a few others: an answer,
+        // never a panic.
+        for i in 0..wasm.len() {
+            exports(&wasm[..i], "combd_headers");
+            for x in [0, 1, 7, 0x7f, 0x80, 0xff] {
+                let mut w = wasm.clone();
+                w[i] = x;
+                exports(&w, "combd_headers");
+            }
+        }
+        assert!(!exports(b"\0asm\x01\0\0\0\x07\xff\xff\xff\xff\xff", "x"));
+    }
+}
+
 impl Router {
     /// Most specific first: a host beats any host, then segment by segment
     /// a literal beats a capture beats the rest.
@@ -460,23 +553,18 @@ impl Router {
             (r.host.is_some(), segs)
         };
         routes.sort_by(|a, b| key(&b.route).cmp(&key(&a.route)));
-        Router { routes, domains, legacy: false, statics: vec![] }
-    }
-
-    /// Some process takes its bodies as streams.
-    pub fn streams(&self) -> bool {
-        self.routes.iter().any(|t| t.stream_max > 0)
+        Router { routes, domains, legacy: false, headers: false, statics: vec![] }
     }
 
     pub fn legacy() -> Router {
-        Router { routes: vec![], domains: vec![], legacy: true, statics: vec![] }
+        Router { routes: vec![], domains: vec![], legacy: true, headers: false, statics: vec![] }
     }
 
     /// Routes straight from text, for tests: (route, process name, durable),
     /// all one app with no domains.
     #[cfg(test)]
     pub fn from(routes: &[(&str, &str, bool)]) -> Router {
-        let routes = routes.iter().enumerate().map(|(i, (r, n, d))| Target { route: crate::manifest::parse_route(r).unwrap(), proc: i, tenant: 0, name: n.to_string(), durable: *d, stream_max: 0 }).collect();
+        let routes = routes.iter().enumerate().map(|(i, (r, n, d))| Target { route: crate::manifest::parse_route(r).unwrap(), proc: i, tenant: 0, name: n.to_string(), durable: *d, stream_max: 0, way: Way::default() }).collect();
         Router::new(routes, vec![vec![]])
     }
 
@@ -494,7 +582,7 @@ impl Router {
     /// The route for `host` and `path` (no query string), if any. A route
     /// with no host matches only its app's domains (any host, for an app
     /// that names none: one app alone on a node).
-    pub fn route(&self, host: &str, path: &str) -> Option<Hit> {
+    pub fn route(&self, host: &str, path: &str) -> Option<(Hit, Way)> {
         let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let parts: &[&str] = if parts == [""] { &[] } else { &parts };
@@ -528,13 +616,14 @@ impl Router {
             if rest.is_none() && r.segs.len() != parts.len() {
                 continue;
             }
-            return Some(if t.durable {
+            let hit = if t.durable {
                 Hit::Object(format!("{}/{}", t.name, id?), rest.unwrap_or_else(|| "/".into()))
             } else if t.stream_max > 0 {
                 Hit::Stream(t.proc, t.stream_max)
             } else {
                 Hit::Cell(t.proc)
-            });
+            };
+            return Some((hit, t.way));
         }
         None
     }

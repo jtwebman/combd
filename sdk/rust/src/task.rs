@@ -546,6 +546,10 @@ macro_rules! cell_async {
             #[no_mangle]
             pub extern "C" fn combd_bytes() {}
 
+            /// And: requests with their headers.
+            #[no_mangle]
+            pub extern "C" fn combd_headers() {}
+
             #[no_mangle]
             pub extern "C" fn alloc(len: u32) -> *mut u8 {
                 $crate::task::alloc(len)

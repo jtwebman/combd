@@ -225,6 +225,7 @@ Each type takes these, all optional, checked against these ranges.
 | `max_concurrent` | 32 (1 to 1000) | For an event cell: requests one instance takes at once. |
 | `fresh` | `false` | With `true`, every request gets a new cell. Nothing one leaves reaches the next, and nothing stays warm. |
 | `stream_mb` | none | Bodies go through as [streams](processes.md#streams), and a request's may be this many MB (1 to 5120). |
+| `body_kb` | what the node takes | The most a request's body from the internet may be, in KiB (1 to 65536). Past it, 413 before any is read. It can only lower the node's `COMBD_MAX_BODY` (or `stream_mb`). |
 | `memory_kb` | none (64 to 4194304) | The most memory a cell may grow to. |
 
 **`durable`**
@@ -238,6 +239,7 @@ Each type takes these, all optional, checked against these ranges.
 | `pin` | none | Required for `placement = "pin"`. Regions or areas, like `"fra1,ams3"` or `"eu"`. |
 | `fallback` | `"nearest"` | For `pin`. `nearest` runs elsewhere while none of its regions is up. `none` waits. |
 | `scope` | `"region"` | For `spread`: `zone`, `region`, or `fleet`. |
+| `body_kb` | what the node takes | The most a request's body from the internet may be, in KiB (1 to 65536). Past it, 413 before any is read. It can only lower the node's `COMBD_MAX_BODY`. |
 | `memory_kb` | none (64 to 4194304) | The most memory a cell may grow to. |
 
 **`ws`**

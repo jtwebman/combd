@@ -39,7 +39,9 @@ pub fn to_json(v: &Value) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
-/// A request, as the host hands it over: `<kind> <METHOD> <path>[ <body>]`.
+/// A request, as the host hands it over: `<kind> <METHOD> <path>[ <body>]`,
+/// or from the internet, with its headers:
+/// `<kind> <METHOD> <path>\n<name>: <value>\n...\n\n<body>`.
 /// `kind` is `api` for a stateless process and `do` for a durable object
 /// (then `path` is what's after the object's id in the route). Events come
 /// the same way, with their own methods: `ALARM` (an alarm fired), `TICK`,
@@ -51,6 +53,9 @@ pub struct Request<'a> {
     pub method: &'a str,
     /// With its query string, if any (`query` reads it).
     pub path: &'a str,
+    /// Its headers, a `<name>: <value>` a line: see `header`. Empty for a
+    /// `call`, a `send`, and the host's own events.
+    pub head: &'a str,
     /// The body as text; empty if it isn't text (UTF-8): see `bytes`.
     pub body: &'a str,
     /// The body as it came, any bytes.
@@ -59,11 +64,43 @@ pub struct Request<'a> {
 
 impl<'a> Request<'a> {
     pub fn parse(line: &'a (impl AsRef<[u8]> + ?Sized)) -> Request<'a> {
-        let mut parts = line.as_ref().splitn(4, |&b| b == b' ');
+        let mut parts = line.as_ref().splitn(3, |&b| b == b' ');
         let mut next = || parts.next().unwrap_or_default();
         let text = |b| std::str::from_utf8(b).unwrap_or("");
-        let (kind, method, path, bytes) = (text(next()), text(next()), text(next()), next());
-        Request { kind, method, path, body: text(bytes), bytes }
+        let (kind, method, rest) = (text(next()), text(next()), next());
+        // A path has no space or line break in it: the first says what's next.
+        let end = rest.iter().position(|b| matches!(b, b' ' | b'\n')).unwrap_or(rest.len());
+        let (path, after) = (text(&rest[..end]), rest.get(end + 1..).unwrap_or(&[]));
+        let (head, bytes) = if rest.get(end) == Some(&b'\n') {
+            let at = after.windows(2).position(|w| w == b"\n\n").unwrap_or(after.len());
+            (text(&after[..at]), after.get(at + 2..).unwrap_or(&[]))
+        } else {
+            ("", after)
+        };
+        Request { kind, method, path, head, body: text(bytes), bytes }
+    }
+
+    /// Its headers, in the order they came, names in lower case. The host
+    /// leaves out those about the connection.
+    pub fn headers(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.head.lines().filter_map(|l| l.split_once(':')).map(|(n, v)| (n, v.trim()))
+    }
+
+    /// Header `name` (in any case), the first if there are several.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.headers().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+
+    /// Cookie `name`, as written.
+    pub fn cookie(&self, name: &str) -> Option<&'a str> {
+        let mut all = self.headers().filter(|(n, _)| *n == "cookie").flat_map(|(_, v)| v.split(';'));
+        all.find_map(|c| c.trim().split_once('=').filter(|(n, _)| *n == name).map(|(_, v)| v))
+    }
+
+    /// The address the request came from, as the host saw it: no client can
+    /// make it up. Behind a proxy it's the proxy's.
+    pub fn client_ip(&self) -> Option<&'a str> {
+        self.header("combd-client-ip")
     }
 
     /// The path without its query string.
@@ -86,9 +123,12 @@ impl<'a> Request<'a> {
     }
 }
 
-/// A response: a status, a few headers (the host passes on only safe
-/// ones: content-type, cache-control, location, set-cookie, etag,
-/// last-modified, vary, access-control-*), and a body.
+/// A response: a status, headers (the host leaves out those that say how the
+/// message is framed, which are its own: content-length, connection...), and
+/// a body.
+///
+/// With an `etag`, a client that has it already gets a 304 with no body, from
+/// the host. With `accept-ranges: bytes`, one that asks for a part gets it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
     pub status: u16,
@@ -147,6 +187,10 @@ macro_rules! cell {
             /// Says to the host: bodies as they came, any bytes.
             #[no_mangle]
             pub extern "C" fn combd_bytes() {}
+
+            /// And: requests with their headers.
+            #[no_mangle]
+            pub extern "C" fn combd_headers() {}
 
             #[no_mangle]
             pub extern "C" fn alloc(len: u32) -> *mut u8 {
@@ -390,6 +434,20 @@ mod tests {
         let r = Request::parse(b"do PUT /f \xff \0");
         assert_eq!((r.path, r.body, r.bytes), ("/f", "", &b"\xff \0"[..]));
         assert_eq!(Response::bytes(200, "image/png", [0xff, 0]).into_answer(), b"200\ncontent-type: image/png\n\n\xff\0");
+    }
+
+    #[test]
+    fn requests_have_headers_or_dont() {
+        let r = Request::parse(b"api POST /x?y=1\ncombd-client-ip: 1.2.3.4\ncookie: a=b; sid=x=y\nx: \ncookie: c=d\n\n\n\n\xff");
+        assert_eq!((r.path, r.query("y"), r.bytes), ("/x?y=1", Some("1"), &b"\n\n\xff"[..]));
+        assert_eq!((r.header("Cookie"), r.header("X"), r.header("y"), r.client_ip()), (Some("a=b; sid=x=y"), Some(""), None, Some("1.2.3.4")));
+        assert_eq!((r.cookie("sid"), r.cookie("c"), r.cookie("s"), r.headers().count()), (Some("x=y"), Some("d"), None, 4));
+        // A body that looks like some isn't.
+        let r = Request::parse("api POST / \ncookie: a=b\n\n");
+        assert_eq!((r.head, r.cookie("a"), r.body), ("", None, "\ncookie: a=b\n\n"));
+        let open = Request::parse("do WSOPEN /ws\ncookie: a=b\n\n7");
+        assert!(matches!(ws::event(&open), Some(ws::Event::Open { path: "/ws", .. })));
+        assert_eq!((open.cookie("a"), open.body), (Some("b"), "7"));
     }
 
     #[test]

@@ -460,6 +460,7 @@ const BYTES: &str = "combd_bytes";
 
 /// `req` as this module takes it.
 fn as_taken<V: CellVm>(vm: &mut V, req: CellReq) -> CellReq {
+    let req = if vm.has_export(crate::app::HEADERS) { req } else { req.without_head() };
     if vm.has_export(BYTES) { req } else { req.into_text() }
 }
 
@@ -2099,8 +2100,8 @@ impl<E: Engine> CellLoop<'_, E> {
         if !takes {
             return (first, vec![]);
         }
-        let bytes = o.cell.as_mut().is_some_and(|c| c.vm.has_export(BYTES));
-        let taken = |r: CellReq| if bytes { r } else { r.into_text() };
+        let Some(cell) = o.cell.as_mut() else { return (first, vec![]) };
+        let mut taken = |r: CellReq| as_taken(&mut cell.vm, r);
         let mut reqs = vec![taken(first)];
         let mut more = vec![];
         while reqs.len() < max && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) {
@@ -2340,8 +2341,8 @@ impl<E: Engine> CellLoop<'_, E> {
         let sock_of = |s: &str| s.trim_start_matches('/').parse::<u64>().ok();
         let mut ws_open = None;
         let mut ws_in = vec![];
-        if let Some(rest) = req.after("do WSOPEN ") {
-            ws_open = rest.rsplit(' ').next().and_then(sock_of);
+        if req.starts_with("do WSOPEN ") {
+            ws_open = std::str::from_utf8(req.body()).ok().and_then(sock_of);
         } else if let Some(rest) = req.after("do WSCLOSE ") {
             if let Some(id) = rest.split(' ').next().and_then(sock_of) {
                 self.ws_gone.entry(name.to_string()).or_default().insert(id);

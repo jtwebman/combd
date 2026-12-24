@@ -43,10 +43,12 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
 
 - Bodies come only with a `content-length`. `Transfer-Encoding` and two
   lengths that disagree are refused, so there's no request smuggling.
-- A cell can set only the safe headers `content-type`, `cache-control`,
-  `location`, `set-cookie`, `etag`, `last-modified`, `vary`, and
-  `access-control-*`, with no line breaks, so there's no response
+- A cell can't set the headers that frame an answer or belong to the
+  connection, and none can hold a line break, so there's no response
   splitting.
+- A cell sees who's calling as `combd-client-ip`, which a client can't
+  forge. Request headers go only to modules that ask for them, and combd
+  logs none.
 - Only standard methods reach a cell, so no client can fire an `ALARM`.
 - Slow clients time out with `COMBD_READ_TIMEOUT_MS`, and sizes are
   capped ([Overload](overload.md#limits-per-request)).

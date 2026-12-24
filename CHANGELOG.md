@@ -33,6 +33,17 @@
   for `WATCH` and `BLPOP`. Commands that would change a shared connection or
   the server are refused, and nothing that may have run is sent twice. In
   `combd-sdk`: `redis`.
+- Request headers: a module that exports `combd_headers` gets them, WebSocket
+  handshakes' too, with the client's address as combd saw it
+  (`combd-client-ip`). In `combd-sdk`: `header`, `cookie`, `client_ip`.
+- An answer can have any header but the few that are combd's own. By its
+  `etag`, combd answers `if-none-match` with a 304; with `accept-ranges:
+  bytes`, it answers a `range` with that part. Static files take ranges too.
+- `body_kb`: the most a process's requests from the internet may carry.
+- Fixed: a `HEAD` to a cell was answered with its body, which a client on a
+  kept connection took for the next answer.
+- Fixed: a request combd couldn't read was logged with its headers, cookies
+  and keys among them. Only its first line is now, without the query.
 - `COMBD_POOL_ALLOW` is the new name of `COMBD_PG_ALLOW`, which still works.
 - A wait an async handler drops is cancelled (`cancel_async`), where it held
   its request's place until it ran out.

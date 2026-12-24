@@ -187,6 +187,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
             "stream_mb?" = { type = "int", min = 1, max = 5120 }
+            "body_kb?" = { type = "int", min = 1, max = 65536 }
             "memory_kb?" = { type = "int", min = 64, max = 4194304 }
             "#
         }
@@ -210,6 +211,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             "pin?" = { type = "string", pattern = "^[a-z0-9-]+(,[a-z0-9-]+)*$" }
             fallback = { type = "enum", values = ["nearest", "none"], default = "nearest" }
             scope = { type = "enum", values = ["zone", "region", "fleet"], default = "region" }
+            "body_kb?" = { type = "int", min = 1, max = 65536 }
             "memory_kb?" = { type = "int", min = 64, max = 4194304 }
             "#
         }
@@ -226,6 +228,7 @@ fn schema(kind: &str) -> Option<&'static str> {
             max_concurrent = { type = "int", min = 1, max = 1000, default = 32 }
             fresh = { type = "bool", default = false }
             "stream_mb?" = { type = "int", min = 1, max = 5120 }
+            "body_kb?" = { type = "int", min = 1, max = 65536 }
             durable = { type = "bool", default = false }
             socket = { type = "bool", default = false }
             hibernate_ms = { type = "int", min = 0, max = 86400000, default = 5000 }

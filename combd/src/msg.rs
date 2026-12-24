@@ -6,7 +6,10 @@
 //! of bytes (`Reply::pack`), the same as before 0.2, so nodes of both
 //! versions understand each other while a fleet updates.
 
-/// A request as a cell reads it: `<kind> <METHOD> <path>[ <body>]`.
+/// A request as a cell reads it: `<kind> <METHOD> <path>[ <body>]`, or with
+/// its headers, `<kind> <METHOD> <path>\n<name>: <value>\n...\n\n<body>`. A
+/// path has no space or line break in it, so what comes first after it says
+/// which. Only the edge writes headers (`edge::headers`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CellReq(pub Vec<u8>);
 
@@ -20,6 +23,48 @@ impl CellReq {
             b.extend_from_slice(body);
         }
         CellReq(b)
+    }
+
+    /// `head`: a line each, each ended.
+    pub fn with_head(line: String, head: &str, body: &[u8]) -> CellReq {
+        if head.is_empty() {
+            return CellReq::new(line, body);
+        }
+        let mut b = line.into_bytes();
+        b.reserve_exact(2 + head.len() + body.len());
+        b.push(b'\n');
+        b.extend_from_slice(head.as_bytes());
+        b.push(b'\n');
+        b.extend_from_slice(body);
+        CellReq(b)
+    }
+
+    /// Where its path ends, where its body starts, and has it headers?
+    fn split(&self) -> (usize, usize, bool) {
+        let b = &self.0;
+        let mut spaces = b.iter().enumerate().filter(|(_, &c)| c == b' ').map(|(i, _)| i + 1);
+        let path = spaces.nth(1).unwrap_or(b.len());
+        let end = b[path..].iter().position(|c| matches!(c, b' ' | b'\n')).map_or(b.len(), |i| path + i);
+        if b.get(end) != Some(&b'\n') {
+            return (end, b.len().min(end + 1), false);
+        }
+        let body = b[end..].windows(2).position(|w| w == b"\n\n").map_or(b.len(), |i| end + i + 2);
+        (end, body, true)
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.0[self.split().1..]
+    }
+
+    /// For a module, or a node, that doesn't take headers.
+    pub fn without_head(mut self) -> CellReq {
+        if let (end, body, true) = self.split() {
+            // (Its break becomes the body's space.)
+            self.0[end] = b' ';
+            let gap = if body == self.0.len() { end } else { end + 1 };
+            self.0.drain(gap..body);
+        }
+        self
     }
 
     pub fn starts_with(&self, s: &str) -> bool {
@@ -78,9 +123,9 @@ impl Reply {
     }
 
     /// A cell's answer: `<code> <body>`, or with headers,
-    /// `<code>\n<name>: <value>\n...\n\n<body>`. Only safe headers get
-    /// through: never one that frames the message (`content-length`,
-    /// `connection`...), so a cell can't split a response.
+    /// `<code>\n<name>: <value>\n...\n\n<body>`. Never a header that frames
+    /// the message (`content-length`, `connection`...), so a cell can't split
+    /// a response (`safe_header`).
     pub fn from_cell(mut a: Vec<u8>) -> Reply {
         let status = status_of(&a);
         if a.get(3) != Some(&b'\n') {
@@ -145,18 +190,33 @@ pub fn parts(packed: &[u8]) -> (&str, &[u8]) {
     }
 }
 
+/// The most an answer's headers may be, all told. The rest are left out.
+const MAX_HEAD: usize = 32 << 10;
+
 /// Only the headers a cell may set, tidied, a line each.
 pub fn safe_head(head: &str) -> String {
-    head.lines().filter_map(safe_header).collect::<Vec<_>>().join("\n")
+    let mut out = String::new();
+    for h in head.lines().filter_map(safe_header) {
+        if out.len() + h.len() + 1 > MAX_HEAD {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out += &h;
+    }
+    out
 }
 
 /// A header a cell may set, tidied, or `None`.
 fn safe_header(l: &str) -> Option<String> {
     let (n, v) = l.split_once(':')?;
     let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
-    let allowed = matches!(n.as_str(), "content-type" | "cache-control" | "location" | "set-cookie" | "etag" | "last-modified" | "vary") || n.starts_with("access-control-");
-    let named = n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    (allowed && named && !v.contains(['\r', '\n', '\0'])).then(|| format!("{n}: {v}"))
+    // How the message is framed, and the connection, are combd's; and
+    // `alt-svc` would send a site's visitors to another server.
+    let ours = crate::edge::hop(&n) || matches!(n.as_str(), "content-length" | "alt-svc") || n.starts_with("combd-");
+    let named = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (!ours && named && !v.contains(|c: char| c.is_control() && c != '\t')).then(|| format!("{n}: {v}"))
 }
 
 /// Several requests (or answers) as one, for `handle_batch`: each is its
@@ -246,8 +306,8 @@ mod tests {
             for r in [given, Reply::unpack_checked(200, &a), Reply::unpack_checked(200, &[b"\0", &a[..]].concat())] {
                 for h in r.head.lines() {
                     let (n, v) = h.split_once(": ").unwrap_or_else(|| panic!("{a:?} let out {h:?}"));
-                    let known = ["etag", "set-cookie"].contains(&n) || n.starts_with("access-control-");
-                    assert!(known && !h.contains(|c: char| c == '\r' || c == '\n' || c == '\0'), "{a:?} let out {n:?}: {v:?}");
+                    let named = !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                    assert!(named && n != "content-length" && !h.contains(|c: char| c == '\r' || c == '\n' || c == '\0'), "{a:?} let out {n:?}: {v:?}");
                 }
             }
         }
@@ -260,6 +320,38 @@ mod tests {
         assert_eq!((r.method(), r.after("api POST ")), ("POST", None));
         assert_eq!(r.into_text().0, "api POST /x a\u{fffd}\0".as_bytes());
         assert_eq!(CellReq::new("api GET /".into(), b"").0, b"api GET /");
+    }
+
+    #[test]
+    fn requests_carry_headers_or_dont() {
+        let h = "a: b c\ncookie: \n";
+        for (line, body) in [("api GET /x?y", &b""[..]), ("api POST /", b"\n\nhi there\xff"), ("do WSOPEN ", b"7"), ("do WSOPEN /ws", b"7")] {
+            let with = CellReq::with_head(line.into(), h, body);
+            assert_eq!(with.0, [line.as_bytes(), b"\na: b c\ncookie: \n\n", body].concat());
+            let without = CellReq::new(line.into(), body);
+            assert_eq!((with.body(), without.body()), (body, body), "{line:?}");
+            assert_eq!(with.method(), without.method());
+            assert_eq!(with.without_head(), without);
+            assert_eq!(without.clone().without_head(), without, "it had none");
+            assert_eq!(CellReq::with_head(line.into(), "", body), without);
+        }
+        // A body, or a message, that looks like some.
+        for r in ["do WSMSG /7 \na: b\n\nx", "api POST /x \na: b\n\n", "do ALARM / 3", "", "x", "x y", "x y ", "\n\n"] {
+            assert_eq!(CellReq::from(r).without_head(), CellReq::from(r), "{r:?}");
+        }
+        // Cut short (only a broken node would).
+        assert_eq!(CellReq::from("api GET /x\na: b").without_head(), CellReq::from("api GET /x"));
+    }
+
+    #[test]
+    fn an_answers_headers() {
+        let ours = ["Content-Length: 1", "transfer-encoding: chunked", "connection: x", "keep-alive: x", "upgrade: x", "trailer: x", "proxy-authenticate: x", "sec-websocket-accept: x", "alt-svc: x", "combd-client-ip: x", ": x", "a b: x", "a: \u{7}", "nothing"];
+        assert_eq!(safe_head(&ours.join("\n")), "");
+        let theirs = "content-security-policy: default-src 'self'\nx-frame-options: DENY\nset-cookie: a=b\nset-cookie: c=d\ncontent-disposition: attachment\nretry-after: 3\ncontent-encoding: br\ncontent-range: bytes 0-1/2\nwww-authenticate: Basic";
+        assert_eq!(safe_head(theirs), theirs);
+        let many = "x: 0123456789\n".repeat(10_000);
+        let kept = safe_head(&many);
+        assert!(kept.len() <= MAX_HEAD && kept.len() > MAX_HEAD - 20 && kept.lines().all(|l| l == "x: 0123456789"));
     }
 
     #[test]

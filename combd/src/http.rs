@@ -71,7 +71,8 @@ use crate::engine::Engine;
 use crate::fleet::{DiskPeers, FleetCfg, Frame};
 use crate::wire::{self, Wire};
 use crate::own::{self, Act, Core, Effect};
-use crate::app::{App, Hit, Router};
+use crate::app::{App, Hit, Router, Way};
+use crate::edge;
 use crate::host::{now_ms, WsOut};
 use crate::alarm_keys::{self, AlarmKeys};
 use crate::cells;
@@ -589,7 +590,7 @@ enum Msg {
     /// Fleet mode: the answer to a peer call (`None`: lost).
     PeerReply { id: u64, res: Option<own::PeerRes> },
     /// A WebSocket handshake for an object you own: take the connection.
-    Adopt { s: TcpStream, rbuf: Vec<u8>, tls: Option<Box<crate::tls::Tls>>, name: String, path: String, key: String },
+    Adopt { s: TcpStream, rbuf: Vec<u8>, tls: Option<Box<crate::tls::Tls>>, name: String, path: String, key: String, head: String },
     /// Fleet mode: another node's object sends on a socket we hold.
     WsPush { name: String, sock: u64, op: u8, payload: Vec<u8> },
     /// Fleet mode: a push of ours couldn't reach the socket's node.
@@ -669,6 +670,10 @@ struct Conn {
     /// Closing in the middle of a request: what still comes is the rest of
     /// it, never to be read as another one.
     deaf: bool,
+    /// Who's at the other end.
+    peer: Option<std::net::IpAddr>,
+    /// How the request at work was asked (its answer goes out by it).
+    asked: edge::Asked,
 }
 
 /// A request whose bodies are streams, at its connection.
@@ -750,11 +755,12 @@ struct Owned {
 
 /// A parsed request.
 enum Req {
-    /// A WebSocket handshake for an object: name, path, `sec-websocket-key`.
-    Upgrade(String, String, String),
+    /// A WebSocket handshake for an object: name, path, `sec-websocket-key`,
+    /// headers.
+    Upgrade(String, String, String, String),
     /// A WebSocket handshake on a socket process's route: process, path,
-    /// `sec-websocket-key`. It starts a session.
-    Session(usize, String, String),
+    /// `sec-websocket-key`, headers. It starts a session.
+    Session(usize, String, String, String),
     /// A worker process's request.
     Cell(usize, CellReq),
     Stream(Box<StreamReq>),
@@ -763,8 +769,8 @@ enum Req {
     /// A manifest's routes don't match.
     NotFound,
     /// No route, but the app has static files: them, the path (no query),
-    /// HEAD or not, `if-none-match`, `accept-encoding`.
-    Static(Arc<crate::statics::Static>, String, bool, Option<String>, String),
+    /// `accept-encoding`.
+    Static(Arc<crate::statics::Static>, String, String),
     /// The fleet's nodes and their public addresses (for clients choosing
     /// the nearest), and a ping to time a round trip.
     Nodes,
@@ -2326,12 +2332,12 @@ impl Loop<'_> {
         while let Ok(m) = self.inbox.try_recv() {
             match m {
                 Msg::Run { origin, obj, req } => self.submit(origin, obj, req),
-                Msg::Adopt { s, rbuf, tls, name, path, key } => {
+                Msg::Adopt { s, rbuf, tls, name, path, key, head } => {
                     let id = self.add_conn(s, rbuf)?;
                     if let Some(c) = self.conns[id].as_mut() {
                         c.tls = tls;
                     }
-                    self.upgrade(id, name, path, key);
+                    self.upgrade(id, name, path, key, head);
                 }
                 Msg::WsPush { name, sock, op, payload } => self.ws_local(&name, sock, op, &payload)?,
                 Msg::WsLost { name, sock } => self.down(Down::SockLost { name, sock }),
@@ -2904,7 +2910,7 @@ impl Loop<'_> {
     /// connection, and ask the object (`do WSOPEN <path> <id>`; 101 accepts).
     /// In fleet mode the object may run on another node; its events go there
     /// like any request, and the connection stays here.
-    fn upgrade(&mut self, id: usize, name: String, path: String, key: String) {
+    fn upgrade(&mut self, id: usize, name: String, path: String, key: String, head: String) {
         let sock = self.new_sock();
         let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return };
         let who = (id, c.gen);
@@ -2912,7 +2918,7 @@ impl Loop<'_> {
         c.ws = Some(WsConn { obj: name.clone(), id: sock, key, dec: crate::ws::Decoder::with_max(self.sh.cfg.limits.max_ws_message), open: false, gone: false, inflight: 0 });
         self.local_socks.insert(sock, who);
         self.down(Down::SockOpen(sock));
-        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}").into());
+        self.submit(Origin::Socket(who, sock, true), name, CellReq::with_head(format!("do WSOPEN {path}"), &head, sock.to_string().as_bytes()));
     }
 
     /// A new socket id. Unique across the fleet and across restarts: node,
@@ -2925,7 +2931,7 @@ impl Loop<'_> {
 
     /// A handshake on a socket process's route: a new session for it, on
     /// this loop, named for the socket (`do WSOPEN <path> <id>`; 101 accepts).
-    fn open_session(&mut self, id: usize, p: usize, path: String, key: String) {
+    fn open_session(&mut self, id: usize, p: usize, path: String, key: String, head: String) {
         let sock = self.new_sock();
         let name = self.app.object_name(p, &format!("~{sock}"));
         let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut) else { return };
@@ -2935,18 +2941,19 @@ impl Loop<'_> {
         self.local_socks.insert(sock, who);
         self.down(Down::SockOpen(sock));
         self.down(Down::Session { name: name.clone(), sock, proc: p });
-        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}").into());
+        self.submit(Origin::Socket(who, sock, true), name, CellReq::with_head(format!("do WSOPEN {path}"), &head, sock.to_string().as_bytes()));
     }
 
     /// A new connection, in a free slot.
     fn add_conn(&mut self, mut s: TcpStream, rbuf: Vec<u8>) -> std::io::Result<usize> {
+        let peer = s.peer_addr().ok().map(|a| a.ip());
         let id = self.free.pop().unwrap_or_else(|| {
             self.conns.push(None);
             self.conns.len() - 1
         });
         self.poll.registry().register(&mut s, Token(id), Interest::READABLE)?;
         self.next_gen += 1;
-        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false });
+        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false, peer, asked: edge::Asked::default() });
         Ok(id)
     }
 
@@ -3095,15 +3102,24 @@ impl Loop<'_> {
                     return;
                 }
             }
-            let _ = write!(c.wbuf, "HTTP/1.1 {status} OK\r\n");
-            if !head.lines().any(|h| h.starts_with("content-type:")) {
+            let field = |n: &str| head.lines().find_map(|h| h.split_once(": ").filter(|(k, _)| *k == n).map(|(_, v)| v));
+            let asked = std::mem::take(&mut c.asked);
+            // A cell says its answer can be had in parts, and combd cuts it.
+            let ranges = field("accept-ranges") == Some("bytes") && field("content-range").is_none();
+            let mut s = edge::shape(&asked, status, field("etag"), ranges, body.len());
+            if asked.head && body.is_empty() {
+                // It left the body out itself: how long it would be isn't known.
+                s.length = None;
+            }
+            let _ = write!(c.wbuf, "HTTP/1.1 {} OK\r\n", s.status);
+            if s.length.is_some() && field("content-type").is_none() {
                 let _ = write!(c.wbuf, "content-type: application/json\r\n");
             }
             for h in head.lines() {
                 let _ = write!(c.wbuf, "{h}\r\n");
             }
-            let _ = write!(c.wbuf, "content-length: {}\r\n\r\n", body.len());
-            c.wbuf.extend_from_slice(body);
+            sized(&mut c.wbuf, &s);
+            c.wbuf.extend_from_slice(&body[s.send]);
             c.busy = false;
             c.at = Instant::now();
         }
@@ -3111,7 +3127,7 @@ impl Loop<'_> {
 
     /// A static file (`statics.rs`): the file, a 304 if the browser's copy
     /// is still good, a redirect to a folder's `/`, or the app's 404 page.
-    fn queue_static(&mut self, who: Who, st: &crate::statics::Static, path: &str, head: bool, etags: Option<&str>, accept: &str) {
+    fn queue_static(&mut self, who: Who, st: &crate::statics::Static, path: &str, accept: &str) {
         use crate::statics::Found;
         let (status, f) = match st.find(path) {
             Found::File(f) => (200, f),
@@ -3121,22 +3137,16 @@ impl Loop<'_> {
         };
         let Some(c) = self.conn(who) else { return };
         let (body, enc, etag) = f.pick(accept);
-        let fresh = status == 200 && etags.is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag || t.trim() == "*"));
-        let _ = write!(c.wbuf, "HTTP/1.1 {} OK\r\ncontent-type: {}\r\netag: {etag}\r\ncache-control: no-cache\r\nx-content-type-options: nosniff\r\n", if fresh { 304 } else { status }, f.ctype);
+        let s = edge::shape(&std::mem::take(&mut c.asked), status, Some(&etag), true, body.len());
+        let _ = write!(c.wbuf, "HTTP/1.1 {} OK\r\ncontent-type: {}\r\netag: {etag}\r\ncache-control: no-cache\r\naccept-ranges: bytes\r\nx-content-type-options: nosniff\r\n", s.status, f.ctype);
         if f.varies() {
             let _ = write!(c.wbuf, "vary: accept-encoding\r\n");
         }
         if let Some(e) = enc {
             let _ = write!(c.wbuf, "content-encoding: {e}\r\n");
         }
-        if fresh {
-            let _ = write!(c.wbuf, "\r\n");
-        } else {
-            let _ = write!(c.wbuf, "content-length: {}\r\n\r\n", body.len());
-            if !head {
-                c.wbuf.extend_from_slice(body);
-            }
-        }
+        sized(&mut c.wbuf, &s);
+        c.wbuf.extend_from_slice(&body[s.send]);
         c.busy = false;
         c.at = Instant::now();
     }
@@ -3500,7 +3510,10 @@ impl Loop<'_> {
             Ok(None) => return Ok(()),
             Err(code) => {
                 if code == 400 {
-                    eprintln!("bad request: {:?}", String::from_utf8_lossy(&c.rbuf[..c.rbuf.len().min(200)]));
+                    // Its first line, without the query: what follows may
+                    // hold cookies and keys.
+                    let line = c.rbuf.split(|b| b"\r\n?".contains(b)).next().unwrap_or(b"");
+                    eprintln!("bad request: {:?}", String::from_utf8_lossy(&line[..line.len().min(200)]));
                 }
                 c.wbuf.extend_from_slice(refusal(code));
                 hang_up(c);
@@ -3514,10 +3527,10 @@ impl Loop<'_> {
                 self.sh.stats.conns_refused.fetch_add(1, Relaxed);
                 self.queue_reply(who, Reply::with_head(503, "retry-after: 1", "{\"error\":\"busy: try again, or another node\"}"));
             }
-            Req::Upgrade(name, path, key) => {
+            Req::Upgrade(name, path, key, head) => {
                 let o = owner(&name, self.sh.cfg.threads);
                 if o == self.me {
-                    self.upgrade(id, name, path, key);
+                    self.upgrade(id, name, path, key, head);
                 } else {
                     // The object's loop keeps all its sockets: hand this one over.
                     let mut c = self.conns[id].take().unwrap();
@@ -3525,7 +3538,7 @@ impl Loop<'_> {
                     self.free.push(id);
                     let (tx, waker) = &self.sh.peers[o];
                     self.sh.stats.ws_handoffs.fetch_add(1, Relaxed);
-                    let _ = tx.send(Msg::Adopt { s: c.s, rbuf: c.rbuf, tls: c.tls, name, path, key });
+                    let _ = tx.send(Msg::Adopt { s: c.s, rbuf: c.rbuf, tls: c.tls, name, path, key, head });
                     waker.wake()?;
                 }
             }
@@ -3536,7 +3549,7 @@ impl Loop<'_> {
             }
             Req::NewId => self.queue_reply(who, Reply::new(200, format!("{{\"id\":\"{}\"}}", uuid_v7()))),
             Req::NotFound => self.queue_reply(who, Reply::new(404, "{\"error\":\"no route\"}")),
-            Req::Static(st, path, head, etags, accept) => self.queue_static(who, &st, &path, head, etags.as_deref(), &accept),
+            Req::Static(st, path, accept) => self.queue_static(who, &st, &path, &accept),
             Req::Ping => self.queue_reply(who, Reply::with_head(200, "access-control-allow-origin: *\ncache-control: no-store", "{}")),
             Req::Nodes => {
                 let me = self.sh.fleet.as_ref().map_or(0, |f| f.cfg.node);
@@ -3544,7 +3557,7 @@ impl Loop<'_> {
                 let body = serde_json::json!({ "me": me, "nodes": nodes, "version": option_env!("COMBD_VERSION").unwrap_or("dev") }).to_string();
                 self.queue_reply(who, Reply::with_head(200, "access-control-allow-origin: *", body));
             }
-            Req::Session(p, path, key) if self.app.procs[p].socket => self.open_session(id, p, path, key),
+            Req::Session(p, path, key, head) if self.app.procs[p].socket => self.open_session(id, p, path, key, head),
             Req::Session(..) => self.queue_reply(who, Reply::new(404, "{\"error\":\"no WebSocket here\"}")),
             Req::Cell(p, _) if self.app.procs[p].socket => self.queue_reply(who, Reply::new(426, "{\"error\":\"a WebSocket route: upgrade\"}")),
             Req::Cell(p, cell_req) => self.run_cell(Origin::Local(who), p, cell_req)?,
@@ -4312,6 +4325,17 @@ pub(crate) fn ws_accepted(answer: &[u8], ws_open: Option<u64>) -> Option<u64> {
 }
 
 /// Close once what's buffered is out, and read no more requests.
+/// The end of an answer's headers: which part it is, and how long.
+fn sized(out: &mut Vec<u8>, s: &edge::Shape) {
+    if let Some(r) = &s.content_range {
+        let _ = write!(out, "content-range: {r}\r\n");
+    }
+    if let Some(n) = s.length {
+        let _ = write!(out, "content-length: {n}\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
 fn hang_up(c: &mut Conn) {
     c.close_after = true;
     c.deaf = true;
@@ -4320,14 +4344,21 @@ fn hang_up(c: &mut Conn) {
 
 /// Take one whole request off the front of the read buffer.
 fn parse(c: &mut Conn, router: &Router, lim: &Limits) -> Result<Option<Req>, u16> {
-    parse_buf(&mut c.rbuf, &mut c.close_after, router, lim)
+    let from = (c.peer, c.tls.is_some());
+    parse_from(&mut c.rbuf, &mut c.close_after, &mut c.asked, from, router, lim)
+}
+
+#[cfg(test)]
+fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &Limits) -> Result<Option<Req>, u16> {
+    parse_from(rbuf, close_after, &mut edge::Asked::default(), (None, false), router, lim)
 }
 
 const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// `parse` on just the bytes read so far (and the connection's close flag),
-/// so it can be tested and fuzzed without a socket.
-fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &Limits) -> Result<Option<Req>, u16> {
+/// so it can be tested and fuzzed without a socket. `from`: who's at the
+/// other end, and whether over TLS. `asked` is for the answer.
+fn parse_from(rbuf: &mut Vec<u8>, close_after: &mut bool, asked: &mut edge::Asked, from: (Option<std::net::IpAddr>, bool), router: &Router, lim: &Limits) -> Result<Option<Req>, u16> {
     let mut headers = vec![httparse::EMPTY_HEADER; lim.max_headers];
     let mut req = httparse::Request::new(&mut headers);
     let hlen = match req.parse(rbuf) {
@@ -4341,12 +4372,22 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
     let mut clen: Option<usize> = None;
     let (mut close, mut chunked, mut expect) = (false, false, false);
     let (mut upgrade, mut ws_key, mut ws_ok) = (false, None, false);
-    let (mut host, mut etags, mut accept) = ("", None, "");
+    let (mut host, mut accept) = ("", "");
+    *asked = edge::Asked { get: req.method == Some("GET"), head: req.method == Some("HEAD"), ..edge::Asked::default() };
+    let text = |v: &[u8]| std::str::from_utf8(v).ok().map(String::from);
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("host") {
             host = std::str::from_utf8(h.value).map_err(|_| 400u16)?;
         } else if h.name.eq_ignore_ascii_case("if-none-match") {
-            etags = std::str::from_utf8(h.value).ok();
+            // (It may come in several.)
+            asked.none_match = match (asked.none_match.take(), text(h.value)) {
+                (Some(a), Some(b)) => Some(format!("{a}, {b}")),
+                (a, b) => a.or(b),
+            };
+        } else if h.name.eq_ignore_ascii_case("range") {
+            asked.range = text(h.value);
+        } else if h.name.eq_ignore_ascii_case("if-range") {
+            asked.if_range = text(h.value);
         } else if h.name.eq_ignore_ascii_case("accept-encoding") {
             accept = std::str::from_utf8(h.value).unwrap_or("");
         }
@@ -4388,15 +4429,22 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
         }
     }
     let old = req.version == Some(0);
-    let to = if upgrade || router.legacy || !router.streams() {
-        None
-    } else {
+    let (hit, way) = {
         let path = req.path.unwrap_or("/");
-        match router.route(host, path.split('?').next().unwrap_or("")) {
-            Some(Hit::Stream(p, max)) if !path.starts_with("/_combd/") => Some((p, max)),
-            _ => None,
+        let bare = path.split('?').next().unwrap_or("");
+        if router.legacy {
+            (None, Way { headers: router.headers, ..Way::default() })
+        } else if ["/_combd/nodes", "/_combd/ping", "/_combd/stats"].contains(&path) {
+            (None, Way::default())
+        } else {
+            router.route(host, bare).map_or((None, Way::default()), |(h, w)| (Some(h), w))
         }
     };
+    let to = match hit {
+        Some(Hit::Stream(p, max)) if !upgrade && !req.path.unwrap_or("/").starts_with("/_combd/") => Some((p, max.min(way.body_max as u64))),
+        _ => None,
+    };
+    let head = if way.headers { edge::headers(req.headers, from.0, from.1) } else { String::new() };
     if chunked && (to.is_none() || clen.is_some() || old) {
         return Err(400);
     }
@@ -4410,14 +4458,14 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
             return Err(413);
         }
         let body = if chunked { BodyIn::Chunked(Default::default()) } else { BodyIn::Left(len) };
-        let r = StreamReq { proc, req: CellReq::new(format!("api {method} {path}"), b""), body, max, old, head: method == "HEAD", close: close || old, expect };
+        let r = StreamReq { proc, req: CellReq::with_head(format!("api {method} {path}"), &head, b""), body, max, old, head: method == "HEAD", close: close || old, expect };
         rbuf.drain(..hlen);
         return Ok(Some(Req::Stream(Box::new(r))));
     }
     // Checked: a huge length used to wrap `hlen + clen` past usize::MAX, and
     // slicing the body then panicked the event loop (any client could).
     let clen = clen.unwrap_or(0);
-    if clen > lim.max_body {
+    if clen > lim.max_body.min(way.body_max) {
         return Err(413);
     }
     if rbuf.len() < hlen + clen {
@@ -4433,7 +4481,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
     if !METHODS.contains(&method) {
         return Err(400);
     }
-    let line = |kind: &str, path: &str| CellReq::new(format!("{kind} {method} {path}"), body);
+    let line = |kind: &str, path: &str| CellReq::with_head(format!("{kind} {method} {path}"), &head, body);
     // A manifest's routes: by host, then path (the query string isn't part of it).
     if path == "/_combd/nodes" || path == "/_combd/ping" {
         let r = if path == "/_combd/ping" { Req::Ping } else { Req::Nodes };
@@ -4441,8 +4489,8 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
         return Ok(Some(r));
     }
     if !router.legacy && path != "/_combd/stats" {
-        let (bare, query) = path.split_once('?').map_or((path, None), |(p, q)| (p, Some(q)));
-        let r = match router.route(host, bare) {
+        let query = path.split_once('?').map(|(_, q)| q);
+        let r = match hit {
             Some(Hit::Object(name, sub)) => {
                 // Routed on the path alone; the object gets its query too, as
                 // a worker does (and as `/do/<name>/...` always has).
@@ -4456,7 +4504,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
                 match (upgrade, ws_key) {
                     (true, Some(key)) if method == "GET" && ws_ok && clen == 0 && !sub.contains(char::is_whitespace) => {
                         rbuf.drain(..hlen);
-                        return Ok(Some(Req::Upgrade(name, sub, key)));
+                        return Ok(Some(Req::Upgrade(name, sub, key, head)));
                     }
                     (true, _) => return Err(400),
                     _ => Req::Object(name, line("do", &sub)),
@@ -4466,7 +4514,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
                 Some(key) if method == "GET" && ws_ok && clen == 0 && !path.contains(char::is_whitespace) => {
                     let path = path.to_string();
                     rbuf.drain(..hlen);
-                    return Ok(Some(Req::Session(p, path, key)));
+                    return Ok(Some(Req::Session(p, path, key, head)));
                 }
                 _ => return Err(400),
             },
@@ -4474,7 +4522,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
             // Taken above, but for a WebSocket handshake.
             Some(Hit::Stream(..)) => return Err(400),
             None => match router.statics(host) {
-                Some(st) if method == "GET" || method == "HEAD" => Req::Static(st.clone(), path.split('?').next().unwrap_or("").to_string(), method == "HEAD", etags.map(String::from), accept.to_string()),
+                Some(st) if method == "GET" || method == "HEAD" => Req::Static(st.clone(), path.split('?').next().unwrap_or("").to_string(), accept.to_string()),
                 _ => Req::NotFound,
             },
         };
@@ -4506,7 +4554,7 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
             return Err(400);
         }
         rbuf.drain(..hlen);
-        return Ok(Some(Req::Upgrade(name, sub, key)));
+        return Ok(Some(Req::Upgrade(name, sub, key, head)));
     }
     let r = if path == "/_combd/stats" {
         Req::Stats
@@ -4803,8 +4851,8 @@ mod tests {
     fn routes_pick_the_most_specific() {
         let r = Router::from(&[("/*", "any", false), ("/room/:id/*", "room", true), ("shop.test/*", "shop", false), ("/room/new", "new", false)]);
         let hit = |host: &str, path: &str| match r.route(host, path) {
-            Some(Hit::Cell(p) | Hit::Stream(p, _)) => format!("cell {p}"),
-            Some(Hit::Object(n, sub)) => format!("{n} {sub}"),
+            Some((Hit::Cell(p) | Hit::Stream(p, _), _)) => format!("cell {p}"),
+            Some((Hit::Object(n, sub), _)) => format!("{n} {sub}"),
             None => "none".into(),
         };
         assert_eq!(hit("x", "/room/r1/count"), "room/r1 /count");

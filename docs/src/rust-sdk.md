@@ -66,6 +66,10 @@ One module can serve many processes. Match on `req.kind`, or read
 | `route()` | The path without its query string. |
 | `query(name)` | A query parameter, as written, not decoded. |
 | `json()` | The body as JSON, or `Value::Null` if it isn't. |
+| `header(name)` | A header, in any case; the first, if it came more than once. |
+| `headers()` | All of them, in order, names in lower case. |
+| `cookie(name)` | A cookie, as written. |
+| `client_ip()` | The address it came from, which a client can't forge. |
 
 See [Processes](processes.md#requests-and-answers) for what each kind of
 process gets.
@@ -80,8 +84,10 @@ Response::bytes(200, "image/png", png)    // any bytes
 Response::json(201, &v).header("location", "/posts/7")
 ```
 
-The host passes on only `content-type`, `cache-control`, `location`,
-`set-cookie`, `etag`, `last-modified`, `vary`, and `access-control-*`.
+The host passes on every header but the few that are its own
+([Answers](processes.md#answers)). Give an answer an `etag`, and a client
+that has it already gets a 304; `accept-ranges: bytes`, and it can ask for a
+part.
 
 ## Streams (`stream`)
 

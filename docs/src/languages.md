@@ -35,7 +35,9 @@ combd's engines.
 | `_initialize` | `()` | Optional. A reactor's start, run once first. |
 | `on_request`, `on_event` | | An event cell, in place of `handle`. |
 
-The request is the line `<kind> <METHOD> <path>[ <body>]`. The answer is
+The request is the line `<kind> <METHOD> <path>[ <body>]`, or, if the module
+exports `combd_headers`, `<kind> <METHOD> <path>\n<name>: <value>\n...\n\n<body>`
+when it came from the internet. The answer is
 `<status> <body>`, or `<status>\n<name>: <value>\n...\n\n<body>` with
 headers. See [Processes](processes.md#requests-and-answers).
 

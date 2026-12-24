@@ -27,6 +27,7 @@ mod catnode;
 mod catsim;
 mod deploy;
 mod dev;
+mod edge;
 mod engine;
 mod fetch;
 mod fleet;
@@ -1455,6 +1456,7 @@ fn main_with(args: &[&str]) {
 #[cfg(test)]
 mod tests {
     mod events;
+    mod edge;
     mod streams;
     use super::*;
     use std::collections::HashMap;

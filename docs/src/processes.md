@@ -26,7 +26,39 @@ A cell gets one line of text, and gives back one:
   says it takes them, by exporting `combd_bytes`. Otherwise it's text, and
   what isn't UTF-8 is replaced.
 
-The cell doesn't see request headers.
+### Request headers
+
+A module that exports `combd_headers` gets a request from the internet with
+its headers, between the path and the body:
+
+```text
+api POST /login
+combd-client-ip: 203.0.113.9
+combd-scheme: https
+cookie: sid=81f2
+content-type: application/json
+
+{"name":"ann"}
+```
+
+- Names are in lower case, in the order they came. A header sent twice is
+  there twice.
+- The headers about the connection are combd's, and left out: `connection`,
+  `transfer-encoding`, `upgrade`, `expect`, `proxy-*`, `sec-websocket-*`,
+  and the like.
+- `combd-client-ip` is the address the request came from, and
+  `combd-scheme` is `http` or `https`. A client can't set either: what it
+  sends as `combd-...` is dropped. Behind a proxy, the address is the
+  proxy's. `x-forwarded-for` is whatever the client wrote, so trust it only
+  if nothing but your proxy can reach the node.
+- A WebSocket handshake (`WSOPEN`) has them too: check its cookie, and its
+  `origin`, because a browser lets any site open a socket to yours.
+- A `call`, a `send`, an alarm, and the other events have none.
+
+Modules built with `combd-sdk` ask for them:
+[`header`, `cookie`, `client_ip`](rust-sdk.md#request).
+
+### Answers
 
 The answer is `<status> <body>`, or with headers:
 
@@ -38,10 +70,23 @@ cache-control: no-store
 <p>hello</p>
 ```
 
-combd passes on only these headers: `content-type`, `cache-control`,
-`location`, `set-cookie`, `etag`, `last-modified`, `vary`, and
-`access-control-*`. [`combd-sdk`](rust-sdk.md) reads and writes all of
-this.
+combd passes on any header but those that frame the message or belong to
+the connection (`content-length`, `transfer-encoding`, `connection`...),
+`alt-svc`, and `combd-*`, up to 32 KiB of them. [`combd-sdk`](rust-sdk.md)
+reads and writes all of this.
+
+For a whole answer (not a [stream](#streams)) with status 200, combd does
+the rest:
+
+- With an `etag`, a `GET` or `HEAD` whose `if-none-match` has it gets a 304
+  and no body. The cell still ran; what's saved is the sending.
+- With `accept-ranges: bytes`, a `GET` with a `range` gets that part, as a
+  206, or a 416 if it's past the end. `if-range` is kept to. Several ranges
+  at once get the whole answer.
+- A `HEAD` gets the length and no body, even if the cell gave one.
+
+A stream's cell sees `range` and `if-none-match` itself, and answers 206
+with a `content-range`, or 304, as it likes.
 
 ## HTTP workers
 
@@ -65,6 +110,9 @@ module = "upload"
 routes = ["/files/*"]
 stream_mb = 200
 ```
+
+To take less than the node does instead, on a route for small requests, set
+[`body_kb`](apps.md#settings).
 
 Its module starts when the request's head is in, with no body in the line,
 and these calls wait as a query does, at no CPU cost:
