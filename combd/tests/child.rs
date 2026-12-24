@@ -21,6 +21,20 @@ fn send(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
     (status, r.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default())
 }
 
+/// A port no other test here was given. (The OS may give one twice, once it's
+/// let go, and two nodes can listen on one: each test then talks to either.)
+fn free_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(vec![]);
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
+}
+
 fn pid(n: u32) -> rustix::process::Pid {
     rustix::process::Pid::from_raw(n as i32).unwrap()
 }
@@ -32,7 +46,7 @@ fn alive(n: u32) -> bool {
 
 #[test]
 fn the_cells_run_in_a_child_that_ends_with_the_node() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let dir = std::env::temp_dir().join(format!("combd-child-{}-{port}", std::process::id()));
     let mut node = Command::new(env!("CARGO_BIN_EXE_combd"))
         .args(["serve", "interp", "rust", &port.to_string()])
@@ -91,7 +105,7 @@ fn the_cells_run_in_a_child_that_ends_with_the_node() {
 /// the new one goes with it.
 #[test]
 fn a_cells_process_that_dies_is_started_again() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let dir = std::env::temp_dir().join(format!("combd-child-again-{}-{port}", std::process::id()));
     let mut node = Command::new(env!("CARGO_BIN_EXE_combd")).args(["serve", "interp", "rust", &port.to_string()]).env("COMBD_DATA", &dir).env("COMBD_THREADS", "2").stdout(Stdio::piped()).spawn().unwrap();
     let mut out = BufReader::new(node.stdout.take().unwrap()).lines();
@@ -142,7 +156,7 @@ fn jobs_outlive_a_node_that_is_killed() {
     std::fs::create_dir_all(app.join("modules")).unwrap();
     std::fs::write(app.join("combd.toml"), std::fs::read_to_string(format!("{jobs}/combd.toml")).unwrap().replace("domains = [\"jobs.localhost\"]", "").replace("timeout_ms = 30000", "timeout_ms = 4000")).unwrap();
     std::fs::copy(format!("{jobs}/target/wasm32-unknown-unknown/release/jobs.wasm"), app.join("modules/jobs.wasm")).expect("build it first: cargo build --release --target wasm32-unknown-unknown in examples/jobs");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let start = || {
         let node = Command::new(env!("CARGO_BIN_EXE_combd")).args(["serve-app", "interp", app.to_str().unwrap(), &port.to_string()]).env("COMBD_DATA", dir.join("data")).env("COMBD_THREADS", "2").stdout(Stdio::null()).spawn().unwrap();
         let start = Instant::now();
