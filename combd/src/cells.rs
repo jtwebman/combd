@@ -812,7 +812,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 Outcome::Trap(trap) => Err(trap),
             };
             if t.ev.is_some() {
-                self.ev_finish(t, answer.is_ok());
+                self.ev_finish(t, answer.err());
                 continue;
             }
             let (origin, name) = (t.origin, t.obj.clone());
@@ -936,15 +936,14 @@ impl<E: Engine> CellLoop<'_, E> {
         match started {
             Ok(()) => self.tasks.push_back(t),
             Err(e) => {
-                eprintln!("event cell: can't start a callback: {e}");
-                self.ev_finish(t, false);
+                self.ev_finish(t, Some(e));
             }
         }
     }
 
     /// A callback returned: do what it asked, finish requests that are done,
     /// and start the next callback. A trap takes the instance down.
-    fn ev_finish(&mut self, t: Task<E>, ok: bool) {
+    fn ev_finish(&mut self, t: Task<E>, trap: Option<String>) {
         let i = t.ev.unwrap();
         // Handles from blocking pg_open last one callback.
         for h in t.pg {
@@ -952,9 +951,15 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         let mut cell = t.cell;
         let Some(inst) = self.ev.get_mut(i).and_then(Option::as_mut) else { return };
-        if !ok {
+        if let Some(trap) = trap {
+            eprintln!("event cell trapped: {trap}{}", said(&mut cell));
             return self.ev_crash(i);
         }
+        // What it printed is for its next crash's line, not kept for good:
+        // a full buffer took no more, and said nothing of a later panic.
+        cell.host().out.clear();
+        // Plain `send`s (the async ones are in `ev_out`).
+        let plain = std::mem::take(&mut cell.host().ws_out);
         let actions = std::mem::take(&mut cell.host().ev_out);
         // Open tickets, capped per instance: each callback may ask for
         // 10,000 things, timers included, and each timer's callback for
@@ -970,6 +975,7 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         let (gen, mut replies, mut ops, mut closes, mut sends) = (inst.gen, vec![], vec![], vec![], vec![]);
         let from = inst.proc;
+        sends.extend(plain.into_iter().filter_map(|o| if let WsOut::Message(m) = o { Some(m) } else { None }));
         for a in actions {
             match a {
                 EvAction::Respond(req, text) => {

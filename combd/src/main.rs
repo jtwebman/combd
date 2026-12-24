@@ -1452,6 +1452,7 @@ fn main_with(args: &[&str]) {
 
 #[cfg(test)]
 mod tests {
+    mod events;
     mod streams;
     use super::*;
     use std::collections::HashMap;
