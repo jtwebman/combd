@@ -581,6 +581,10 @@ enum Asker {
     Job(String, u64),
     /// An app's schedules, told to start (`cron.rs`).
     Cron(usize),
+    /// A source's object, asked if it's there; and its feed, a message's
+    /// answer (`source.rs`).
+    Beat(String),
+    Source(Arc<crate::source::Feed>, u64),
 }
 
 /// The most of a consumer's answer its queue gets.
@@ -624,6 +628,8 @@ enum Msg {
     Cells { line: mio::net::UnixStream, inst: u64 },
     /// The answer to a `call` this loop made.
     CallDone { id: u64, reply: Reply },
+    /// A source of this loop's has something to hand on.
+    Source(String),
 }
 
 /// What a database call came back with.
@@ -1573,6 +1579,9 @@ pub(crate) fn serve_linked(live: &Live, port: u16, mut cfg: Config, link: Option
                     app_gen: u64::MAX,
                     crons: HashMap::new(),
                     crons_seen: None,
+                    sources: HashMap::new(),
+                    sources_gen: u64::MAX,
+                    sources_seen: Instant::now(),
                     cells_progs: 0,
                     sh,
                     me,
@@ -1657,6 +1666,11 @@ struct Loop<'a> {
     /// to say it again, `None` once one took it. Loop 0's.
     crons: HashMap<usize, Option<Instant>>,
     crons_seen: Option<Instant>,
+    /// The apps' sources (`source.rs`), by their object, if this loop would
+    /// run it; as of which app; and when they were last looked at.
+    sources: HashMap<String, crate::source::Source>,
+    sources_gen: u64,
+    sources_seen: Instant,
     sh: &'a Shared,
     me: usize,
     inbox: Receiver<Msg>,
@@ -2123,6 +2137,7 @@ impl Loop<'_> {
             }
             self.calls_due();
             self.cron_start();
+            self.source_tick();
             self.flush_line()?;
         }
         Ok(())
@@ -2240,7 +2255,8 @@ impl Loop<'_> {
             self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}"))?;
         }
         self.no_cells(Down::Stats);
-        self.calls.clear();
+        // (A source's are the node's own: they're still answered.)
+        self.calls.retain(|_, (to, _)| matches!(to, Asker::Beat(_) | Asker::Source(..)));
         for (_, lease) in self.pg_handles.drain() {
             lease.release();
         }
@@ -2388,6 +2404,7 @@ impl Loop<'_> {
                 Msg::DbDone { to, done, inst } => self.db_back(to, done, inst),
                 Msg::Cells { line, inst } => self.cells_up(line, inst)?,
                 Msg::CallDone { id, reply } => self.call_done(id, reply),
+                Msg::Source(name) => self.source_pump(&name),
                 Msg::Reply { who, reply } => self.deliver(Origin::Local(who), reply)?,
                 Msg::Bucket { op, res } => self.core_on(own::Event::Reply { op, res }),
                 Msg::Fetched { obj, act, data, index, image } => {
@@ -2647,6 +2664,13 @@ impl Loop<'_> {
                 }
                 continue;
             }
+            if let WsOut::Source = out {
+                let until = Instant::now() + self.source_lease();
+                if let Some(s) = self.sources.get_mut(name) {
+                    s.held(until);
+                }
+                continue;
+            }
             let id = out.id();
             if let WsOut::Close(..) = out {
                 self.down(Down::SockClosed { name: name.to_string(), sock: id });
@@ -2655,7 +2679,7 @@ impl Loop<'_> {
                 WsOut::Send(_, m) => (1, m.into_bytes()),
                 WsOut::Binary(_, b) => (2, b),
                 WsOut::Close(_, code) => (8, code.to_be_bytes().to_vec()),
-                WsOut::Message(_) | WsOut::Job(_) => unreachable!("sent above"),
+                WsOut::Message(_) | WsOut::Job(_) | WsOut::Source => unreachable!("sent above"),
             };
             if Self::sock_node(id) != me {
                 if let Some(f) = &self.sh.fleet {
@@ -3791,6 +3815,8 @@ impl Loop<'_> {
         let to = match to {
             Asker::Cell(to) => to,
             Asker::Cron(p) => return self.cron_told(p, r.status),
+            Asker::Beat(name) => return self.source_told(&name, r.status),
+            Asker::Source(feed, token) => return feed.answered(token, (200..300).contains(&r.status), Instant::now()),
             // A queue reads its consumer's answer. Others need only the why.
             Asker::Job(name, id) => {
                 let whole = self.app.proc_of(&name).is_some_and(|p| p.builtin.is_some());
@@ -3840,6 +3866,87 @@ impl Loop<'_> {
         }
     }
 
+    /// How long an object that answered lets its node read: a fleet's lease.
+    fn source_lease(&self) -> Duration {
+        Duration::from_millis(self.sh.fleet.as_ref().map_or(10_000, |f| f.cfg.lease_ms))
+    }
+
+    /// The apps' sources: every node asks for each one's object, so it runs
+    /// somewhere, and moves when it must. Where it does (`WsOut::Source`),
+    /// this connects it, and makes its calls.
+    fn source_tick(&mut self) {
+        let now = Instant::now();
+        if self.sources_gen != self.app_gen {
+            self.sources_gen = self.app_gen;
+            let app = self.app.clone();
+            let mut had = std::mem::take(&mut self.sources);
+            for (p, x) in app.procs.iter().enumerate().filter(|(_, x)| !x.retired) {
+                let Some(cfg) = &x.source else { continue };
+                let name = app.object_name(p, crate::builtin::ID);
+                if owner(&name, self.sh.cfg.threads) == self.me {
+                    let same = had.get(&name).is_some_and(|s| s.cfg == *cfg);
+                    let s = if same { had.remove(&name) } else { None };
+                    self.sources.insert(name, s.unwrap_or_else(|| crate::source::Source::new(cfg.clone())));
+                }
+            }
+            had.values_mut().for_each(|s| s.stop());
+        }
+        if self.sources.is_empty() || self.sources_seen.elapsed() < TICK / 2 {
+            return;
+        }
+        self.sources_seen = now;
+        let lease = self.source_lease();
+        for name in self.sources.keys().cloned().collect::<Vec<_>>() {
+            let s = self.sources.get_mut(&name).unwrap();
+            if self.line.is_some() && now >= s.beat {
+                // (Until it's told: `source_told`.)
+                s.beat = now + 2 * lease;
+                self.next_call += 1;
+                self.calls.insert(self.next_call, (Asker::Beat(name.clone()), now + lease));
+                if let Err(e) = self.run_obj(Origin::Call(self.me, self.next_call), name.clone(), "do BEAT /".into()) {
+                    eprintln!("source {name}: {e}");
+                }
+            }
+            let Some(s) = self.sources.get_mut(&name) else { continue };
+            let (tx, waker) = self.sh.peers[self.me].clone();
+            let to = name.clone();
+            let hold = s.start(&name, now, move || {
+                Box::new(move || {
+                    let _ = tx.send(Msg::Source(to.clone()));
+                    let _ = waker.wake();
+                })
+            });
+            if let (Some(hold), Some(p)) = (hold, self.app.object_proc(&name)) {
+                // (Dropped, with no pools, it says so.)
+                if let Some(pools) = &self.sh.pg {
+                    pools.hold(&self.app.pool_key(p, &self.sources[&name].cfg.pool), hold);
+                }
+            }
+            self.source_pump(&name);
+        }
+    }
+
+    /// Ask again: a third of a lease on, or sooner if nobody has it.
+    fn source_told(&mut self, name: &str, status: u16) {
+        let wait = if status == 200 { self.source_lease() / 3 } else { Duration::from_millis(500) };
+        if let Some(s) = self.sources.get_mut(name) {
+            s.beat = Instant::now() + wait;
+        }
+    }
+
+    /// Hand on what a source has, as much as may be at work.
+    fn source_pump(&mut self, name: &str) {
+        let Some(feed) = self.sources.get(name).and_then(|s| s.feed()) else { return };
+        while let Some((token, call)) = feed.next(Instant::now()) {
+            if let Err(e) = self.call_from(name, &call, Some(Asker::Source(feed.clone(), token)), "") {
+                feed.answered(token, false, Instant::now());
+                if let Some(s) = self.sources.get_mut(name) {
+                    s.say(name, &e);
+                }
+            }
+        }
+    }
+
     /// Done, or again in a while.
     fn cron_told(&mut self, p: usize, status: u16) {
         self.crons.insert(p, (status != 200).then(|| Instant::now() + Duration::from_secs(2)));
@@ -3853,6 +3960,8 @@ impl Loop<'_> {
             let (to, _) = self.calls.remove(&id).unwrap();
             match to {
                 Asker::Cron(p) => self.cron_told(p, 0),
+                Asker::Beat(name) => self.source_told(&name, 0),
+                Asker::Source(feed, token) => feed.answered(token, false, now),
                 Asker::Job(name, id) => self.job_answered(name, id, 0, "timeout"),
                 Asker::Cell(to) => self.call_reply(to, json_err("timeout")),
             }
@@ -4141,6 +4250,9 @@ impl Loop<'_> {
                 if let Some(name) = self.names.get(&obj).cloned() {
                     self.owned.remove(&name);
                     self.anchored.remove(&name);
+                    if let Some(s) = self.sources.get_mut(&name) {
+                        s.stop();
+                    }
                     self.down(Down::Drop { name });
                 }
             }

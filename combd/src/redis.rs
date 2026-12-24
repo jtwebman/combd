@@ -120,18 +120,24 @@ fn encode(cmd: &[impl AsRef<[u8]>], out: &mut Vec<u8>) {
 // ---- What Redis answers (RESP2) ----
 
 #[derive(Debug, PartialEq)]
-enum Val {
+pub enum Val {
     Nil,
     Int(i64),
     Bytes(Vec<u8>),
     List(Vec<Val>),
     Error(String),
+    /// Too big to keep: read, and thrown away (`read_most`).
+    Big,
 }
 
 impl Val {
-    fn json(self) -> Json {
+    pub fn text(&self) -> Option<&str> {
+        if let Val::Bytes(b) = self { std::str::from_utf8(b).ok() } else { None }
+    }
+
+    pub fn json(self) -> Json {
         match self {
-            Val::Nil => Json::Null,
+            Val::Nil | Val::Big => Json::Null,
             Val::Int(n) => n.into(),
             Val::Bytes(b) => match String::from_utf8(b) {
                 Ok(s) => s.into(),
@@ -150,10 +156,17 @@ fn odd(why: &str) -> std::io::Error {
 /// One value. `left` is how much more an answer may be. Any error leaves the
 /// connection out of step: it must go.
 fn read_val(r: &mut impl BufRead, left: &mut usize, depth: usize) -> std::io::Result<Val> {
-    let mut spend = |n: usize| {
-        *left = left.checked_sub(n).ok_or_else(|| std::io::Error::new(ErrorKind::FileTooLarge, "the answer is over 16 MB"))?;
-        std::io::Result::Ok(())
-    };
+    match read_most(r, left, depth, false)? {
+        Val::Big => Err(std::io::Error::new(ErrorKind::FileTooLarge, "the answer is over 16 MB")),
+        v => Ok(v),
+    }
+}
+
+/// The same, but what there's no room for is read all the same, and `Big` in
+/// its place (one for several in a row): so the connection stays in step. If
+/// not `on`, that ends it.
+fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> std::io::Result<Val> {
+    let mut spend = |n: usize| left.checked_sub(n).map(|l| *left = l).is_some();
     let mut line = vec![];
     // (A simple string or an error is one line: 64 KB is far past any.)
     r.by_ref().take(64 << 10).read_until(b'\n', &mut line)?;
@@ -163,17 +176,27 @@ fn read_val(r: &mut impl BufRead, left: &mut usize, depth: usize) -> std::io::Re
     if !line.ends_with(b"\r\n") {
         return Err(odd("Redis closed in the middle of an answer, or doesn't speak its protocol"));
     }
-    spend(line.len() + EACH)?;
+    let fits = spend(line.len() + EACH);
+    if !fits && !on {
+        return Ok(Val::Big);
+    }
     let text = &line[1..line.len() - 2];
     let number = || std::str::from_utf8(text).ok().and_then(|s| s.parse::<i64>().ok()).ok_or_else(|| odd("a number that isn't one"));
     match line[0] {
+        b'+' | b'-' | b':' if !fits => Ok(Val::Big),
         b'+' => Ok(Val::Bytes(text.to_vec())),
         b'-' => Ok(Val::Error(String::from_utf8_lossy(text).into_owned())),
         b':' => number().map(Val::Int),
         b'$' => match number()? {
             -1 => Ok(Val::Nil),
             n if n >= 0 => {
-                spend(n as usize)?;
+                if !fits || !spend(n as usize) {
+                    let all = n as u64 + 2;
+                    if on && std::io::copy(&mut r.by_ref().take(all), &mut std::io::sink())? != all {
+                        return Err(odd("an answer cut short"));
+                    }
+                    return Ok(Val::Big);
+                }
                 let mut b = vec![];
                 r.by_ref().take(n as u64 + 2).read_to_end(&mut b)?;
                 if b.len() as u64 != n as u64 + 2 || !b.ends_with(b"\r\n") {
@@ -186,7 +209,17 @@ fn read_val(r: &mut impl BufRead, left: &mut usize, depth: usize) -> std::io::Re
         },
         b'*' => match number()? {
             -1 => Ok(Val::Nil),
-            n if n >= 0 && depth < MAX_DEPTH => (0..n).map(|_| read_val(r, left, depth + 1)).collect::<Result<_, _>>().map(Val::List),
+            n if n >= 0 && depth < MAX_DEPTH => {
+                let mut l = vec![];
+                for _ in 0..n {
+                    match read_most(r, left, depth + 1, on)? {
+                        Val::Big if !on => return Ok(Val::Big),
+                        Val::Big if l.last() == Some(&Val::Big) => {}
+                        v => l.push(v),
+                    }
+                }
+                Ok(Val::List(l))
+            }
             _ => Err(odd("a list below nothing, or too deep")),
         },
         _ => Err(odd("not an answer in Redis's protocol")),
@@ -341,6 +374,14 @@ pub struct Times {
     pub request: Duration,
 }
 
+fn why(e: std::io::Error) -> String {
+    match e.kind() {
+        ErrorKind::TimedOut => "Redis took too long".into(),
+        ErrorKind::UnexpectedEof => "Redis closed the connection".into(),
+        _ => e.to_string(),
+    }
+}
+
 pub struct Conn {
     r: BufReader<Wire>,
     to: Target,
@@ -410,6 +451,37 @@ impl Conn {
         })
     }
 
+    /// A source's (`source.rs`): a command of combd's own, that may wait this
+    /// long before it's answered.
+    pub fn ask(&mut self, cmd: &[&str], wait: Duration) -> Result<Val, String> {
+        self.say(cmd)?;
+        self.r.get_mut().sock().until = Instant::now() + wait + self.times.request;
+        read_most(&mut self.r, &mut MAX_ANSWER.clone(), 0, true).map_err(why)
+    }
+
+    /// A source's: send, and don't wait for an answer.
+    pub fn say(&mut self, cmd: &[&str]) -> Result<(), String> {
+        let mut out = vec![];
+        encode(cmd, &mut out);
+        let w = self.r.get_mut();
+        w.sock().until = Instant::now() + self.times.request;
+        w.write_all(&out).and_then(|()| w.flush()).map_err(why)
+    }
+
+    /// A source's: what Redis says next, if it does within `wait`.
+    pub fn hear(&mut self, wait: Duration) -> Result<Option<Val>, String> {
+        self.r.get_mut().sock().until = Instant::now() + wait;
+        match self.r.fill_buf() {
+            Ok([]) => return Err(why(ErrorKind::UnexpectedEof.into())),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => return Ok(None),
+            Err(e) => return Err(why(e)),
+        }
+        // It has begun: the rest has its own time.
+        self.r.get_mut().sock().until = Instant::now() + self.times.request;
+        read_most(&mut self.r, &mut MAX_ANSWER.clone(), 0, true).map(Some).map_err(why)
+    }
+
     /// Is it still there, with nothing said that wasn't asked for? (Redis
     /// closes connections idle past its `timeout`, and when it restarts.)
     fn alive(&mut self) -> bool {
@@ -458,12 +530,7 @@ impl Conn {
         let mut said = match self.talk(&out, n, Instant::now() + self.times.request) {
             Ok(v) => v,
             Err((e, sent)) => {
-                let why = match e.kind() {
-                    ErrorKind::TimedOut => "Redis took too long".into(),
-                    ErrorKind::UnexpectedEof => "Redis closed the connection".into(),
-                    _ => e.to_string(),
-                };
-                return fail(why, sent);
+                return fail(why(e), sent);
             }
         };
         let results = if ask.atomic {

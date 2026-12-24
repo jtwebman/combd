@@ -60,6 +60,8 @@ pub enum Ty {
     Bool,
     Datetime,
     Url,
+    /// Of text: a setting's only.
+    List,
     Enum(Vec<String>),
 }
 
@@ -305,6 +307,8 @@ const MAX_ENVIRON: usize = 256 * 1024;
 const MAX_NAMES: usize = 512;
 const MAX_FILE: u64 = 1 << 20;
 const MAX_PATTERN: usize = 1024;
+/// What a list may have.
+const MAX_LIST: usize = 100;
 /// Schedules of one process.
 const MAX_CRON: usize = 20;
 
@@ -503,6 +507,71 @@ fn environment(app: &Json, base: Option<&Manifest>, name: &str, over: &Json, has
     }
 }
 
+/// Each source calls its consumer, and holds a connection of its pool: both
+/// know it by its own settings, with no word in their `callers`.
+fn sources(processes: &mut BTreeMap<String, Process>, pools: &mut BTreeMap<String, Pool>, errs: &mut Vec<String>) {
+    let all: Vec<(String, Process)> = processes.iter().filter(|(_, p)| p.kind == crate::source::KIND.name).map(|(n, p)| (n.clone(), p.clone())).collect();
+    if all.len() > crate::source::MAX_PER_APP {
+        errs.push(format!("{} sources: at most {}", all.len(), crate::source::MAX_PER_APP));
+    }
+    let names: Vec<&String> = all.iter().map(|(n, _)| n).collect();
+    for (s, p) in &all {
+        let at = format!("durable.{s}");
+        let (has, text) = (|k: &str| p.settings.contains_key(k), |k: &str| p.settings.get(k).and_then(Json::as_str).unwrap_or(""));
+        if !p.callers.is_empty() {
+            errs.push(format!("{at}.callers: nothing calls a source: it runs by itself"));
+        }
+        if (has("channels") || has("patterns")) == has("stream") {
+            errs.push(format!("{at}: say what to take: channels (and patterns), or a stream"));
+        }
+        if has("group") && !has("stream") {
+            errs.push(format!("{at}.group: it goes with a stream"));
+        }
+        // (One that's missing is said already.)
+        let to = text("consumer");
+        let kind = processes.get(to).filter(|x| !x.kind.starts_with("combd:")).map(Process::ty);
+        match (kind, has("id")) {
+            (Some("http"), false) | (Some("durable"), true) => {
+                let callers = &mut processes.get_mut(to).unwrap().callers;
+                if !callers.contains(s) {
+                    callers.push(s.clone());
+                }
+            }
+            (Some("http"), true) => errs.push(format!("{at}.id: {to} is an http process: only a durable one has objects to name")),
+            (Some("durable"), false) => errs.push(format!("{at}.id: {to} is durable: which object gets the messages?")),
+            _ if has("consumer") => errs.push(format!("{at}.consumer: {to:?}: want an http or a durable process of the app's")),
+            _ => {}
+        }
+        let Some(pool) = pools.get_mut(text("pool")) else {
+            if has("pool") {
+                errs.push(format!("{at}.pool: {:?}: want a pool of the app's", text("pool")));
+            }
+            continue;
+        };
+        if !pool.owners.contains(s) {
+            pool.owners.push(s.clone());
+        }
+        if processes.get(text("pool")).is_some_and(|m| m.kind == "combd:postgres") {
+            if has("stream") || has("patterns") {
+                errs.push(format!("{at}: {} is Postgres, which has channels only", text("pool")));
+            }
+            let long = p.settings.get("channels").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).find(|c| c.len() > 63);
+            if let Some(c) = long {
+                errs.push(format!("{at}.channels: {c:?}: Postgres cuts a name off at 63 bytes"));
+            }
+        }
+    }
+    // Each keeps a connection for good.
+    for (n, pool) in pools {
+        let (held, others): (Vec<_>, Vec<_>) = pool.owners.iter().partition(|o| names.contains(o));
+        let max = pool.settings.get("max").map_or(Some(8), Json::as_u64);
+        let need = held.len() + usize::from(!others.is_empty());
+        if !held.is_empty() && max.is_some_and(|m| need as u64 > m) {
+            errs.push(format!("pool.{n}.max: each of its {} sources keeps a connection: want {need} at least", held.len()));
+        }
+    }
+}
+
 /// The longest environment name: with its app's, it goes in file names.
 const MAX_ENV: usize = 32;
 const MAX_ENVS: usize = 64;
@@ -650,7 +719,9 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             if fetch_v.is_some() {
                 errs.push(format!("{at}.fetch: a pool makes no HTTP requests: it's for the app's own processes"));
             }
-            if callers.is_empty() {
+            // (A source that names it needs no word here.)
+            let feeds = |p: &Json| p["module"] == crate::source::KIND.name && p["pool"] == pname.as_str();
+            if callers.is_empty() && !procs.values().any(|(ty, p)| *ty == "durable" && feeds(p)) {
                 errs.push(format!("{at}.callers: required: which processes may use it"));
             }
             // Its connections' settings and its own, in one table.
@@ -785,9 +856,10 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         }
         processes.get_mut(&t).unwrap().subscribers = all;
     }
-    // Nothing declared that nothing can reach.
+    sources(&mut processes, &mut pools, &mut errs);
+    // Nothing declared that nothing can reach. (A source runs by itself.)
     for (n, (ty, _)) in &procs {
-        if let Some(p) = processes.get(n).filter(|_| *ty != "pool") {
+        if let Some(p) = processes.get(n).filter(|p| *ty != "pool" && p.kind != crate::source::KIND.name) {
             if p.routes.is_empty() && p.callers.is_empty() && p.cron.is_empty() {
                 errs.push(format!("{ty}.{n}: nothing can reach it (no routes, no callers, and no cron)"));
             }
@@ -968,6 +1040,7 @@ fn spec(side: Side, key: &str, v: &Json) -> Result<(String, Spec), String> {
                 Some("bool") => Ty::Bool,
                 Some("datetime") => Ty::Datetime,
                 Some("url") => Ty::Url,
+                Some("list") if side == Side::Setting => Ty::List,
                 Some("enum") if matches!(s.ty, Ty::Enum(_)) => s.ty.clone(),
                 Some("enum") => return Err("an enum needs values".into()),
                 Some(t) => return Err(format!("type {t:?}: string, int, float, bool, datetime, url, or enum")),
@@ -1031,6 +1104,7 @@ fn ty_name(t: &Ty) -> &'static str {
         Ty::Bool => "bool",
         Ty::Datetime => "datetime",
         Ty::Url => "url",
+        Ty::List => "a list of text",
         Ty::Enum(_) => "enum",
     }
 }
@@ -1075,6 +1149,12 @@ pub fn check_value(s: &Spec, v: &Json) -> Result<(), String> {
         Ty::Float => limits(s, v.as_f64().filter(|_| v.is_number()).ok_or_else(want)?)?,
         Ty::Bool => {
             v.as_bool().ok_or_else(want)?;
+        }
+        Ty::List => {
+            let all = v.as_array().and_then(|a| a.iter().map(Json::as_str).collect::<Option<Vec<_>>>()).ok_or_else(want)?;
+            if !(1..=MAX_LIST).contains(&all.len()) || all.iter().any(|t| !(1..=256).contains(&t.len()) || t.contains('\0')) {
+                return Err(format!("want 1 to {MAX_LIST} of them, each 1 to 256 bytes"));
+            }
         }
         Ty::Enum(vs) => {
             let t = v.as_str().ok_or_else(want)?;

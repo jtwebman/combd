@@ -65,6 +65,7 @@ pub const KINDS: &[Kind] = &[
     crate::queue::KIND,
     crate::topic::KIND,
     crate::db::KIND,
+    crate::source::KIND,
     #[cfg(test)]
     crate::tests::builtin::TALLY,
 ];
@@ -75,7 +76,7 @@ pub fn find(module: &str) -> Option<&'static Kind> {
 
 /// The methods only an object of combd's own can send: how a process knows
 /// what a request is.
-pub const METHODS: [&str; 3] = ["CRON", "QUEUE", "TOPIC"];
+pub const METHODS: [&str; 4] = ["CRON", "QUEUE", "TOPIC", "SOURCE"];
 
 /// A topic is an object for each `id`; the others, one for their process.
 pub fn has_ids(module: &str) -> bool {

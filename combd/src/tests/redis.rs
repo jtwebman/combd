@@ -210,3 +210,24 @@ fn a_real_redis() {
     assert_eq!(ask(&mut a, json!({ "atomic": true, "cmds": [["GET", k]] }), false)["results"], json!(["c"]), "still watching");
     ask(&mut a, cmds(&[&["DEL", k]]), false);
 }
+
+/// For a source, one too big to keep is read past, and what comes after it
+/// is still what it is. (And memory is spent on none of it.)
+#[test]
+fn a_giant_is_read_past() {
+    let long = "x".repeat(100);
+    let s = format!("*3\r\n$1\r\na\r\n${}\r\n{long}\r\n:7\r\n*2\r\n:1\r\n:2\r\n", long.len());
+    let mut r = BufReader::with_capacity(7, s.as_bytes());
+    let got = read_most(&mut r, &mut (3 * EACH + 20), 0, true).unwrap();
+    assert!(matches!(&got, Val::List(l) if l[0] == Val::Bytes(b"a".to_vec()) && l[1] == Val::Big), "{got:?}");
+    assert_eq!(read_most(&mut r, &mut MAX_ANSWER.clone(), 0, true).unwrap(), Val::List(vec![Val::Int(1), Val::Int(2)]));
+    // However many there are, one mark stands for them.
+    let s = format!("*50000\r\n{}:9\r\n", "$1\r\na\r\n".repeat(50_000));
+    let mut r = BufReader::new(s.as_bytes());
+    assert_eq!(read_most(&mut r, &mut 0, 0, true).unwrap(), Val::List(vec![Val::Big]));
+    assert_eq!(read_most(&mut r, &mut MAX_ANSWER.clone(), 0, true).unwrap(), Val::Int(9));
+    // Cut short in the middle of it, or a list with no end: an error, not a wait.
+    for s in ["$100\r\nxx", "*9000000000\r\n:1\r\n", "$9223372036854775807\r\nx"] {
+        assert!(read_most(&mut s.as_bytes(), &mut 0, 0, true).is_err(), "{s:?}");
+    }
+}

@@ -13,6 +13,7 @@
 - [Processes](processes.md)
 - [Queues and cron](queues.md)
 - [Topics (pub/sub)](topics.md)
+- [Sources](sources.md)
 - [Storage and durability](storage.md)
 - [Shared SQL databases](sql.md)
 - [Postgres pools](postgres.md)

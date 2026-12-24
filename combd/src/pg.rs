@@ -84,6 +84,10 @@ type Item = (Vec<u8>, Reply);
 /// A lease, or why there isn't one.
 pub type LeaseReply = Box<dyn FnOnce(Result<Lease, String>) + Send>;
 
+/// What a source does with a member's connection, for as long as it likes
+/// (`Pools::hold`), or why there's none. It ends soon after the flag is set.
+pub type Hold = Box<dyn FnOnce(Result<&mut Link, String>, &AtomicBool) + Send>;
+
 /// Every pool in the app's manifest.
 #[derive(Clone, Default)]
 pub struct PgCfg {
@@ -197,6 +201,22 @@ impl Lease {
         }
     }
 
+    /// The member is `f`'s, until that's done; then it stops. Only one on
+    /// this node: another node's stops now, so there's room for one here.
+    fn hold(self, f: Hold) {
+        match self.to {
+            To::Here(m) => {
+                if let Err(std::sync::mpsc::SendError(Job::Hold(_, f))) = m.send(Job::Hold(self.id, f)) {
+                    f(Err("the pool's connection was lost".into()), &AtomicBool::new(true));
+                }
+            }
+            To::There { agent, node, key } => {
+                let _ = agent.send(Msg::RemoteRelease { node, key, lease: self.id, stop: true });
+                f(Err("every connection of the pool is another node's: asked for one back".into()), &AtomicBool::new(true));
+            }
+        }
+    }
+
     /// Done with it: the member resets and goes back to the pool.
     pub fn release(&self) {
         match &self.to {
@@ -204,7 +224,7 @@ impl Lease {
                 let _ = m.send(Job::Release(self.id));
             }
             To::There { agent, node, key } => {
-                let _ = agent.send(Msg::RemoteRelease { node: *node, key: *key, lease: self.id });
+                let _ = agent.send(Msg::RemoteRelease { node: *node, key: *key, lease: self.id, stop: false });
             }
         }
     }
@@ -217,6 +237,9 @@ enum Job {
     Pull(u64),
     Query { lease: u64, req: Vec<u8>, reply: Reply, release: bool },
     Release(u64),
+    Hold(u64, Hold),
+    /// Stop, if that lease still holds it.
+    StopOn(u64),
     Stop,
 }
 
@@ -232,11 +255,14 @@ enum Msg {
     Started(Key, Result<(), bool>),
     Free(Key),
     Gone(Key),
+    /// A source has it.
+    Held(Key),
     /// From another node (or itself).
     Net(Env),
     /// A call on a lease of another node's member.
     RemoteQuery { node: u32, key: Key, lease: u64, req: Vec<u8>, reply: Reply, release: bool },
-    RemoteRelease { node: u32, key: Key, lease: u64 },
+    /// `stop`: and it's to stop.
+    RemoteRelease { node: u32, key: Key, lease: u64, stop: bool },
     /// A claim on the manager's epoch went in, or didn't.
     Claimed(u32, bool),
     /// A deploy replaced this pool: let its members finish, then go.
@@ -263,6 +289,7 @@ enum Net {
     Resetting { member: u64 },
     Free { member: u64 },
     Gone { member: u64 },
+    Held { member: u64 },
     /// The asker's own node served it: drop it from the line.
     Cancel { ask: u64 },
     /// Once a second: this node's members, and which are busy (or kept).
@@ -280,6 +307,8 @@ enum Net {
     Query { member: u64, lease: u64, id: u64, req: String, release: bool },
     Answer { id: u64, body: String },
     Release { member: u64, lease: u64 },
+    /// The same, and the member stops.
+    Close { member: u64, lease: u64 },
 }
 
 /// This node in a fleet, for its pools: who it is, the wire to the others,
@@ -472,6 +501,15 @@ impl Pools {
         }
     }
 
+    /// Lease a member for good: `f` has its connection until it's done, or
+    /// told to go (a new manager, whose books don't have it; other settings).
+    pub fn hold(&self, binding: &str, f: Hold) {
+        self.lease(binding, Box::new(move |l| match l {
+            Ok(l) => l.hold(f),
+            Err(e) => f(Err(e), &AtomicBool::new(true)),
+        }));
+    }
+
     /// A pool message from another node.
     pub fn deliver(&self, body: &[u8]) {
         let Ok(env) = serde_json::from_slice::<Env>(body) else { return };
@@ -563,6 +601,10 @@ impl Manager {
                 self.nodes.remove(&member);
                 self.core.gone(now, member)
             }
+            Net::Held { member } => {
+                self.core.held(member);
+                vec![]
+            }
             Net::Report { members } => self.core.report(now, from as u64, &members),
             Net::Cancel { ask } => {
                 if let Some(a) = self.asks.iter().find(|(_, v)| **v == (from, ask)).map(|(&a, _)| a) {
@@ -621,8 +663,11 @@ struct Mine {
     free_since: Instant,
     /// The manager wants it back.
     recalled: bool,
+    /// A source's, for good (`Pools::hold`).
+    held: bool,
     /// Stop taking from the line after this statement (called back, or a
-    /// new manager): read by the member between statements.
+    /// new manager): read by the member between statements. A held one is
+    /// never called back: its source is to go.
     let_go: Arc<AtomicBool>,
 }
 
@@ -727,6 +772,7 @@ impl Agent {
             // with nobody to take it fails at its deadline, in `tick`).
             if self.stop.load(Relaxed) || (self.retiring && self.members.is_empty() && self.work.look().0 == 0) {
                 for m in self.members.values() {
+                    m.let_go.store(true, Relaxed);
                     let _ = m.tx.send(Job::Stop);
                 }
                 return;
@@ -830,6 +876,13 @@ impl Agent {
                 self.to_mgr(key.0, Net::Gone { member: key.1 });
                 self.top_up();
             }
+            Msg::Held(key) => {
+                let old = self.old(key.0);
+                let Some(m) = self.members.get_mut(&key) else { return };
+                m.held = true;
+                m.let_go.store(old, Relaxed);
+                self.to_mgr(key.0, Net::Held { member: key.1 });
+            }
             Msg::Net(env) => self.net(env),
             Msg::RemoteQuery { node, key, lease, req, reply, release } => {
                 self.next_query += 1;
@@ -837,7 +890,10 @@ impl Agent {
                 self.queries.insert(id, (reply, Instant::now() + Duration::from_millis(self.cfg.statement_timeout_ms + 5000)));
                 self.send(node, key.0, Net::Query { member: key.1, lease, id, req: String::from_utf8_lossy(&req).into_owned(), release });
             }
-            Msg::RemoteRelease { node, key, lease } => self.send(node, key.0, Net::Release { member: key.1, lease }),
+            Msg::RemoteRelease { node, key, lease, stop } => {
+                let member = key.1;
+                self.send(node, key.0, if stop { Net::Close { member, lease } } else { Net::Release { member, lease } })
+            }
             Msg::Claimed(e, ok) => {
                 self.claiming = false;
                 if ok {
@@ -847,6 +903,7 @@ impl Agent {
             Msg::Retire => {
                 self.retiring = true;
                 self.managing = None;
+                self.members.values().filter(|m| m.held).for_each(|m| m.let_go.store(true, Relaxed));
                 for m in self.members.values().filter(|m| !m.busy) {
                     let _ = m.tx.send(Job::Stop);
                 }
@@ -858,7 +915,7 @@ impl Agent {
         let Env { epoch, from, m, .. } = env;
         let cur = self.mgr.map_or(0, |g| g.1);
         match m {
-            Net::Ask { .. } | Net::Started { .. } | Net::Resetting { .. } | Net::Free { .. } | Net::Gone { .. } | Net::Cancel { .. } | Net::Report { .. } => {
+            Net::Ask { .. } | Net::Started { .. } | Net::Resetting { .. } | Net::Free { .. } | Net::Gone { .. } | Net::Held { .. } | Net::Cancel { .. } | Net::Report { .. } => {
                 let now = self.now();
                 let Some(g) = self.managing.as_mut().filter(|g| g.epoch == epoch) else { return };
                 let sends = g.on(now, from, m);
@@ -875,7 +932,7 @@ impl Agent {
                 let key = (epoch, member);
                 let (tx, jobs) = channel();
                 let let_go: Arc<AtomicBool> = Arc::default();
-                self.members.insert(key, Mine { tx, busy: true, resetting: false, kept: true, free_since: Instant::now(), recalled: false, let_go: let_go.clone() });
+                self.members.insert(key, Mine { tx, busy: true, resetting: false, kept: true, free_since: Instant::now(), recalled: false, held: false, let_go: let_go.clone() });
                 self.starting.insert(key, (ask, lease));
                 let (to, me, lease_ms, retries, work) = (self.to.clone(), self.tx.clone(), self.cfg.lease_ms, self.cfg.retries, self.work.clone());
                 let egress = self.fleet.as_ref().map(|f| f.egress.clone());
@@ -902,12 +959,17 @@ impl Agent {
             }
             Net::Stop { member } => {
                 if let Some(m) = self.members.get(&(epoch, member)) {
+                    // (A held one is with its source, which is to go.)
+                    m.let_go.fetch_or(m.held, Relaxed);
                     let _ = m.tx.send(Job::Stop);
                 }
             }
             Net::Recall { member } => {
                 let Some(m) = self.members.get_mut(&(epoch, member)) else { return };
                 m.recalled = true;
+                if m.held {
+                    return;
+                }
                 // Taking from the line: it stops after this statement.
                 m.let_go.store(true, Relaxed);
                 self.work.wake();
@@ -952,6 +1014,11 @@ impl Agent {
             Net::Release { member, lease } => {
                 if let Some(m) = self.members.get(&(epoch, member)) {
                     let _ = m.tx.send(Job::Release(lease));
+                }
+            }
+            Net::Close { member, lease } => {
+                if let Some(m) = self.members.get(&(epoch, member)) {
+                    let _ = m.tx.send(Job::StopOn(lease));
                 }
             }
         }
@@ -1118,7 +1185,28 @@ impl Agent {
             if let Some((node, e)) = self.mgr {
                 let members = self.members.iter().filter(|(k, _)| k.0 == e).map(|(k, m)| (k.1, m.busy || m.kept)).collect();
                 self.send(node, e, Net::Report { members });
+                for member in self.members.iter().filter(|(k, m)| k.0 == e && m.held).map(|(k, _)| k.1).collect::<Vec<_>>() {
+                    self.send(node, e, Net::Held { member });
+                }
             }
+        }
+    }
+
+    /// The manager's: a node not heard from for a lease has no members now.
+    fn give_up(&mut self, f: &PoolFleet) {
+        let (me, now) = (self.me, self.now());
+        let Some(g) = &mut self.managing else { return };
+        // (One node each time: the next tick has the next.)
+        let gone = {
+            let heard = f.heard.lock().unwrap();
+            g.nodes.values().copied().find(|n| *n != me && heard.get(n).is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(f.lease_ms)))
+        };
+        let Some(n) = gone else { return };
+        g.nodes.retain(|_, x| *x != n);
+        let outs = g.core.lost(now, n as u64);
+        let (epoch, sends) = (g.epoch, g.outs(outs, me));
+        for (node, m) in sends {
+            self.send(node, epoch, m);
         }
     }
 
@@ -1157,6 +1245,7 @@ impl Agent {
             }
             _ => self.managing = None,
         }
+        self.give_up(f);
         // Take over: none yet, ours from an earlier process, or one not
         // heard from for a lease. Only with something to do.
         let quiet = |n: u32| f.heard.lock().unwrap().get(&n).map_or(self.t0.elapsed(), |(_, t)| t.elapsed());
@@ -1189,19 +1278,26 @@ const DEFER: Duration = Duration::from_millis(2);
 /// (stricter than libpq's require, which doesn't check). ponytail: public
 /// roots only; a private CA (RDS's) needs a pool setting for it. Otherwise
 /// plain, as libpq's prefer falls back to.
-fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<tokio_postgres::Client, tokio_postgres::Error> {
+fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
+    let (notes, heard) = Notes::new();
     if matches!(pg.get_ssl_mode(), tokio_postgres::config::SslMode::Require) {
         let (c, conn) = rt.block_on(pg.connect(tokio_postgres_rustls::MakeRustlsConnect::new((*crate::s3::tls_config()).clone())))?;
         rt.spawn(async move {
-            let _ = conn.await;
+            let mut conn = conn;
+            while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                heard.take(m);
+            }
         });
-        Ok(c)
+        Ok((c, notes))
     } else {
         let (c, conn) = rt.block_on(pg.connect(NoTls))?;
         rt.spawn(async move {
-            let _ = conn.await;
+            let mut conn = conn;
+            while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+                heard.take(m);
+            }
         });
-        Ok(c)
+        Ok((c, notes))
     }
 }
 
@@ -1213,16 +1309,80 @@ enum Target {
 }
 
 /// A member's connection.
-enum Link {
+pub enum Link {
     Pg(PgLink),
     Redis(Box<crate::redis::Conn>),
 }
 
-struct PgLink {
+pub struct PgLink {
     rt: tokio::runtime::Runtime,
     client: tokio_postgres::Client,
     stmts: Stmts,
     broken: bool,
+    notes: Notes,
+}
+
+/// What a server says on its own (`NOTIFY`): kept only once a source listens
+/// (`on`), this many at most.
+const MAX_NOTES: usize = 100;
+
+struct Notes {
+    rx: tokio::sync::mpsc::Receiver<(String, String)>,
+    on: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+struct Heard {
+    tx: tokio::sync::mpsc::Sender<(String, String)>,
+    on: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Notes {
+    fn new() -> (Notes, Heard) {
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_NOTES);
+        let (on, dropped) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        (Notes { rx, on: on.clone(), dropped: dropped.clone() }, Heard { tx, on, dropped })
+    }
+}
+
+impl Heard {
+    fn take(&self, m: tokio_postgres::AsyncMessage) {
+        if let tokio_postgres::AsyncMessage::Notification(n) = m {
+            if self.on.load(Relaxed) && self.tx.try_send((n.channel().into(), n.payload().into())).is_err() {
+                self.dropped.store(true, Relaxed);
+            }
+        }
+    }
+}
+
+/// A source's (`source.rs`).
+impl PgLink {
+    /// Run `sql` (its `LISTEN`s; or nothing, to see that the server's
+    /// there), and keep what it says from here on.
+    pub fn listen(&mut self, sql: &str, within: Duration) -> Result<(), String> {
+        self.notes.on.store(true, Relaxed);
+        let r = self.rt.block_on(async { tokio::time::timeout(within, self.client.batch_execute(sql)).await });
+        match r {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())),
+            Err(_) => Err("Postgres took too long".into()),
+        }
+    }
+
+    /// The next notification, if one comes within `wait`: (channel, payload).
+    pub fn note(&mut self, wait: Duration) -> Result<Option<(String, String)>, String> {
+        match self.rt.block_on(async { tokio::time::timeout(wait, self.notes.rx.recv()).await }) {
+            Ok(Some(n)) => Ok(Some(n)),
+            Ok(None) => Err("Postgres closed the connection".into()),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Were there more than could be kept, since it was last asked?
+    pub fn dropped(&self) -> bool {
+        self.notes.dropped.swap(false, Relaxed)
+    }
 }
 
 impl Target {
@@ -1262,7 +1422,7 @@ impl Target {
                 })?;
                 loop {
                     match connect(&rt, &pg) {
-                        Ok(client) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false })),
+                        Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false, notes })),
                         Err(e) => {
                             let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
                             if !again(full, "postgres", e.to_string()) {
@@ -1432,7 +1592,20 @@ fn run_member(id: Key, to: Target, egress: Option<Egress>, retries: u32, first: 
                     break;
                 }
             }
-            Some(Job::Stop) => break,
+            // A source's, until it's done or told to go; the connection isn't
+            // one for the next holder after that.
+            Some(Job::Hold(l, f)) => {
+                if lease.map(|x| x.0) != Some(l) {
+                    f(Err("the pool's lease ran out".into()), &let_go);
+                    continue;
+                }
+                let _ = pool.send(Msg::Held(id));
+                let clean = dirty.take().is_none() || link.reset();
+                f(if clean { Ok(&mut link) } else { Err("the pool's connection was lost".into()) }, &let_go);
+                break;
+            }
+            Some(Job::StopOn(l)) if lease.map(|x| x.0) != Some(l) => {}
+            Some(Job::Stop | Job::StopOn(_)) => break,
         }
     }
     let _ = pool.send(Msg::Gone(id));

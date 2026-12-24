@@ -241,10 +241,11 @@ fn ws_out(r: &mut Rng, seen: &Seen) -> Vec<WsOut> {
     (0..r.below(4))
         .map(|_| {
             let id = pick(r, &seen.socks, num);
-            match r.below(4) {
+            match r.below(5) {
                 0 => WsOut::Send(id, text(r)),
                 1 => WsOut::Binary(id, bytes(r)),
                 2 => WsOut::Close(id, r.next() as u16),
+                3 => WsOut::Source,
                 _ => WsOut::Message(text(r).into_bytes()),
             }
         })
