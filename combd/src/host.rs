@@ -59,7 +59,7 @@ pub struct HostState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvAction {
     /// Answer request `req` (`"200 {...}"`, as a classic cell returns).
-    Respond(u64, String),
+    Respond(u64, Vec<u8>),
     /// Start something for request `req`; `on_event(ticket, len)` comes back.
     Async { req: u64, ticket: u64, op: AsyncOp },
     /// Done with a Postgres handle of request `req`.
@@ -368,8 +368,8 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 };
                 match name {
                     "respond" => {
-                        let text = String::from_utf8(read(arg(1)?, arg(2)?, crate::store::MAX_RESULT)?).map_err(|_| "respond: not UTF-8")?;
-                        st.ev_out.push(EvAction::Respond(req, text));
+                        let answer = read(arg(1)?, arg(2)?, crate::store::MAX_RESULT)?;
+                        st.ev_out.push(EvAction::Respond(req, answer));
                         1
                     }
                     "pg_open_async" => ticket(AsyncOp::PgOpen(read(arg(1)?, arg(2)?, 1 << 20)?), st),

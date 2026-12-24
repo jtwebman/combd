@@ -7,6 +7,7 @@
 //! wrote, so decoding never panics and never trusts a length: it's `None`
 //! for anything malformed.
 
+use crate::msg::{CellReq, Reply};
 use crate::app::{ForCells, Pin, Proc, Prog, Sleep};
 use crate::engine::Kind;
 use crate::fleet::Scope;
@@ -61,9 +62,9 @@ pub enum Back {
 pub enum Down {
     /// A request for object or session `name`. `new`: one the host doesn't
     /// owe it (not an alarm, a beat, or a close), so a full mailbox refuses it.
-    Run { origin: Origin, name: String, req: String, new: bool },
+    Run { origin: Origin, name: String, req: CellReq, new: bool },
     /// A request for a worker process.
-    Worker { origin: Origin, proc: usize, req: String },
+    Worker { origin: Origin, proc: usize, req: CellReq },
     /// The node's memory pressure (`http::pressure`: 1, reclaim; 2,
     /// refuse) and whether its disk is nearly full, when either changes.
     Health { pressure: u64, disk_low: bool },
@@ -99,7 +100,7 @@ pub enum Down {
 /// carries a token (`http::Origin::Token`), and its answer goes back with it.
 #[derive(Debug, PartialEq)]
 pub enum Up {
-    Answer { token: u64, reply: (u16, String) },
+    Answer { token: u64, reply: Reply },
     /// A cell's `call` (its answer comes back to `to`) or `send` (`None`),
     /// from process `from`: the node routes it, and the manifest's
     /// `callers` decide.
@@ -110,7 +111,7 @@ pub enum Up {
     /// didn't): its answer, what it wrote (the alarm its storage holds
     /// now) if it wrote, the sends that wait with the answer, and the
     /// answers of the rest of its batch.
-    Ran { name: String, req: ReqId, reply: (u16, String), wrote: Option<Option<i64>>, ws: Vec<WsOut>, rest: Vec<(ReqId, (u16, String))> },
+    Ran { name: String, req: ReqId, reply: Reply, wrote: Option<Option<i64>>, ws: Vec<WsOut>, rest: Vec<(ReqId, Reply)> },
     /// An alarm request found nothing due: done, and nothing changed.
     Skipped { name: String, req: ReqId },
     /// The seal: its changes (or why it failed: the object's gone), and
@@ -120,7 +121,7 @@ pub enum Up {
     /// the image, if asked and made.
     Restored { name: String, act: Act, alarm: Option<Option<i64>>, image: Option<(String, Vec<u8>)> },
     /// A request the cells start, routed like any other.
-    Submit { from: Asked, name: String, req: String },
+    Submit { from: Asked, name: String, req: CellReq },
     /// Fleet mode: objects idle long enough to let go, if the node agrees.
     Idle(Vec<String>),
     /// Fleet mode: `name` holds a database session or has a beat (`on`),
@@ -432,14 +433,14 @@ impl Down {
                 w.u8(0);
                 w.origin(origin);
                 w.str(name);
-                w.str(req);
+                w.bytes(&req.0);
                 w.bool(*new);
             }
             Down::Worker { origin, proc, req } => {
                 w.u8(1);
                 w.origin(origin);
                 w.u64(*proc as u64);
-                w.str(req);
+                w.bytes(&req.0);
             }
             Down::Health { pressure, disk_low } => {
                 w.u8(4);
@@ -507,8 +508,8 @@ impl Down {
     pub fn decode(b: &[u8]) -> Option<Down> {
         let mut r = Rd(b);
         let m = match r.u8()? {
-            0 => Down::Run { origin: r.origin()?, name: r.str()?, req: r.str()?, new: r.bool()? },
-            1 => Down::Worker { origin: r.origin()?, proc: r.usize()?, req: r.str()? },
+            0 => Down::Run { origin: r.origin()?, name: r.str()?, req: CellReq(r.bytes()?), new: r.bool()? },
+            1 => Down::Worker { origin: r.origin()?, proc: r.usize()?, req: CellReq(r.bytes()?) },
             4 => Down::Health { pressure: r.u64()?, disk_low: r.bool()? },
             5 => Down::SockOpen(r.u64()?),
             6 => Down::SockGone(r.u64()?),
@@ -612,7 +613,7 @@ impl Up {
                     Asked::Lost => w.u8(2),
                 }
                 w.str(name);
-                w.str(req);
+                w.bytes(&req.0);
             }
             Up::Idle(names) => {
                 w.u8(8);
@@ -683,7 +684,7 @@ impl Up {
                     2 => Asked::Lost,
                     _ => return None,
                 };
-                Up::Submit { from, name: r.str()?, req: r.str()? }
+                Up::Submit { from, name: r.str()?, req: CellReq(r.bytes()?) }
             }
             8 => Up::Idle(r.list(Rd::str)?),
             9 => Up::Anchor { name: r.str()?, on: r.bool()? },
@@ -763,9 +764,9 @@ impl W<'_> {
             f(self, x);
         }
     }
-    fn reply(&mut self, (status, body): &(u16, String)) {
-        self.u16(*status);
-        self.str(body);
+    fn reply(&mut self, r: &Reply) {
+        self.u16(r.status);
+        self.bytes(&r.packed());
     }
     /// Only the kinds the cells see: the node keeps the rest (`tok`).
     fn origin(&mut self, o: &Origin) {
@@ -971,8 +972,9 @@ impl<'a> Rd<'a> {
         }
         Some(v)
     }
-    fn reply(&mut self) -> Option<(u16, String)> {
-        Some((self.u16()?, self.str()?))
+    fn reply(&mut self) -> Option<Reply> {
+        let status = self.u16()?;
+        Some(Reply::unpack_checked(status, &self.bytes()?))
     }
     fn origin(&mut self) -> Option<Origin> {
         Some(match self.u8()? {
@@ -1133,13 +1135,13 @@ mod tests {
 
     fn ups() -> Vec<Up> {
         vec![
-            Up::Answer { token: 7, reply: (200, "{}".into()) },
+            Up::Answer { token: 7, reply: Reply::new(200, "{}") },
             Up::Call { to: Some(CallTo::Ev(1, 2, 3)), from: 4, msg: b"{\"to\":\"x\"}".to_vec() },
             Up::Call { to: None, from: 0, msg: vec![] },
             Up::Ws { name: "o".into(), out: vec![WsOut::Send(1, "hi".into()), WsOut::Binary(2, vec![9]), WsOut::Close(3, 1011), WsOut::Message(vec![1])] },
-            Up::Ran { name: "o".into(), req: 5, reply: (503, "x".into()), wrote: Some(Some(-1)), ws: vec![], rest: vec![(6, (200, "a".into()))] },
-            Up::Ran { name: "o".into(), req: 5, reply: (200, String::new()), wrote: Some(None), ws: vec![WsOut::Send(1, "m".into())], rest: vec![] },
-            Up::Ran { name: "o".into(), req: 5, reply: (200, String::new()), wrote: None, ws: vec![], rest: vec![] },
+            Up::Ran { name: "o".into(), req: 5, reply: Reply::new(503, "x"), wrote: Some(Some(-1)), ws: vec![], rest: vec![(6, Reply::new(200, "a"))] },
+            Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: Some(None), ws: vec![WsOut::Send(1, "m".into())], rest: vec![] },
+            Up::Ran { name: "o".into(), req: 5, reply: Reply::new(200, ""), wrote: None, ws: vec![], rest: vec![] },
             Up::Skipped { name: "o".into(), req: 8 },
             Up::Sealed { name: "o".into(), act: 1, changes: Ok(vec![1, 2, 3]), image: Some(("k".into(), vec![4])) },
             Up::Sealed { name: "o".into(), act: 1, changes: Err("bad".into()), image: None },
@@ -1172,7 +1174,7 @@ mod tests {
         while got < 10_000 {
             // More whenever the line is short of a few: it's never all out.
             while sent < 10_000 && tx.out.len() - tx.sent < 100_000 {
-                let m = Up::Answer { token: sent, reply: (200, "x".repeat(10_000)) };
+                let m = Up::Answer { token: sent, reply: Reply::new(200, "x".repeat(10_000)) };
                 tx.send(|b| m.encode(b));
                 sent += 1;
             }
@@ -1183,7 +1185,7 @@ mod tests {
             // Half a time as the cells read the line, half as the node does.
             if got % 2 == 0 {
                 while let Some(m) = rx.next(Up::decode).unwrap() {
-                    assert_eq!(m, Up::Answer { token: got, reply: (200, "x".repeat(10_000)) });
+                    assert_eq!(m, Up::Answer { token: got, reply: Reply::new(200, "x".repeat(10_000)) });
                     got += 1;
                 }
             } else {
@@ -1268,7 +1270,7 @@ mod tests {
             m.encode(&mut b);
             assert_eq!(Up::decode(&b).as_ref(), Some(&m));
             // Read in place, an answer is the same answer, and nothing else is one.
-            let read = Up::answer(&b).map(|(token, status, body)| Up::Answer { token, reply: (status, String::from_utf8(body.to_vec()).unwrap()) });
+            let read = Up::answer(&b).map(|(token, status, body)| Up::Answer { token, reply: Reply::unpack_checked(status, body) });
             assert_eq!(read.as_ref(), matches!(m, Up::Answer { .. }).then_some(&m));
         }
     }

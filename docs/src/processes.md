@@ -22,7 +22,9 @@ A cell gets one line of text, and gives back one:
   For a durable object, it's what comes after the id in its route, with
   the query string. `/counter/:id/*` and `/counter/demo/incr?n=2` give
   `/incr?n=2`.
-- `body` is the request's body, if any.
+- `body` is the request's body, if any. It can be any bytes if the module
+  says it takes them, by exporting `combd_bytes`. Otherwise it's text, and
+  what isn't UTF-8 is replaced.
 
 The cell doesn't see request headers.
 
@@ -190,12 +192,13 @@ it and go on, with `send`. The message is JSON:
 | `method` | Default `POST`. |
 | `path` | Default `/`. |
 | `body` | Text. |
+| `body_b64` | Bytes, in base64, instead of `body`. |
 | `timeout_ms` | How long to wait, at most the target's own `timeout_ms`. |
 | `node` | For a durable object in a fleet, start it on that node, or reach it there. |
 | `ws`, `ids` | For a `ws` process, text straight to sockets. |
 
 `call` gets back `{"status", "body"}`, or `{"error"}` if denied or timed
-out. A waiting cell is paused and costs no CPU.
+out. If the answer isn't text, `body_b64` has its bytes too. A waiting cell is paused and costs no CPU.
 
 `send` goes out only if the request that sends it succeeds. For an
 object, that's once its writes are safe. It's refused when too much is

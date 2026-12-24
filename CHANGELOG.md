@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+- Bodies are bytes. A request's body reaches a module as it came if the
+  module exports `combd_bytes` (others get text, as before), and an
+  answer's body can be any bytes. Between processes, `body_b64` carries what
+  isn't text.
+- While a fleet moves from 0.1 to 0.2, a body that isn't text can't cross to
+  a node still on 0.1: that node drops the connection between them, which
+  opens again.
+
 ## 0.1.0 (2026-12-23)
 
 The first release: Durable Objects on your own machines, as one binary.

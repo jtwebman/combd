@@ -43,6 +43,10 @@ headers. See [Processes](processes.md#requests-and-answers).
 then the request, one after another. It answers each the same way, in
 order, all in one transaction.
 
+A module that exports a function named `combd_bytes` (it's never called)
+gets bodies as they came, any bytes. Without it, a body is text, and what
+isn't UTF-8 is replaced. An answer's body can be any bytes either way.
+
 ### What the host gives it
 
 Imports from the `combd` module. A call that waits, like Postgres or

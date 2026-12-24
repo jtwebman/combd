@@ -15,6 +15,7 @@
 //! What a cordon may name (its own tenants' objects, sockets, and
 //! handles) is checked once there's more than one (plan.md, step 5).
 
+use crate::msg::{CellReq, Reply};
 use crate::app::App;
 use crate::cells::Counts;
 use crate::engine::Kind;
@@ -146,9 +147,10 @@ fn text(r: &mut Rng) -> String {
     }
 }
 
-fn reply(r: &mut Rng) -> (u16, String) {
+fn reply(r: &mut Rng) -> Reply {
     let status = [200, 101, 0, 503, 999, u16::MAX][r.below(6) as usize];
-    (status, text(r))
+    let body = if r.chance(0.5) { bytes(r) } else { text(r).into_bytes() };
+    if r.chance(0.3) { Reply::with_head(status, &text(r).replace('\0', ""), body) } else { Reply::new(status, body) }
 }
 
 fn call_to(r: &mut Rng) -> CallTo {
@@ -199,7 +201,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
                 1 => Asked::Alarm { at: num(r) as i64, tries: num(r) as u32 },
                 _ => Asked::Lost,
             };
-            Up::Submit { from, name: name(r), req: text(r) }
+            Up::Submit { from, name: name(r), req: if r.chance(0.5) { text(r).into() } else { CellReq(bytes(r)) } }
         }
         11 => Up::Idle((0..r.below(5)).map(|_| name(r)).collect()),
         12 => Up::Anchor { name: name(r), on: r.chance(0.5) },

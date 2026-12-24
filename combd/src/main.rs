@@ -40,6 +40,7 @@ mod tls;
 mod wire;
 mod ws;
 mod manifest;
+mod msg;
 mod pg;
 mod policy;
 mod pool;
@@ -460,12 +461,13 @@ fn both_in(fc: &fleet::FleetCfg, data: &std::path::Path) -> Result<(both::Both, 
 }
 
 /// Copy a request into the cell and begin `handle`. Nothing runs yet.
-fn start<V: CellVm>(vm: &mut V, req: &str, st: &mut HostState) -> Result<(), String> {
+fn start<V: CellVm>(vm: &mut V, req: impl AsRef<[u8]>, st: &mut HostState) -> Result<(), String> {
     start_export(vm, "handle", req, st)
 }
 
 /// The same, with requests for `export` (`handle_batch` takes several).
-fn start_export<V: CellVm>(vm: &mut V, export: &str, req: &str, st: &mut HostState) -> Result<(), String> {
+fn start_export<V: CellVm>(vm: &mut V, export: &str, req: impl AsRef<[u8]>, st: &mut HostState) -> Result<(), String> {
+    let req = req.as_ref();
     // A new request: a fresh host-time budget, wherever the engine keeps it.
     st.host_time = Default::default();
     if let Some(h) = vm.host_state() {
@@ -473,23 +475,21 @@ fn start_export<V: CellVm>(vm: &mut V, export: &str, req: &str, st: &mut HostSta
     }
     vm.begin("alloc", &[req.len() as u64])?;
     let ptr = finish(vm, u32::MAX, st)?[0] as u32;
-    if !vm.write(ptr, req.as_bytes()) {
+    if !vm.write(ptr, req) {
         return Err("bad alloc pointer".into());
     }
     vm.begin(export, &[ptr as u64, req.len() as u64])
 }
 
-fn response<V: CellVm>(vm: &V, r: &[u64]) -> String {
+fn response<V: CellVm>(vm: &V, r: &[u64]) -> Vec<u8> {
     let r = r[0];
-    let b = vm.read((r >> 32) as u32, r as u32).unwrap_or_default();
-    // The fast check first; lossy decoding only for bad bytes.
-    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    vm.read((r >> 32) as u32, r as u32).unwrap_or_default()
 }
 
 fn request<V: CellVm>(vm: &mut V, req: &str, st: &mut HostState) -> Result<String, String> {
     start(vm, req, st)?;
     let r = finish(vm, SLICE, st)?;
-    let answer = response(vm, &r);
+    let answer = String::from_utf8_lossy(&response(vm, &r)).into_owned();
     // Cells that export `release` free the answer once we've read it.
     if vm.begin("release", &[r[0] >> 32, r[0] & 0xffff_ffff]).is_ok() {
         finish(vm, u32::MAX, st)?;
@@ -1614,8 +1614,8 @@ mod tests {
         let mut copy = vm.snapshot().unwrap();
         let a = finish(&mut vm, SLICE, &mut HostState::default()).unwrap();
         let b = finish(&mut copy, SLICE, &mut HostState::default()).unwrap();
-        assert_eq!(response(&vm, &a), "75025");
-        assert_eq!(response(&copy, &b), "75025");
+        assert_eq!(response(&vm, &a), b"75025");
+        assert_eq!(response(&copy, &b), b"75025");
     }
 
     fn run_wat(src: &str, export: &str) -> Outcome {
@@ -2265,10 +2265,11 @@ mod tests {
     #[test]
     fn batches_frame_and_unframe() {
         let parts = vec!["do POST /a 1".to_string(), String::new(), "héllo\n2".to_string()];
-        assert_eq!(http::unframe(&http::frame(&parts), 3).unwrap(), parts);
-        assert!(http::unframe(&http::frame(&parts), 2).unwrap_err().contains("3 answers for 2"));
-        assert!(http::unframe("5\nabc", 1).is_err(), "shorter than it says");
-        assert!(http::unframe("x\nabc", 1).is_err());
+        assert_eq!(msg::unframe(&msg::frame(&parts), 3).unwrap(), parts.into_iter().map(String::into_bytes).collect::<Vec<_>>());
+        let parts = ["a", "b", "c"];
+        assert!(msg::unframe(&msg::frame(&parts), 2).unwrap_err().contains("3 answers for 2"));
+        assert!(msg::unframe(b"5\nabc", 1).is_err(), "shorter than it says");
+        assert!(msg::unframe(b"x\nabc", 1).is_err());
     }
 
     /// `memory_kb` on the AOT tier too: a cell capped under what it needs
@@ -3063,8 +3064,8 @@ mod tests {
         // it only talks.
         struct Quiet;
         impl wire::Sink for Quiet {
-            fn forward(&self, _: usize, _: u64, _: String, _: String, _: Option<own::Node>) {}
-            fn reply(&self, _: usize, _: u64, _: (u16, String)) {}
+            fn forward(&self, _: usize, _: u64, _: String, _: msg::CellReq, _: Option<own::Node>) {}
+            fn reply(&self, _: usize, _: u64, _: msg::Reply) {}
             fn peer(&self, _: usize, _: u64, _: own::PeerCall) {}
             fn peer_reply(&self, _: usize, _: u64, _: Option<own::PeerRes>) {}
             fn ws_push(&self, _: String, _: u64, _: u8, _: Vec<u8>) {}
@@ -3076,7 +3077,7 @@ mod tests {
         let certs = dir.0.join("certs");
         let rogue = wire::start(0, fleet_peers_of(&dir.0), Some(wire::load_tls(&certs, 2).unwrap()), Quiet).unwrap();
         for i in 0..40 {
-            rogue.send(0, fleet::Frame::Forward { id: i, name: "_combd/claim".into(), req: format!("nobody/asked/for/this{i}") }, 0);
+            rogue.send(0, fleet::Frame::Forward { id: i, name: "_combd/claim".into(), req: format!("nobody/asked/for/this{i}").into() }, 0);
         }
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(stat(ports[0], "objects_live"), 0, "claimed what a peer merely named");
@@ -4250,6 +4251,100 @@ routes = ["/admin/*"]
     #[test]
     fn processes_call_and_send_on_aot() {
         processes_call_and_send(aot::Aot);
+    }
+
+    /// A module that answers with the body it was given, whatever it is; it
+    /// says it takes bytes if `bytes`.
+    fn echo(bytes: bool) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(module
+            (memory (export "memory") 40)
+            {}
+            (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+            (func (export "handle") (param $p i32) (param $len i32) (result i64)
+              (local $end i32) (local $spaces i32)
+              (local.set $end (i32.add (local.get $p) (local.get $len)))
+              ;; Past the third space is the body. (None: an empty answer.)
+              (block $found (loop $l
+                (if (i32.ge_u (local.get $p) (local.get $end)) (then
+                  (local.set $p (i32.const 1024)) (local.set $end (i32.const 1024)) (br $found)))
+                (if (i32.eq (i32.load8_u (local.get $p)) (i32.const 32)) (then
+                  (local.set $spaces (i32.add (local.get $spaces) (i32.const 1)))))
+                (local.set $p (i32.add (local.get $p) (i32.const 1)))
+                (br_if $found (i32.eq (local.get $spaces) (i32.const 3)))
+                (br $l)))
+              (local.set $p (i32.sub (local.get $p) (i32.const 4)))
+              (i32.store (local.get $p) (i32.const 0x20303032)) ;; "200 "
+              (i64.or (i64.shl (i64.extend_i32_u (local.get $p)) (i64.const 32))
+                      (i64.extend_i32_u (i32.sub (local.get $end) (local.get $p))))))"#,
+            if bytes { r#"(func (export "combd_bytes"))"# } else { "" }
+        ))
+        .unwrap()
+    }
+
+    /// POST `body`; the status, the answer's head, and its body, as bytes.
+    fn post_bytes(port: u16, path: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        write!(s, "POST {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).unwrap();
+        s.write_all(body).unwrap();
+        let mut out = vec![];
+        s.read_to_end(&mut out).unwrap();
+        let at = out.windows(4).position(|w| w == b"\r\n\r\n").expect("a whole head");
+        let head = String::from_utf8(out[..at].to_vec()).unwrap();
+        (head[9..12].parse().unwrap(), head, out[at + 4..].to_vec())
+    }
+
+    /// Bodies are bytes: through a worker, an object (on whichever loop owns
+    /// it), and a `call`, they come back as they went. A module that doesn't
+    /// say it takes bytes gets text, as before 0.2.
+    #[test]
+    fn bodies_are_bytes() {
+        let eng = interp::Interp { max_pages: 16384 };
+        let app = store::tempdir::Dir::new();
+        std::fs::write(app.0.join("combd.toml"), r#"
+[app]
+name = "shop"
+[http.front]
+module = "ev"
+routes = ["/call"]
+[http.echo]
+module = "bytes"
+routes = ["/echo"]
+callers = ["front"]
+[http.text]
+module = "text"
+routes = ["/text"]
+[durable.obj]
+module = "bytes"
+routes = ["/obj/:id/*"]
+"#).unwrap();
+        std::fs::create_dir(app.0.join("modules")).unwrap();
+        std::fs::copy(GUEST_EV, manifest::module_path(&app.0, "ev")).unwrap();
+        std::fs::write(manifest::module_path(&app.0, "bytes"), echo(true)).unwrap();
+        std::fs::write(manifest::module_path(&app.0, "text"), echo(false)).unwrap();
+        let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
+        let dir = store::tempdir::Dir::new();
+        let (port, _, _) = server_app(eng, http::Config { pg, ..cfg(&dir.0, 2) }, move |_| a);
+        let every: Vec<u8> = (0..=255).cycle().take(100_000).collect();
+        for body in [&every[..], b"\0", b"\0set-cookie: a=b\0hi", b"\xff\xfe", b" two  spaces ", b"\r\n\r\n", b""] {
+            for path in ["/echo", "/obj/a/x", "/obj/b/x", "/obj/c/x"] {
+                let (status, head, back) = post_bytes(port, path, body);
+                assert_eq!(status, 200, "{path}: {head}");
+                assert!(back == body, "{path}: {} bytes went, {} came back", body.len(), back.len());
+                assert!(!head.contains("set-cookie"), "{path}: {head}");
+            }
+        }
+        assert_eq!(post_bytes(port, "/text", b"a\xffb").2, "a\u{fffd}b".as_bytes(), "text for a module that takes text");
+        assert_eq!(post_bytes(port, "/text", "né".as_bytes()).2, "né".as_bytes());
+        // Between processes, in JSON: base64 where it isn't text.
+        let call = |msg: serde_json::Value| -> serde_json::Value { serde_json::from_str(&http(port, "POST", "/call", &msg.to_string()).1).unwrap() };
+        let r = call(serde_json::json!({ "to": "echo", "body_b64": ws::base64(b"\0\xff!") }));
+        assert_eq!((r["status"].as_u64(), r["body_b64"].as_str()), (Some(200), Some(&ws::base64(b"\0\xff!")[..])), "{r}");
+        let r = call(serde_json::json!({ "to": "echo", "body": "né" }));
+        assert_eq!((r["body"].as_str(), r.get("body_b64")), (Some("né"), None), "{r}");
+        assert!(call(serde_json::json!({ "to": "echo", "body_b64": "*" }))["error"].as_str().is_some_and(|e| e.contains("base64")));
     }
 
     /// Six apps of three orgs on one node, all with the same processes and

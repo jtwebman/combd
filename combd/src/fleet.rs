@@ -18,6 +18,7 @@
 //!   or `COMBD_WIRE_INSECURE=1` for plain TCP.
 //! - `COMBD_S3`, `COMBD_S3_KEY`, `COMBD_S3_SECRET`, `COMBD_S3_BUCKET`: the bucket.
 
+use crate::msg::{CellReq, Reply};
 use crate::own::{Call, Cond, Node, PeerCall, PeerRes, PeerStore, Res, Tail, Val};
 use crate::s3::{self, S3};
 use std::collections::HashMap;
@@ -194,9 +195,9 @@ pub fn fetch(s3: &S3, segs: &[String]) -> Result<Vec<Vec<u8>>, String> {
 #[derive(Debug, PartialEq)]
 pub enum Frame {
     /// Run this object request on the node that owns it.
-    Forward { id: u64, name: String, req: String },
+    Forward { id: u64, name: String, req: CellReq },
     /// Its answer.
-    Reply { id: u64, status: u16, body: String },
+    Reply { id: u64, reply: Reply },
     /// A call to this node's peer store, and its answer.
     Peer { id: u64, call: PeerCall },
     PeerReply { id: u64, res: PeerRes },
@@ -366,13 +367,13 @@ impl Frame {
                 b.extend_from_slice(&id.to_le_bytes());
                 b.extend_from_slice(&(name.len() as u16).to_le_bytes());
                 b.extend_from_slice(name.as_bytes());
-                b.extend_from_slice(req.as_bytes());
+                b.extend_from_slice(&req.0);
             }
-            Frame::Reply { id, status, body } => {
+            Frame::Reply { id, reply } => {
                 b.push(2);
                 b.extend_from_slice(&id.to_le_bytes());
-                b.extend_from_slice(&status.to_le_bytes());
-                b.extend_from_slice(body.as_bytes());
+                b.extend_from_slice(&reply.status.to_le_bytes());
+                reply.pack(&mut b);
             }
             Frame::Peer { id, call } => {
                 b.push(3);
@@ -434,11 +435,11 @@ impl Frame {
             1 => {
                 let l = u16::from_le_bytes(b.get(9..11).ok_or_else(|| bad("short frame"))?.try_into().unwrap()) as usize;
                 let name = text(b.get(11..11 + l).ok_or_else(|| bad("short frame"))?)?;
-                Ok(Frame::Forward { id, name, req: text(&b[11 + l..])? })
+                Ok(Frame::Forward { id, name, req: CellReq(b.split_off(11 + l)) })
             }
             2 => {
                 let status = u16::from_le_bytes(b.get(9..11).ok_or_else(|| bad("short frame"))?.try_into().unwrap());
-                Ok(Frame::Reply { id, status, body: text(&b[11..])? })
+                Ok(Frame::Reply { id, reply: Reply::unpack(status, &b[11..]) })
             }
             3 => {
                 let mut r = Rd(&b[9..]);
@@ -684,7 +685,7 @@ mod tests {
         for i in 0..100_000u64 {
             let f = match rng.below(6) {
                 0 => Frame::Forward { id: rng.next(), name: "room".into(), req: "do GET /".into() },
-                1 => Frame::Reply { id: rng.next(), status: 200, body: "{}".into() },
+                1 => Frame::Reply { id: rng.next(), reply: Reply::new(200, "{}") },
                 2 => Frame::Peer { id: 1, call: PeerCall::Append { obj: rng.below(4) as u128, epoch: rng.below(5) as u32, from: rng.below(8), ents: ents(&mut rng), trunc: rng.below(8) } },
                 3 => Frame::Peer { id: 2, call: PeerCall::Fence { obj: rng.below(4) as u128, epoch: rng.below(5) as u32 } },
                 4 => Frame::PeerReply { id: 3, res: PeerRes::Tails { born: 1, tails: vec![Tail { epoch: 1, from: 2, ents: ents(&mut rng) }] } },
@@ -780,8 +781,8 @@ mod tests {
     #[test]
     fn mangled_frames_never_panic() {
         let frames = [
-            Frame::Forward { id: 7, name: "acme/app/room/1".into(), req: "do POST /incr {\"a\":1}".into() },
-            Frame::Reply { id: 9, status: 200, body: "{\"ok\":true}".into() },
+            Frame::Forward { id: 7, name: "acme/app/room/1".into(), req: CellReq(b"do POST /incr \0\xff".to_vec()) },
+            Frame::Reply { id: 9, reply: Reply::with_head(200, "etag: x\nvary: y", "{\"ok\":true}") },
             Frame::Peer { id: 3, call: PeerCall::Append { obj: 5, epoch: 2, from: 1, ents: vec![vec![1, 2, 3], vec![4; 40]], trunc: 0 } },
             Frame::Peer { id: 4, call: PeerCall::Fence { obj: 5, epoch: 3 } },
             Frame::PeerReply { id: 3, res: PeerRes::Tails { born: 1, tails: vec![Tail { epoch: 2, from: 0, ents: vec![vec![9; 12]] }] } },
@@ -802,7 +803,7 @@ mod tests {
     fn frames_round_trip_and_reject_garbage() {
         for f in [
             Frame::Forward { id: 7, name: "room/1".into(), req: "do POST /incr {\"a\":1}".into() },
-            Frame::Reply { id: u64::MAX, status: 503, body: String::new() },
+            Frame::Reply { id: u64::MAX, reply: Reply::new(503, b"\0not\0headers\xff".to_vec()) },
             Frame::Peer { id: 1, call: PeerCall::Append { obj: u128::MAX, epoch: 3, from: 9, ents: vec![vec![], vec![1, 2]], trunc: 8 } },
             Frame::Peer { id: 2, call: PeerCall::Fence { obj: 5, epoch: 4 } },
             Frame::PeerReply { id: 3, res: PeerRes::Have(12) },

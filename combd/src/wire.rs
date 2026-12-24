@@ -13,6 +13,7 @@
 //! waiting on it gets a 503 at once, and every peer call hears "lost".
 
 use crate::fleet::{Frame, MAX_FRAME};
+use crate::msg::{CellReq, Reply};
 use crate::own::{Node, PeerCall, PeerRes};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -146,9 +147,9 @@ pub fn make_certs(dir: &Path, nodes: u32) -> Result<(), String> {
 pub trait Sink: Send + 'static {
     /// A peer forwarded us a request; answer with `Wire::reply(conn, ..)`.
     /// `from`: the node at the other end, once it has sent a heartbeat.
-    fn forward(&self, conn: usize, id: u64, name: String, req: String, from: Option<Node>);
+    fn forward(&self, conn: usize, id: u64, name: String, req: CellReq, from: Option<Node>);
     /// The answer to a request loop `back` forwarded (a 503 if the link broke).
-    fn reply(&self, back: usize, id: u64, reply: (u16, String));
+    fn reply(&self, back: usize, id: u64, reply: Reply);
     /// A peer called our peer store; answer with `Wire::reply(conn, ..)`.
     fn peer(&self, conn: usize, id: u64, call: PeerCall);
     /// The answer to a peer call loop `back` made (`None`: lost).
@@ -326,7 +327,7 @@ impl<S: Sink> Hub<S> {
                     if peer {
                         self.sink.peer_reply(back, id, None);
                     } else {
-                        self.sink.reply(back, id, (503, "{\"error\":\"owner unreachable\"}".into()));
+                        self.sink.reply(back, id, Reply::new(503, "{\"error\":\"owner unreachable\"}"));
                     }
                     return;
                 };
@@ -463,9 +464,9 @@ impl<S: Sink> Hub<S> {
             c.rbuf.drain(..4 + n);
             match frame {
                 Ok(Frame::Forward { id: fid, name, req }) if c.node.is_none() => self.sink.forward(id, fid, name, req, c.from),
-                Ok(Frame::Reply { id: fid, status, body }) if c.node.is_some() => {
+                Ok(Frame::Reply { id: fid, reply }) if c.node.is_some() => {
                     if let Some((back, _)) = c.waiting.remove(&fid) {
-                        self.sink.reply(back, fid, (status, body));
+                        self.sink.reply(back, fid, reply);
                     }
                 }
                 Ok(Frame::Peer { id: fid, call }) if c.node.is_none() => self.sink.peer(id, fid, call),
@@ -505,7 +506,7 @@ impl<S: Sink> Hub<S> {
             if peer {
                 self.sink.peer_reply(back, fid, None);
             } else {
-                self.sink.reply(back, fid, (503, "{\"error\":\"owner went away\"}".into()));
+                self.sink.reply(back, fid, Reply::new(503, "{\"error\":\"owner went away\"}"));
             }
         }
     }
@@ -519,16 +520,16 @@ mod tests {
     /// Answers every forward with 200 and its request; collects replies.
     struct Echo {
         wire: Arc<Mutex<Option<Wire>>>,
-        got: Sender<(u64, (u16, String))>,
+        got: Sender<(u64, Reply)>,
     }
 
     impl Sink for Echo {
-        fn forward(&self, conn: usize, id: u64, name: String, req: String, _: Option<Node>) {
+        fn forward(&self, conn: usize, id: u64, name: String, req: CellReq, _: Option<Node>) {
             if let Some(w) = self.wire.lock().unwrap().as_ref() {
-                w.reply(conn, Frame::Reply { id, status: 200, body: format!("{name}:{req}") });
+                w.reply(conn, Frame::Reply { id, reply: Reply::new(200, [name.as_bytes(), b":", &req.0].concat()) });
             }
         }
-        fn reply(&self, _back: usize, id: u64, reply: (u16, String)) {
+        fn reply(&self, _back: usize, id: u64, reply: Reply) {
             let _ = self.got.send((id, reply));
         }
         /// Answers every peer call with `Have(id)`.
@@ -547,11 +548,11 @@ mod tests {
                 Some(PeerRes::Have(n)) if n == id => 200,
                 _ => 503,
             };
-            let _ = self.got.send((id, (status, "peer".into())));
+            let _ = self.got.send((id, Reply::new(status, "peer")));
         }
     }
 
-    fn hub(port: u16, peers: &HashMap<Node, String>, tls: Option<Tls>) -> (Wire, Receiver<(u64, (u16, String))>) {
+    fn hub(port: u16, peers: &HashMap<Node, String>, tls: Option<Tls>) -> (Wire, Receiver<(u64, Reply)>) {
         let (got, rx) = channel();
         let slot = Arc::new(Mutex::new(None));
         let w = start(port, peers.clone(), tls, Echo { wire: slot.clone(), got }).unwrap();
@@ -569,26 +570,26 @@ mod tests {
         let (a, ra) = hub(port[0], &peers, Some(load_tls(&dir.0.join("fleet"), 0).unwrap()));
         let (_b, _rb) = hub(port[1], &peers, Some(load_tls(&dir.0.join("fleet"), 1).unwrap()));
         a.send(1, Frame::Forward { id: 7, name: "room".into(), req: "do GET /count".into() }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (7, (200, "room:do GET /count".into())));
+        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (7, Reply::new(200, "room:do GET /count")));
         // Big frames both ways (rustls's default 64 KB send cap broke them).
         let big = "x".repeat(1 << 20);
-        a.send(1, Frame::Forward { id: 12, name: "room".into(), req: big.clone() }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (12, (200, format!("room:{big}"))));
+        a.send(1, Frame::Forward { id: 12, name: "room".into(), req: big.as_str().into() }, 0);
+        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (12, Reply::new(200, format!("room:{big}"))));
         a.send(1, Frame::Peer { id: 10, call: PeerCall::Fence { obj: 1, epoch: 2 } }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (10, (200, "peer".into())));
+        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (10, Reply::new(200, "peer")));
 
         // A node with a certificate from another CA gets nothing through.
         let (x, rx) = hub(port[2], &peers, Some(load_tls(&dir.0.join("other"), 0).unwrap()));
         x.send(1, Frame::Forward { id: 8, name: "room".into(), req: "do GET /count".into() }, 0);
-        let (id, (status, _)) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (id, Reply { status, .. }) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((id, status), (8, 503), "a stranger's request must fail");
         x.send(1, Frame::Peer { id: 11, call: PeerCall::Fence { obj: 1, epoch: 2 } }, 0);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (11, (503, "peer".into())), "a stranger's peer call is lost");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (11, Reply::new(503, "peer")), "a stranger's peer call is lost");
 
         // Nor does a plain-TCP node.
         let (p, rp) = hub(port[3], &peers, None);
         p.send(1, Frame::Forward { id: 9, name: "room".into(), req: "do GET /count".into() }, 0);
-        let (id, (status, _)) = rp.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (id, Reply { status, .. }) = rp.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!((id, status), (9, 503), "a plain-TCP request must fail");
     }
 }

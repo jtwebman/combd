@@ -8,7 +8,8 @@
 use crate::app::{App, ForCells, Sleep};
 use crate::engine::{CellVm, Engine, Outcome};
 use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
-use crate::http::{frame, json_err, owner, session_sock, split_answer, reply_parts, unframe, ws_accepted, Origin, ALARM_BACKOFF_MS, ALARM_TRIES, MAX_EV_TICKETS, ROUND, SLICE_TIME, SQUEEZED_IDLE, TICK};
+use crate::msg::{frame, unframe, CellReq, Reply};
+use crate::http::{json_err, owner, session_sock, ws_accepted, Origin, ALARM_BACKOFF_MS, ALARM_TRIES, MAX_EV_TICKETS, ROUND, SLICE_TIME, SQUEEZED_IDLE, TICK};
 use crate::line::{Asked, Back, CallTo, DbAsk, Down, End, Up};
 use mio::{Events, Interest, Poll, Token};
 use std::sync::mpsc::Receiver;
@@ -280,7 +281,7 @@ struct EvReq {
 }
 
 enum EvCall {
-    Request(u64, String),
+    Request(u64, CellReq),
     Event { ticket: u64, req: u64, payload: Vec<u8> },
 }
 
@@ -362,7 +363,7 @@ struct Object<E: Engine> {
     db: Arc<Mutex<Db>>,
     busy: bool,
     /// Requests waiting their turn.
-    waiting: VecDeque<(Origin, String)>,
+    waiting: VecDeque<(Origin, CellReq)>,
     last_used: Instant,
     /// Commits that wrote (numbered), and how many of them are on disk.
     committed: u64,
@@ -372,7 +373,7 @@ struct Object<E: Engine> {
     new_dirs: Vec<PathBuf>,
     /// Answers waiting for an fsync: (the commit they need, origin, answer,
     /// and the WebSocket sends that wait with it).
-    held: Vec<(u64, Origin, (u16, String), Vec<WsOut>)>,
+    held: Vec<(u64, Origin, Reply, Vec<WsOut>)>,
     /// Paused for a checkpoint: requests wait until it's done.
     checkpointing: bool,
     /// Its WebSocket list (`_combd_sockets`), read once it's needed.
@@ -416,7 +417,7 @@ struct Session<E: Engine> {
     busy: bool,
     /// The event it's running (`WSMSG`, `HIBERNATE`, ...).
     running: String,
-    waiting: VecDeque<(Origin, String)>,
+    waiting: VecDeque<(Origin, CellReq)>,
     last_used: Instant,
     /// In the loop's `ready` line.
     ready: bool,
@@ -427,6 +428,15 @@ const BEHIND_MAILBOX: usize = 8;
 
 /// What the host asks a session that's idle past `hibernate_ms`.
 const HIBERNATE: &str = "do HIBERNATE /";
+
+/// What a module exports to say it takes requests as they came, any bytes.
+/// Another gets text, as every module did before 0.2.
+const BYTES: &str = "combd_bytes";
+
+/// `req` as this module takes it.
+fn as_taken<V: CellVm>(vm: &mut V, req: CellReq) -> CellReq {
+    if vm.has_export(BYTES) { req } else { req.into_text() }
+}
 
 /// A burst leaves a pool as big as it was: keep only what's been used in
 /// the last `idle` (the newest stays, warm for the next request).
@@ -762,7 +772,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 Outcome::HostCall { .. } => unreachable!("served above"),
                 // An event cell's callback answers by `respond`, not by return.
-                Outcome::Done(_) if t.ev.is_some() => Ok(String::new()),
+                Outcome::Done(_) if t.ev.is_some() => Ok(vec![]),
                 Outcome::Done(r) => {
                     let a = crate::response(&t.cell.vm, &r);
                     // Cells that export `release` free the answer once we've read it.
@@ -791,7 +801,7 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// An answer is ready (after the output gate): send it, then do the
     /// WebSocket sends that waited with it.
-    fn release(&mut self, name: Option<&str>, origin: Origin, reply: (u16, String), ws: Vec<WsOut>) -> std::io::Result<()> {
+    fn release(&mut self, name: Option<&str>, origin: Origin, reply: Reply, ws: Vec<WsOut>) -> std::io::Result<()> {
         self.answer(origin, reply)?;
         match name {
             Some(n) if !ws.is_empty() => self.up(Up::Ws { name: n.to_string(), out: ws }),
@@ -802,7 +812,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// The cells' answer to a request: a token's goes up to the node, and
     /// their own kinds (an alarm's, a beat's, a send's, an event cell's, the
     /// core's: `finish_task` told it) are done with here.
-    fn answer(&mut self, origin: Origin, reply: (u16, String)) -> std::io::Result<()> {
+    fn answer(&mut self, origin: Origin, reply: Reply) -> std::io::Result<()> {
         match origin {
             Origin::Token(token) => {
                 self.cancelled.remove(&token);
@@ -821,7 +831,7 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// A request for an event cell: the least busy instance with room takes
     /// it, or a new one starts.
-    fn ev_request(&mut self, origin: Origin, proc: usize, req: String) -> std::io::Result<()> {
+    fn ev_request(&mut self, origin: Origin, proc: usize, req: CellReq) -> std::io::Result<()> {
         let cap = self.app.procs[proc].max_concurrent;
         let pick = self.ev.iter().enumerate().filter_map(|(i, e)| e.as_ref().filter(|e| e.proc == proc && e.reqs.len() < cap).map(|e| (e.reqs.len(), i))).min().map(|(_, i)| i);
         let i = match pick {
@@ -872,13 +882,14 @@ impl<E: Engine> CellLoop<'_, E> {
         let started = match call {
             EvCall::Request(id, req) => {
                 inst.running = None;
+                let req = as_taken(&mut cell.vm, req);
                 (|| -> Result<(), String> {
-                    cell.vm.begin("alloc", &[req.len() as u64])?;
+                    cell.vm.begin("alloc", &[req.0.len() as u64])?;
                     let ptr = crate::finish(&mut cell.vm, u32::MAX, &mut cell.st)?[0] as u32;
-                    if !cell.vm.write(ptr, req.as_bytes()) {
+                    if !cell.vm.write(ptr, &req.0) {
                         return Err("bad alloc pointer".into());
                     }
-                    cell.vm.begin("on_request", &[id, ptr as u64, req.len() as u64])
+                    cell.vm.begin("on_request", &[id, ptr as u64, req.0.len() as u64])
                 })()
             }
             EvCall::Event { ticket, req, payload } => {
@@ -931,7 +942,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 EvAction::Respond(req, text) => {
                     if let Some(q) = inst.reqs.get_mut(&req).filter(|q| !q.responded) {
                         q.responded = true;
-                        replies.push((q.origin, split_answer(&text)));
+                        replies.push((q.origin, Reply::from_cell(text)));
                     }
                 }
                 EvAction::Async { req, ticket, op } => {
@@ -1043,7 +1054,7 @@ impl<E: Engine> CellLoop<'_, E> {
         eprintln!("event cell crashed, with {} requests in flight", inst.reqs.len());
         for q in inst.reqs.into_values() {
             if !q.responded {
-                let _ = self.answer(q.origin, (500, "{\"error\":\"the cell crashed\"}".into()));
+                let _ = self.answer(q.origin, Reply::new(500, "{\"error\":\"the cell crashed\"}"));
             }
             for h in q.handles {
                 self.pg_close(h);
@@ -1077,7 +1088,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 inst.tickets.retain(|_, r| *r != id);
             }
             for origin in late {
-                let _ = self.answer(origin, (504, "{\"error\":\"the cell didn't answer in time\"}".into()));
+                let _ = self.answer(origin, Reply::new(504, "{\"error\":\"the cell didn't answer in time\"}"));
             }
             for h in closes {
                 self.pg_close(h);
@@ -1260,13 +1271,13 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
             }
             Down::Worker { origin, proc, .. } if proc >= self.app.procs.len() => {
-                let _ = self.answer(origin, (500, "{\"error\":\"not deployed here\"}".into()));
+                let _ = self.answer(origin, Reply::new(500, "{\"error\":\"not deployed here\"}"));
             }
             Down::Session { proc, .. } if proc >= self.app.procs.len() => {}
             Down::Worker { origin, proc, req } => {
                 if let Err(e) = self.run_worker(origin, proc, req) {
                     eprintln!("can't start a cell: {e}");
-                    let _ = self.answer(origin, (500, "{\"error\":\"can't start a cell\"}".into()));
+                    let _ = self.answer(origin, Reply::new(500, "{\"error\":\"can't start a cell\"}"));
                 }
             }
             Down::Session { name, sock, proc } => {
@@ -1291,21 +1302,21 @@ impl<E: Engine> CellLoop<'_, E> {
         if self.ws_gone.get(name).is_some_and(|g| g.contains(&id)) || !self.ws_lost.insert(id) {
             return;
         }
-        let _ = self.up(Up::Submit { from: Asked::Lost, name: name.to_string(), req: format!("do WSCLOSE /{id} 1006") });
+        let _ = self.up(Up::Submit { from: Asked::Lost, name: name.to_string(), req: format!("do WSCLOSE /{id} 1006").into() });
     }
 
     /// An event for a session: now, or after the ones ahead of it. One
     /// that's gone gets 410; only a socket starts one.
-    fn session_submit(&mut self, origin: Origin, name: String, req: String) {
+    fn session_submit(&mut self, origin: Origin, name: String, req: CellReq) {
         let Some(s) = self.sessions.get_mut(&name) else {
-            let _ = self.answer(origin, (410, "{\"error\":\"that session is gone\"}".into()));
+            let _ = self.answer(origin, Reply::new(410, "{\"error\":\"that session is gone\"}"));
             return;
         };
         // `on_close = "drop"`: the socket's gone, so the session is, unwoken.
         // Everyone leaving at once (a deploy, a network blip) is then cheap.
         if req.starts_with("do WSCLOSE ") && !self.app.procs[s.proc].wake_on_close {
             self.remove_session(&name);
-            let _ = self.answer(origin, (200, "{}".into()));
+            let _ = self.answer(origin, Reply::new(200, "{}"));
             return;
         }
         // Behind (sessions waiting to wake): a short mailbox, so 40,000 of
@@ -1339,7 +1350,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 return;
             }
             let Some((origin, req)) = s.waiting.pop_front() else { return };
-            let (origin, req, ws_in) = if req == HIBERNATE {
+            let (origin, req, ws_in) = if req.0 == HIBERNATE.as_bytes() {
                 if s.cell.is_none() || !s.waiting.is_empty() {
                     continue; // asleep already, or more to do first
                 }
@@ -1356,7 +1367,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                     Err(e) => {
                         eprintln!("session {name:?}: can't thaw: {e}");
-                        let _ = self.answer(origin, (500, "{\"error\":\"the session was lost\"}".into()));
+                        let _ = self.answer(origin, Reply::new(500, "{\"error\":\"the session was lost\"}"));
                         let sock = self.sessions.get(name).map(|s| s.sock);
                         self.remove_session(name);
                         if let Some(sock) = sock {
@@ -1369,7 +1380,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 s.waiting.push_front((origin, req));
                 self.cells.stats.sessions_hibernated.fetch_sub(1, Relaxed);
                 self.cells.stats.sessions_woken.fetch_add(1, Relaxed);
-                (Origin::Discard, format!("do WAKE / {}", state.len()), state)
+                (Origin::Discard, format!("do WAKE / {}", state.len()).into(), state)
             } else {
                 (origin, req, vec![])
             };
@@ -1388,32 +1399,33 @@ impl<E: Engine> CellLoop<'_, E> {
     }
 
     /// Begin one event on a session: its warm cell, or a fresh one.
-    fn run_session(&mut self, name: &str, origin: Origin, mut req: String, mut ws_in: Vec<u8>) -> Result<(), (u16, String)> {
+    fn run_session(&mut self, name: &str, origin: Origin, mut req: CellReq, mut ws_in: Vec<u8>) -> Result<(), Reply> {
         let (eng, app, code) = (self.eng, self.app.clone(), self.code.clone());
         let proc = app.object_proc(name);
-        if let Some(rest) = req.strip_prefix("do WSBIN ") {
+        if let Some(rest) = req.after("do WSBIN ") {
             let (sock, b64) = rest.split_once(' ').unwrap_or((rest, ""));
             ws_in = crate::ws::unbase64(b64).unwrap_or_default();
-            req = format!("do WSBIN {sock} {}", ws_in.len());
+            req = format!("do WSBIN {sock} {}", ws_in.len()).into();
         }
         let environ = self.environ_for(proc);
         let s = self.sessions.get_mut(name).unwrap();
         let open = self.socks_open.contains(&s.sock);
         let mut cell = match s.cell.take() {
             Some(c) => c,
-            None => fresh(eng, &app, &code, proc, &environ).map_err(|e| (500, format!("{{\"error\":{:?}}}", e.to_string())))?,
+            None => fresh(eng, &app, &code, proc, &environ).map_err(|e| Reply::new(500, format!("{{\"error\":{:?}}}", e.to_string())))?,
         };
         cell.host().ws_ids = if open { vec![s.sock] } else { vec![] };
         cell.host().ws_out.clear();
         cell.host().out.clear();
         cell.host().ws_in = ws_in;
+        let req = as_taken(&mut cell.vm, req);
         if let Err(trap) = crate::start(&mut cell.vm, &req, &mut cell.st) {
             eprintln!("session {name:?} trapped starting an event: {trap}");
-            return Err((500, String::new()));
+            return Err(Reply::new(500, ""));
         }
         s.busy = true;
         s.last_used = Instant::now();
-        s.running = req.split(' ').nth(1).unwrap_or("").to_string();
+        s.running = req.method().to_string();
         self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
         Ok(())
     }
@@ -1421,7 +1433,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A session's event is done. No output gate: it has no storage, so its
     /// answer and sends go now. A `HIBERNATE` answered `200 <state>` puts it
     /// to sleep; a crash, a close, or a refused handshake ends it.
-    fn session_finish(&mut self, name: &str, mut cell: Cell<E>, answer: Result<String, String>, mut ws: Vec<WsOut>) -> Option<((u16, String), Vec<WsOut>)> {
+    fn session_finish(&mut self, name: &str, mut cell: Cell<E>, answer: Result<Vec<u8>, String>, mut ws: Vec<WsOut>) -> Option<(Reply, Vec<WsOut>)> {
         let p = &self.app.procs[cell.proc];
         let (hibernate, sleep, state_max) = (p.hibernate, p.sleep, p.state_max);
         let s = self.sessions.get_mut(name)?;
@@ -1429,23 +1441,21 @@ impl<E: Engine> CellLoop<'_, E> {
         s.last_used = Instant::now();
         let method = std::mem::take(&mut s.running);
         let (reply, ok) = match answer {
-            Ok(a) => (split_answer(&a), true),
+            Ok(a) => (Reply::from_cell(a), true),
             Err(trap) => {
                 eprintln!("session {name:?} trapped: {trap}{}", said(&mut cell));
-                ((500, format!("{{\"error\":{trap:?}}}")), false)
+                (Reply::new(500, format!("{{\"error\":{trap:?}}}")), false)
             }
         };
-        let gone = !ok || method == "WSCLOSE" || (method == "WSOPEN" && reply.0 != 101);
+        let gone = !ok || method == "WSCLOSE" || (method == "WSOPEN" && reply.status != 101);
         let mut freeze = false;
-        // Its state as it gave it, without the framing an answer's body may get.
-        let state = reply_parts(reply.1.as_bytes()).1;
-        if ok && method == "HIBERNATE" && reply.0 == 200 && state.len() <= state_max {
+        if ok && method == "HIBERNATE" && reply.status == 200 && reply.body.len() <= state_max {
             // Its cell goes; what it kept is all that's left.
-            s.state = Some(state.to_vec());
+            s.state = Some(reply.body.clone());
             self.cells.stats.sessions_hibernated.fetch_add(1, Relaxed);
         } else if ok {
-            if method == "HIBERNATE" && reply.0 == 200 {
-                eprintln!("session {name:?}: {} bytes of state is over state_kb, so it stays warm", state.len());
+            if method == "HIBERNATE" && reply.status == 200 {
+                eprintln!("session {name:?}: {} bytes of state is over state_kb, so it stays warm", reply.body.len());
             }
             s.cell = Some(cell);
             // `hibernate_ms = 0`, or memory short: asleep after every event.
@@ -1499,7 +1509,7 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         self.ticks.remove(name);
         for (origin, _) in s.waiting {
-            let _ = self.answer(origin, (410, "{\"error\":\"that session is gone\"}".into()));
+            let _ = self.answer(origin, Reply::new(410, "{\"error\":\"that session is gone\"}"));
         }
     }
 
@@ -1510,7 +1520,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A cell that trapped is never used again. Its memory is half an
     /// operation, and the guard-page AOT tier doesn't promise it's exact
     /// at a trap either (LLVM may drop a store around a load that faults).
-    fn finish_task(&mut self, t: Task<E>, answer: Result<String, String>) -> Option<((u16, String), Vec<WsOut>)> {
+    fn finish_task(&mut self, t: Task<E>, answer: Result<Vec<u8>, String>) -> Option<(Reply, Vec<WsOut>)> {
         let Task { mut cell, obj, origin, ws_open, ws_drop, pg, more, .. } = t;
         // A batch: an answer each, in order. A count that's off fails them all.
         let (answer, rest) = if more.is_empty() {
@@ -1521,7 +1531,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     let first = all.remove(0);
                     (Ok(first), more.into_iter().zip(all.into_iter().map(Ok)).collect())
                 }
-                Err(e) => (Err(e.clone()), more.into_iter().map(|o| (o, Err(e.clone()))).collect::<Vec<(Origin, Result<String, String>)>>()),
+                Err(e) => (Err(e.clone()), more.into_iter().map(|o| (o, Err(e.clone()))).collect::<Vec<(Origin, Result<Vec<u8>, String>)>>()),
             }
         };
         // A beat the request asked for, if it succeeded.
@@ -1564,12 +1574,12 @@ impl<E: Engine> CellLoop<'_, E> {
                     if !self.app.procs[cell.proc].retired && !self.app.procs[cell.proc].fresh {
                         self.pools[cell.proc].push((cell, Instant::now()));
                     }
-                    split_answer(&a)
+                    Reply::from_cell(a)
                 }
                 Err(trap) => {
                     // Let it crash: this cell is dropped; the pool makes a fresh one when needed.
                     eprintln!("cell trapped: {trap}{}", said(&mut cell));
-                    (500, format!("{{\"error\":{trap:?}}}"))
+                    Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
             }, vec![]));
         };
@@ -1595,7 +1605,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 Ok(a) if ws_accepted(&a, ws_open).is_some_and(|id| db.update_sockets(Some(id), &[]).is_err()) => {
                     eprintln!("object {name:?}: socket list: can't add");
                     db.rollback();
-                    (500, "{\"error\":\"storage\"}".into())
+                    Reply::new(500, "{\"error\":\"storage\"}")
                 }
                 Ok(a) => {
                     let alarm = if dirty { db.alarm() } else { None };
@@ -1612,26 +1622,26 @@ impl<E: Engine> CellLoop<'_, E> {
                             wrote = w;
                             new_alarm = alarm;
                             joined = ws_accepted(&a, ws_open);
-                            split_answer(&a)
+                            Reply::from_cell(a)
                         }
                         Err(e) => {
                             // Memory and disk no longer agree, so the cell goes too.
                             eprintln!("object {name:?}: commit failed: {e}");
                             db.rollback();
-                            (500, "{\"error\":\"storage\"}".into())
+                            Reply::new(500, "{\"error\":\"storage\"}")
                         }
                     }
                 }
                 Err(trap) => {
                     eprintln!("object {name:?} trapped: {trap}{}", said(&mut cell));
                     db.rollback();
-                    (500, format!("{{\"error\":{trap:?}}}"))
+                    Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
             }
         };
         // The rest of a batch: their own answers if it committed, else the
         // first's failure.
-        let rest: Vec<(Origin, (u16, String))> = rest.into_iter().map(|(o, a)| (o, match a { Ok(a) if ok => split_answer(&a), _ => reply.clone() })).collect();
+        let rest: Vec<(Origin, Reply)> = rest.into_iter().map(|(o, a)| (o, match a { Ok(a) if ok => Reply::from_cell(a), _ => reply.clone() })).collect();
         if ok {
             self.sockets_committed(&name, joined, &ws_drop);
         }
@@ -1712,7 +1722,7 @@ impl<E: Engine> CellLoop<'_, E> {
     fn synced(&mut self, name: &str, gen: u64, ok: bool) -> std::io::Result<()> {
         let Some(o) = self.objects.get_mut(name) else { return Ok(()) };
         o.syncing = false;
-        let ready: Vec<(Origin, (u16, String), Vec<WsOut>)> = if ok {
+        let ready: Vec<(Origin, Reply, Vec<WsOut>)> = if ok {
             o.synced = o.synced.max(gen);
             let synced = o.synced;
             let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut o.held).into_iter().partition(|(g, ..)| *g <= synced);
@@ -1725,9 +1735,9 @@ impl<E: Engine> CellLoop<'_, E> {
             eprintln!("object {name:?}: fsync failed, dropping it");
             let o = self.remove_object(name).unwrap();
             self.cells.stats.objects_live.fetch_sub(1, Relaxed);
-            let mut failed: Vec<(Origin, (u16, String), Vec<WsOut>)> =
-                o.held.into_iter().map(|(_, origin, ..)| (origin, (500, "{\"error\":\"storage\"}".to_string()), vec![])).collect();
-            failed.extend(o.waiting.into_iter().map(|(origin, _)| (origin, (503, "{\"error\":\"storage\"}".to_string()), vec![])));
+            let mut failed: Vec<(Origin, Reply, Vec<WsOut>)> =
+                o.held.into_iter().map(|(_, origin, ..)| (origin, Reply::new(500, "{\"error\":\"storage\"}"), vec![])).collect();
+            failed.extend(o.waiting.into_iter().map(|(origin, _)| (origin, Reply::new(503, "{\"error\":\"storage\"}"), vec![])));
             failed
         };
         for (origin, reply, ws) in ready {
@@ -1787,7 +1797,7 @@ impl<E: Engine> CellLoop<'_, E> {
             if idle {
                 t.2 += 1;
                 let n = t.2;
-                let _ = self.up(Up::Submit { from: Asked::Tick, name, req: format!("do TICK / {n}") });
+                let _ = self.up(Up::Submit { from: Asked::Tick, name, req: format!("do TICK / {n}").into() });
             }
         }
     }
@@ -1797,7 +1807,7 @@ impl<E: Engine> CellLoop<'_, E> {
         while self.alarms.peek().is_some_and(|Reverse((at, _))| *at <= now) {
             let Reverse((at, name)) = self.alarms.pop().unwrap();
             let tries = self.tries.get(&name).copied().unwrap_or(0);
-            let _ = self.up(Up::Submit { from: Asked::Alarm { at, tries }, name, req: format!("do ALARM / {tries}") });
+            let _ = self.up(Up::Submit { from: Asked::Alarm { at, tries }, name, req: format!("do ALARM / {tries}").into() });
         }
     }
 
@@ -1938,22 +1948,24 @@ impl<E: Engine> CellLoop<'_, E> {
     /// process's `batch`, if its cell takes batches (exports `handle_batch`):
     /// all of them framed, and the others' origins. Else `first` alone.
     /// WebSocket events, alarms, and beats go one at a time.
-    fn batch_after(&mut self, name: &str, origin: Origin, first: String) -> (String, Vec<Origin>) {
+    fn batch_after(&mut self, name: &str, origin: Origin, first: CellReq) -> (CellReq, Vec<Origin>) {
         let max = self.app.procs[self.app.object_proc(name)].batch;
-        let plain = |o: &Origin, r: &str| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.split(' ').nth(1), Some("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"));
+        let plain = |o: &Origin, r: &CellReq| !matches!(o, Origin::Alarm { .. } | Origin::Tick) && matches!(r.method(), "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS");
         let Some(o) = self.objects.get_mut(name) else { return (first, vec![]) };
         let takes = max > 1 && plain(&origin, &first) && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) && o.cell.as_mut().is_some_and(|c| c.vm.has_export("handle_batch"));
         if !takes {
             return (first, vec![]);
         }
-        let mut reqs = vec![first];
+        let bytes = o.cell.as_mut().is_some_and(|c| c.vm.has_export(BYTES));
+        let taken = |r: CellReq| if bytes { r } else { r.into_text() };
+        let mut reqs = vec![taken(first)];
         let mut more = vec![];
         while reqs.len() < max && o.waiting.front().is_some_and(|(o, r)| plain(o, r)) {
             let (o, r) = o.waiting.pop_front().unwrap();
             more.push(o);
-            reqs.push(r);
+            reqs.push(taken(r));
         }
-        (frame(&reqs), more)
+        (CellReq(frame(&reqs)), more)
     }
 
     /// Connections past their time (`Limits`): a request still arriving
@@ -1988,7 +2000,7 @@ impl<E: Engine> CellLoop<'_, E> {
     }
 
     /// The cells' side of `run_cell`.
-    fn run_worker(&mut self, origin: Origin, p: usize, req: String) -> std::io::Result<()> {
+    fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq) -> std::io::Result<()> {
         if self.ev_mode[p] {
             return self.ev_request(origin, p, req);
         }
@@ -1997,9 +2009,10 @@ impl<E: Engine> CellLoop<'_, E> {
             None => fresh(self.eng, &self.app, &self.code, p, &self.environ_for(p))?,
         };
         cell.host().out.clear();
+        let req = as_taken(&mut cell.vm, req);
         if let Err(trap) = crate::start(&mut cell.vm, &req, &mut cell.st) {
             eprintln!("cell trapped starting a request: {trap}");
-            return self.answer(origin, (500, String::new()));
+            return self.answer(origin, Reply::new(500, ""));
         }
         self.tasks.push_back(Task { origin, cell, obj: None, ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
         Ok(())
@@ -2099,19 +2112,19 @@ impl<E: Engine> CellLoop<'_, E> {
 
     fn overloaded(&mut self, origin: Origin) {
         self.cells.stats.mailbox_refused.fetch_add(1, Relaxed);
-        let _ = self.answer(origin, (503, "{\"error\":\"overloaded\"}".into()));
+        let _ = self.answer(origin, Reply::new(503, "{\"error\":\"overloaded\"}"));
     }
 
     /// The cells' door for an object's request (a session's is
     /// `session_submit`): its mailbox, its storage opened if it isn't yet,
     /// then now or after the ones ahead of it.
-    fn arrive(&mut self, origin: Origin, name: String, req: String, new: bool) {
+    fn arrive(&mut self, origin: Origin, name: String, req: CellReq, new: bool) {
         if new && self.objects.get(&name).is_some_and(|o| o.waiting.len() >= self.app.procs[self.app.object_proc(&name)].mailbox) {
             return match origin {
                 // The core's: it ran, refused, and changed nothing.
                 Origin::Fleet(req) => {
                     self.cells.stats.mailbox_refused.fetch_add(1, Relaxed);
-                    let _ = self.up(Up::Ran { name, req, reply: (503, "{\"error\":\"overloaded\"}".into()), wrote: None, ws: vec![], rest: vec![] });
+                    let _ = self.up(Up::Ran { name, req, reply: Reply::new(503, "{\"error\":\"overloaded\"}"), wrote: None, ws: vec![], rest: vec![] });
                 }
                 o => self.overloaded(o),
             };
@@ -2123,11 +2136,11 @@ impl<E: Engine> CellLoop<'_, E> {
             let path = store::path_for(&self.set.data, &name);
             if !path.exists() {
                 if self.disk_low {
-                    let _ = self.answer(origin, (507, "{\"error\":\"no room for new objects\"}".into()));
+                    let _ = self.answer(origin, Reply::new(507, "{\"error\":\"no room for new objects\"}"));
                     return;
                 }
                 if let Err(why) = crate::policy::new_object(&name) {
-                    let _ = self.answer(origin, (403, serde_json::json!({ "error": why }).to_string()));
+                    let _ = self.answer(origin, Reply::new(403, serde_json::json!({ "error": why }).to_string()));
                     return;
                 }
             }
@@ -2136,7 +2149,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 Ok(db) => db,
                 Err(e) => {
                     eprintln!("object {name:?}: can't open storage: {e}");
-                    let _ = self.answer(origin, (500, "{\"error\":\"storage\"}".into()));
+                    let _ = self.answer(origin, Reply::new(500, "{\"error\":\"storage\"}"));
                     return;
                 }
             };
@@ -2164,7 +2177,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// a transaction. `Ok(false)`: nothing to run (a stale alarm).
     /// `more`: a batch, the requests after the first (`req` holds them all,
     /// framed for `handle_batch`).
-    fn run_object(&mut self, name: &str, origin: Origin, mut req: String, more: Vec<Origin>) -> Result<bool, (u16, String)> {
+    fn run_object(&mut self, name: &str, origin: Origin, mut req: CellReq, more: Vec<Origin>) -> Result<bool, Reply> {
         let (eng, app, code) = (self.eng, self.app.clone(), self.code.clone());
         let ticking = self.ticks.contains_key(name);
         let proc = app.object_proc(name);
@@ -2174,17 +2187,17 @@ impl<E: Engine> CellLoop<'_, E> {
         let sock_of = |s: &str| s.trim_start_matches('/').parse::<u64>().ok();
         let mut ws_open = None;
         let mut ws_in = vec![];
-        if let Some(rest) = req.strip_prefix("do WSOPEN ") {
+        if let Some(rest) = req.after("do WSOPEN ") {
             ws_open = rest.rsplit(' ').next().and_then(sock_of);
-        } else if let Some(rest) = req.strip_prefix("do WSCLOSE ") {
+        } else if let Some(rest) = req.after("do WSCLOSE ") {
             if let Some(id) = rest.split(' ').next().and_then(sock_of) {
                 self.ws_gone.entry(name.to_string()).or_default().insert(id);
             }
-        } else if let Some(rest) = req.strip_prefix("do WSBIN ") {
+        } else if let Some(rest) = req.after("do WSBIN ") {
             // Bytes for `ws_msg`; the cell sees their length.
             let (sock, b64) = rest.split_once(' ').unwrap_or((rest, ""));
             ws_in = crate::ws::unbase64(b64).unwrap_or_default();
-            req = format!("do WSBIN {sock} {}", ws_in.len());
+            req = format!("do WSBIN {sock} {}", ws_in.len()).into();
         }
         let gone: BTreeSet<u64> = self.ws_gone.get(name).cloned().unwrap_or_default();
         let o = self.objects.get_mut(name).unwrap();
@@ -2193,7 +2206,7 @@ impl<E: Engine> CellLoop<'_, E> {
             let db = o.db.lock().unwrap();
             if let Err(e) = db.begin() {
                 eprintln!("object {name:?}: begin failed: {e}");
-                return Err((500, "{\"error\":\"storage\"}".into()));
+                return Err(Reply::new(500, "{\"error\":\"storage\"}"));
             }
             if matches!(origin, Origin::Fleet(_)) && req.starts_with("do ALARM ") {
                 // Fleet alarms: run only if storage says one is due now.
@@ -2237,7 +2250,7 @@ impl<E: Engine> CellLoop<'_, E> {
             if let Err(e) = db.update_sockets(None, &ws_drop) {
                 eprintln!("object {name:?}: socket list: {e}");
                 db.rollback();
-                return Err((500, "{\"error\":\"storage\"}".into()));
+                return Err(Reply::new(500, "{\"error\":\"storage\"}"));
             }
         }
         let mut cell = match o.cell.take() {
@@ -2252,7 +2265,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 Err(e) => {
                     o.db.lock().unwrap().rollback();
-                    return Err((500, format!("{{\"error\":{:?}}}", e.to_string())));
+                    return Err(Reply::new(500, format!("{{\"error\":{:?}}}", e.to_string())));
                 }
             },
         };
@@ -2260,11 +2273,12 @@ impl<E: Engine> CellLoop<'_, E> {
         cell.host().ws_out.clear();
         cell.host().out.clear();
         cell.host().ws_in = ws_in;
-        let export = if more.is_empty() { "handle" } else { "handle_batch" };
+        // (A batch's were each made so before they were framed.)
+        let (export, req) = if more.is_empty() { ("handle", as_taken(&mut cell.vm, req)) } else { ("handle_batch", req) };
         if let Err(trap) = crate::start_export(&mut cell.vm, export, &req, &mut cell.st) {
             eprintln!("object {name:?} trapped starting a request: {trap}");
             o.db.lock().unwrap().rollback();
-            return Err((500, String::new()));
+            return Err(Reply::new(500, ""));
         }
         o.busy = true;
         self.tasks.push_back(Task { origin, cell, obj: Some(name.to_string()), ws_open, ws_drop, pg: vec![], ev: None, more });
@@ -2375,7 +2389,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// A request the core ran is done: commit locally (no fsync: the bucket
     /// is what makes it durable), and tell the node (`Up::Ran`).
     #[allow(clippy::too_many_arguments)]
-    fn fleet_finish(&mut self, name: String, req: own::ReqId, mut cell: Cell<E>, answer: Result<String, String>, ws: Vec<WsOut>, ws_open: Option<u64>, ws_drop: Vec<u64>, rest: Vec<(Origin, Result<String, String>)>) -> Option<(u16, String)> {
+    fn fleet_finish(&mut self, name: String, req: own::ReqId, mut cell: Cell<E>, answer: Result<Vec<u8>, String>, ws: Vec<WsOut>, ws_open: Option<u64>, ws_drop: Vec<u64>, rest: Vec<(Origin, Result<Vec<u8>, String>)>) -> Option<Reply> {
         let Some(o) = self.objects.get_mut(&name) else { return None };
         o.busy = false;
         o.last_used = Instant::now();
@@ -2385,25 +2399,25 @@ impl<E: Engine> CellLoop<'_, E> {
             match answer {
                 Ok(a) if ws_accepted(&a, ws_open).is_some_and(|id| db.update_sockets(Some(id), &[]).is_err()) => {
                     db.rollback();
-                    (500, "{\"error\":\"storage\"}".into())
+                    Reply::new(500, "{\"error\":\"storage\"}")
                 }
                 Ok(a) => match db.commit() {
                     Ok(w) => {
                         o.cell = Some(cell);
                         committed = Some(ws_accepted(&a, ws_open));
                         wrote = w.then(|| db.alarm());
-                        split_answer(&a)
+                        Reply::from_cell(a)
                     }
                     Err(e) => {
                         eprintln!("object {name:?}: commit failed: {e}");
                         db.rollback();
-                        (500, "{\"error\":\"storage\"}".into())
+                        Reply::new(500, "{\"error\":\"storage\"}")
                     }
                 },
                 Err(trap) => {
                     eprintln!("object {name:?} trapped: {trap}{}", said(&mut cell));
                     db.rollback();
-                    (500, format!("{{\"error\":{trap:?}}}"))
+                    Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
             }
         };
@@ -2418,7 +2432,7 @@ impl<E: Engine> CellLoop<'_, E> {
             .filter_map(|(o, a)| {
                 let Origin::Fleet(r) = o else { return None };
                 Some((r, match a {
-                    Ok(a) if ok => split_answer(&a),
+                    Ok(a) if ok => Reply::from_cell(a),
                     _ => reply.clone(),
                 }))
             })

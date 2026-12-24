@@ -65,6 +65,7 @@
 //!   ponytail: every node scans the whole index. At scale each node scans
 //!   only the objects that place onto it.
 
+use crate::msg::{CellReq, Reply};
 use crate::engine::Engine;
 use crate::fleet::{DiskPeers, FleetCfg, Frame};
 use crate::wire::{self, Wire};
@@ -560,9 +561,9 @@ pub enum Origin {
 /// Between loops.
 enum Msg {
     /// Run this request on an object you own.
-    Run { origin: Origin, obj: String, req: String },
+    Run { origin: Origin, obj: String, req: CellReq },
     /// Here is the answer for one of your connections.
-    Reply { who: Who, reply: (u16, String) },
+    Reply { who: Who, reply: Reply },
     /// Fleet mode: a bucket call's result.
     Bucket { op: own::OpId, res: own::Res },
     /// Fleet mode: an object's segments, for a restore, and its alarm index entries.
@@ -575,11 +576,11 @@ enum Msg {
     /// And the soonest alarm still to come, if any.
     AlarmsDue { due: Vec<(String, i64)>, next: Option<i64> },
     /// Fleet mode: another node forwarded us a request.
-    WireIn { conn: usize, id: u64, name: String, req: String, from: Option<own::Node> },
+    WireIn { conn: usize, id: u64, name: String, req: CellReq, from: Option<own::Node> },
     /// Fleet mode: a heartbeat from `node`.
     Heard { node: own::Node },
     /// Fleet mode: the answer to a request we forwarded.
-    WireReply { id: u64, reply: (u16, String) },
+    WireReply { id: u64, reply: Reply },
     /// Fleet mode: the answer to a peer call (`None`: lost).
     PeerReply { id: u64, res: Option<own::PeerRes> },
     /// A WebSocket handshake for an object you own: take the connection.
@@ -594,7 +595,7 @@ enum Msg {
     /// The cells started again (start `inst`): this loop's new line to them.
     Cells { line: mio::net::UnixStream, inst: u64 },
     /// The answer to a `call` this loop made.
-    CallDone { id: u64, reply: (u16, String) },
+    CallDone { id: u64, reply: Reply },
 }
 
 /// What a database call came back with.
@@ -608,12 +609,12 @@ enum DbDone {
 struct FReq {
     origin: Origin,
     name: String,
-    cell_req: String,
+    cell_req: CellReq,
     hops: u8,
     act: Act,
     /// The answer, held until the core says it's proven, and the WebSocket
     /// sends that wait with it.
-    resp: Option<(u16, String)>,
+    resp: Option<Reply>,
     ws: Vec<WsOut>,
     /// Times it was routed again after "never ran".
     retries: u8,
@@ -694,8 +695,8 @@ enum Req {
     /// `sec-websocket-key`. It starts a session.
     Session(usize, String, String),
     /// A worker process's request.
-    Cell(usize, String),
-    Object(String, String),
+    Cell(usize, CellReq),
+    Object(String, CellReq),
     Stats,
     /// A manifest's routes don't match.
     NotFound,
@@ -1670,10 +1671,10 @@ pub fn node_id_free(fc: &FleetCfg, boot: u64) -> Result<(), String> {
     if peers.is_empty() {
         return Ok(());
     }
-    struct Ask(Mutex<Sender<(u16, String)>>);
+    struct Ask(Mutex<Sender<Reply>>);
     impl wire::Sink for Ask {
-        fn forward(&self, _: usize, _: u64, _: String, _: String, _: Option<own::Node>) {}
-        fn reply(&self, _: usize, _: u64, reply: (u16, String)) {
+        fn forward(&self, _: usize, _: u64, _: String, _: CellReq, _: Option<own::Node>) {}
+        fn reply(&self, _: usize, _: u64, reply: Reply) {
             let _ = self.0.lock().unwrap().send(reply);
         }
         fn peer(&self, _: usize, _: u64, _: own::PeerCall) {}
@@ -1694,12 +1695,12 @@ pub fn node_id_free(fc: &FleetCfg, boot: u64) -> Result<(), String> {
     let t = Instant::now();
     loop {
         for &p in &peers {
-            w.send(p, Frame::Forward { id: rand_u64(), name: "_combd/node".into(), req: fc.node.to_string() }, 0);
+            w.send(p, Frame::Forward { id: rand_u64(), name: "_combd/node".into(), req: fc.node.to_string().into() }, 0);
         }
         let mut busy = false;
         let deadline = Instant::now() + Duration::from_millis((fc.lease_ms / 3).max(200));
-        while let Ok((200, body)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        while let Ok(Reply { status: 200, body, .. }) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
             busy |= v["boot"].as_u64().is_some_and(|b| b != boot) && v["ms"].as_u64().is_some_and(|ms| ms < fc.lease_ms);
         }
         if !busy {
@@ -1969,7 +1970,7 @@ impl Loop<'_> {
                 for id in late {
                     let (origin, node, _, limit, name) = self.wire_out.remove(&id).unwrap();
                     eprintln!("object {name:?}: forwarded to node {node}, no answer in {limit:?}");
-                    self.deliver(origin, (503, "{\"error\":\"owner didn't answer\"}".into()))?;
+                    self.deliver(origin, Reply::new(503, "{\"error\":\"owner didn't answer\"}"))?;
                 }
                 let late: Vec<u64> = self.peer_out.iter().filter(|(_, (_, _, t, limit))| t.elapsed() >= *limit).map(|(id, _)| *id).collect();
                 for id in late {
@@ -2047,13 +2048,7 @@ impl Loop<'_> {
             match Up::answer(m) {
                 Some((token, status, body)) => match self.tokens.remove(&token) {
                     Some(Origin::Local(who)) => self.reply_local(who, status, body)?,
-                    Some(origin) => match String::from_utf8(body.to_vec()) {
-                        Ok(body) => self.deliver(origin, (status, body))?,
-                        Err(_) => {
-                            self.tokens.insert(token, origin);
-                            return self.cells_down(Some("an answer that isn't text"));
-                        }
-                    },
+                    Some(origin) => self.deliver(origin, Reply::unpack_checked(status, body))?,
                     None => {}
                 },
                 None => match Up::decode(m) {
@@ -2091,7 +2086,7 @@ impl Loop<'_> {
         match m {
             Down::Run { origin: Origin::Token(t), .. } | Down::Worker { origin: Origin::Token(t), .. } => {
                 if let Some(origin) = self.tokens.remove(&t) {
-                    let _ = self.deliver(origin, (503, "{\"error\":\"retry\"}".into()));
+                    let _ = self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}"));
                 }
             }
             Down::Restore { name, act, .. } => self.restored(name, act, None, None),
@@ -2100,7 +2095,7 @@ impl Loop<'_> {
             Down::Stats => {
                 for who in std::mem::take(&mut self.stats_waiting) {
                     let body = self.stats_page(&cells::Counts::default());
-                    let _ = self.deliver(Origin::Local(who), (200, body));
+                    let _ = self.deliver(Origin::Local(who), Reply::new(200, body));
                 }
             }
             _ => {}
@@ -2127,7 +2122,7 @@ impl Loop<'_> {
             link.kill(self.inst);
         }
         for (_, origin) in std::mem::take(&mut self.tokens) {
-            self.deliver(origin, (503, "{\"error\":\"retry\"}".into()))?;
+            self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}"))?;
         }
         self.no_cells(Down::Stats);
         self.calls.clear();
@@ -2299,24 +2294,25 @@ impl Loop<'_> {
                     self.reconcile(&name);
                 }
                 Msg::AlarmsDue { due, next } => self.alarms_due(due, next),
-                Msg::WireIn { conn, id, name, req, .. } if name == TAKE => self.take(conn, id, req)?,
+                Msg::WireIn { conn, id, name, req, .. } if name == TAKE => self.take(conn, id, req.after("").unwrap_or("").to_string())?,
                 // Handed to us: claim it now. (The object's loop, by its name.)
                 Msg::WireIn { conn, id, name, req, .. } if name == CLAIM => {
-                    if owner(&req, self.sh.cfg.threads) == self.me {
-                        if !self.sh.expecting.lock().unwrap().remove(&req).is_some_and(|t| t.elapsed() < EXPECT) {
-                            self.deliver(Origin::Wire(conn, id, None), (403, "{\"error\":\"not offered\"}".into()))?;
+                    let of = req.after("").unwrap_or("").to_string();
+                    if owner(&of, self.sh.cfg.threads) == self.me {
+                        if !self.sh.expecting.lock().unwrap().remove(&of).is_some_and(|t| t.elapsed() < EXPECT) {
+                            self.deliver(Origin::Wire(conn, id, None), Reply::new(403, "{\"error\":\"not offered\"}"))?;
                             continue;
                         }
-                        let obj = own::obj_id(&req);
-                        self.names.insert(obj, req);
+                        let obj = own::obj_id(&of);
+                        self.names.insert(obj, of);
                         self.core_on(own::Event::Claim { obj });
                     } else {
-                        let (tx, waker) = &self.sh.peers[owner(&req, self.sh.cfg.threads)];
+                        let (tx, waker) = &self.sh.peers[owner(&of, self.sh.cfg.threads)];
                         let _ = tx.send(Msg::WireIn { conn, id, name, req, from: None });
                         let _ = waker.wake();
                         continue;
                     }
-                    self.deliver(Origin::Wire(conn, id, None), (200, "{}".into()))?;
+                    self.deliver(Origin::Wire(conn, id, None), Reply::new(200, "{}"))?;
                 }
                 Msg::WireIn { conn, id, name, req, from } => self.submit(Origin::Wire(conn, id, from), name, req),
                 Msg::Heard { node } => {
@@ -2330,7 +2326,7 @@ impl Loop<'_> {
                         // Not if it started a beat or took a database
                         // session since the offer (`place` checked then).
                         let still = self.owned.contains_key(&name) && !self.anchored.contains(&name);
-                        if reply.0 == 200 && still {
+                        if reply.status == 200 && still {
                             self.core_on(own::Event::Move { obj: own::obj_id(&name), to });
                         }
                     } else if let Some((origin, node, sent, ..)) = self.wire_out.remove(&id) {
@@ -2355,15 +2351,18 @@ impl Loop<'_> {
     fn reply_local(&mut self, who: Who, status: u16, payload: &[u8]) -> std::io::Result<()> {
         let Some(c) = self.conn(who) else { return Ok(()) };
         c.token = None;
-        self.queue_reply_str(who, status, payload);
+        let (head, body) = crate::msg::parts(payload);
+        // From the cells' process, which runs anyone's code: checked here too.
+        let head = if head.is_empty() { String::new() } else { crate::msg::safe_head(head) };
+        self.queue_answer(who, status, &head, body);
         self.start_next(who.0)?;
         self.settle(who.0)
     }
 
     /// Send an answer back where its request came from.
-    fn deliver(&mut self, origin: Origin, reply: (u16, String)) -> std::io::Result<()> {
+    fn deliver(&mut self, origin: Origin, reply: Reply) -> std::io::Result<()> {
         match origin {
-            Origin::Local(who) => self.reply_local(who, reply.0, reply.1.as_bytes()),
+            Origin::Local(who) => self.reply_local(who, reply.status, &reply.packed()),
             Origin::Remote(l, who) => {
                 let (tx, waker) = &self.sh.peers[l];
                 let _ = tx.send(Msg::Reply { who, reply });
@@ -2372,7 +2371,7 @@ impl Loop<'_> {
             Origin::Alarm { .. } | Origin::Fleet(_) => Ok(()), // `finish_task` already handled it
             Origin::Wire(conn, id, _) => {
                 if let Some(f) = &self.sh.fleet {
-                    f.wire.reply(conn, Frame::Reply { id, status: reply.0, body: reply.1 });
+                    f.wire.reply(conn, Frame::Reply { id, reply });
                 }
                 Ok(())
             }
@@ -2401,7 +2400,7 @@ impl Loop<'_> {
                     w.inflight = w.inflight.saturating_sub(1);
                     return self.ws_read(who.0);
                 }
-                if reply.0 == 101 && !w.gone {
+                if reply.status == 101 && !w.gone {
                     // The object took it: finish the handshake.
                     w.open = true;
                     let accept = crate::ws::accept(&w.key);
@@ -2411,8 +2410,8 @@ impl Loop<'_> {
                 }
                 // Refused: answer it as plain HTTP, and close.
                 w.gone = true;
-                let _ = write!(c.wbuf, "HTTP/1.1 {} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.0, reply.1.len());
-                c.wbuf.extend_from_slice(reply.1.as_bytes());
+                let _ = write!(c.wbuf, "HTTP/1.1 {} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", reply.status, reply.body.len());
+                c.wbuf.extend_from_slice(&reply.body);
                 c.close_after = true;
                 if self.local_socks.remove(&sock).is_some() {
                     self.down(Down::SockGone(sock));
@@ -2683,7 +2682,7 @@ impl Loop<'_> {
             Up::Stats(c) => {
                 for who in std::mem::take(&mut self.stats_waiting) {
                     let body = self.stats_page(&c);
-                    self.deliver(Origin::Local(who), (200, body))?;
+                    self.deliver(Origin::Local(who), Reply::new(200, body))?;
                 }
                 Ok(())
             }
@@ -2763,7 +2762,7 @@ impl Loop<'_> {
         if self.local_socks.contains_key(&id) {
             self.forget(id, open);
             if open && held {
-                self.submit(Origin::Socket(who, id, false), name, format!("do WSCLOSE /{id} {code}"));
+                self.submit(Origin::Socket(who, id, false), name, format!("do WSCLOSE /{id} {code}").into());
             }
         }
     }
@@ -2792,7 +2791,7 @@ impl Loop<'_> {
                         Event::Binary(b) => format!("do WSBIN /{sock} {}", crate::ws::base64(&b)),
                         _ => unreachable!(),
                     };
-                    self.submit(Origin::Socket(who, sock, false), name, req);
+                    self.submit(Origin::Socket(who, sock, false), name, req.into());
                 }
                 Ok(Some(Event::Ping(p))) => c.wbuf.extend_from_slice(&crate::ws::pong(&p)),
                 Ok(Some(Event::Pong)) => {}
@@ -2830,7 +2829,7 @@ impl Loop<'_> {
         c.ws = Some(WsConn { obj: name.clone(), id: sock, key, dec: crate::ws::Decoder::with_max(self.sh.cfg.limits.max_ws_message), open: false, gone: false, inflight: 0 });
         self.local_socks.insert(sock, who);
         self.down(Down::SockOpen(sock));
-        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}"));
+        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}").into());
     }
 
     /// A new socket id. Unique across the fleet and across restarts: node,
@@ -2853,7 +2852,7 @@ impl Loop<'_> {
         self.local_socks.insert(sock, who);
         self.down(Down::SockOpen(sock));
         self.down(Down::Session { name: name.clone(), sock, proc: p });
-        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}"));
+        self.submit(Origin::Socket(who, sock, true), name, format!("do WSOPEN {path} {sock}").into());
     }
 
     /// A new connection, in a free slot.
@@ -2996,18 +2995,17 @@ impl Loop<'_> {
     }
 
     /// Buffer an answer for `who`, if it's still connected.
-    fn queue_reply(&mut self, who: Who, (status, payload): (u16, String)) {
-        self.queue_reply_str(who, status, payload.as_bytes());
+    fn queue_reply(&mut self, who: Who, r: Reply) {
+        self.queue_answer(who, r.status, &r.head, &r.body);
     }
 
-    fn queue_reply_str(&mut self, who: Who, status: u16, payload: &[u8]) {
+    fn queue_answer(&mut self, who: Who, status: u16, head: &str, body: &[u8]) {
         if let Some(c) = self.conn(who) {
-            let (head, body) = reply_parts(payload);
             let _ = write!(c.wbuf, "HTTP/1.1 {status} OK\r\n");
-            if !head.iter().any(|h| h.starts_with("content-type:")) {
+            if !head.lines().any(|h| h.starts_with("content-type:")) {
                 let _ = write!(c.wbuf, "content-type: application/json\r\n");
             }
-            for h in &head {
+            for h in head.lines() {
                 let _ = write!(c.wbuf, "{h}\r\n");
             }
             let _ = write!(c.wbuf, "content-length: {}\r\n\r\n", body.len());
@@ -3023,9 +3021,9 @@ impl Loop<'_> {
         use crate::statics::Found;
         let (status, f) = match st.find(path) {
             Found::File(f) => (200, f),
-            Found::Redirect(to) => return self.queue_reply(who, (301, format!("\0location: {to}\0"))),
+            Found::Redirect(to) => return self.queue_reply(who, Reply::with_head(301, &format!("location: {to}"), "")),
             Found::Missing(Some(f)) => (404, f),
-            Found::Missing(None) => return self.queue_reply(who, (404, "{\"error\":\"no route\"}".into())),
+            Found::Missing(None) => return self.queue_reply(who, Reply::new(404, "{\"error\":\"no route\"}")),
         };
         let Some(c) = self.conn(who) else { return };
         let (body, enc, etag) = f.pick(accept);
@@ -3167,7 +3165,7 @@ impl Loop<'_> {
             // A new socket is new work: not while memory is short.
             Req::Upgrade(..) | Req::Session(..) if self.full() => {
                 self.sh.stats.conns_refused.fetch_add(1, Relaxed);
-                self.queue_reply(who, (503, "\0retry-after: 1\0{\"error\":\"busy: try again, or another node\"}".into()));
+                self.queue_reply(who, Reply::with_head(503, "retry-after: 1", "{\"error\":\"busy: try again, or another node\"}"));
             }
             Req::Upgrade(name, path, key) => {
                 let o = owner(&name, self.sh.cfg.threads);
@@ -3189,19 +3187,19 @@ impl Loop<'_> {
                 self.stats_waiting.push(who);
                 self.down(Down::Stats);
             }
-            Req::NewId => self.queue_reply(who, (200, format!("{{\"id\":\"{}\"}}", uuid_v7()))),
-            Req::NotFound => self.queue_reply(who, (404, "{\"error\":\"no route\"}".into())),
+            Req::NewId => self.queue_reply(who, Reply::new(200, format!("{{\"id\":\"{}\"}}", uuid_v7()))),
+            Req::NotFound => self.queue_reply(who, Reply::new(404, "{\"error\":\"no route\"}")),
             Req::Static(st, path, head, etags, accept) => self.queue_static(who, &st, &path, head, etags.as_deref(), &accept),
-            Req::Ping => self.queue_reply(who, (200, "\0access-control-allow-origin: *\ncache-control: no-store\0{}".into())),
+            Req::Ping => self.queue_reply(who, Reply::with_head(200, "access-control-allow-origin: *\ncache-control: no-store", "{}")),
             Req::Nodes => {
                 let me = self.sh.fleet.as_ref().map_or(0, |f| f.cfg.node);
                 let nodes: serde_json::Map<String, serde_json::Value> = self.sh.cfg.public.iter().map(|(n, u)| (n.to_string(), serde_json::Value::String(u.clone()))).collect();
                 let body = serde_json::json!({ "me": me, "nodes": nodes, "version": option_env!("COMBD_VERSION").unwrap_or("dev") }).to_string();
-                self.queue_reply(who, (200, format!("\0access-control-allow-origin: *\0{body}")));
+                self.queue_reply(who, Reply::with_head(200, "access-control-allow-origin: *", body));
             }
             Req::Session(p, path, key) if self.app.procs[p].socket => self.open_session(id, p, path, key),
-            Req::Session(..) => self.queue_reply(who, (404, "{\"error\":\"no WebSocket here\"}".into())),
-            Req::Cell(p, _) if self.app.procs[p].socket => self.queue_reply(who, (426, "{\"error\":\"a WebSocket route: upgrade\"}".into())),
+            Req::Session(..) => self.queue_reply(who, Reply::new(404, "{\"error\":\"no WebSocket here\"}")),
+            Req::Cell(p, _) if self.app.procs[p].socket => self.queue_reply(who, Reply::new(426, "{\"error\":\"a WebSocket route: upgrade\"}")),
             Req::Cell(p, cell_req) => self.run_cell(Origin::Local(who), p, cell_req)?,
             Req::Object(name, cell_req) => self.run_obj(Origin::Local(who), name, cell_req)?,
         }
@@ -3209,14 +3207,14 @@ impl Loop<'_> {
     }
 
     /// A request for a worker process, on this loop.
-    fn run_cell(&mut self, origin: Origin, p: usize, req: String) -> std::io::Result<()> {
+    fn run_cell(&mut self, origin: Origin, p: usize, req: CellReq) -> std::io::Result<()> {
         let origin = self.tok(origin);
         self.down(Down::Worker { origin, proc: p, req });
         Ok(())
     }
 
     /// A request for an object, on the loop that owns it.
-    fn run_obj(&mut self, origin: Origin, name: String, req: String) -> std::io::Result<()> {
+    fn run_obj(&mut self, origin: Origin, name: String, req: CellReq) -> std::io::Result<()> {
         let o = owner(&name, self.sh.cfg.threads);
         if o == self.me {
             self.submit(origin, name, req);
@@ -3256,8 +3254,9 @@ impl Loop<'_> {
         if !path.starts_with('/') || path.contains(char::is_whitespace) {
             return Err("path: want /..., with no spaces".into());
         }
-        let body = v["body"].as_str().unwrap_or("");
-        let line = |kind: &str| if body.is_empty() { format!("{kind} {method} {path}") } else { format!("{kind} {method} {path} {body}") };
+        let bytes = v["body_b64"].as_str().map(|b| crate::ws::unbase64(b).ok_or("body_b64: not base64")).transpose()?;
+        let body = bytes.as_deref().unwrap_or(v["body"].as_str().unwrap_or("").as_bytes());
+        let line = |kind: &str| CellReq::new(format!("{kind} {method} {path}"), body);
         let timeout = v["timeout_ms"].as_u64().map_or(proc.timeout, |ms| Duration::from_millis(ms).min(proc.timeout));
         if v.get("ws").is_some() && (to.is_some() || !proc.socket) {
             return Err("\"ws\" goes straight to a session's socket: send it to a socket process, don't call".into());
@@ -3347,11 +3346,15 @@ impl Loop<'_> {
     }
 
     /// A `call` is answered: tell whoever waits (once; a late answer is dropped).
-    fn call_done(&mut self, id: u64, (status, body): (u16, String)) {
+    fn call_done(&mut self, id: u64, r: Reply) {
         let Some((to, _)) = self.calls.remove(&id) else { return };
-        let (_, body) = reply_parts(body.as_bytes());
-        let body = String::from_utf8_lossy(body);
-        self.call_reply(to, serde_json::json!({ "status": status, "body": body }).to_string().into_bytes());
+        // Bytes that aren't text can't go in JSON as they are: `body_b64` has
+        // them, and `body` what can be read.
+        let mut v = serde_json::json!({ "status": r.status, "body": String::from_utf8_lossy(&r.body) });
+        if std::str::from_utf8(&r.body).is_err() {
+            v["body_b64"] = crate::ws::base64(&r.body).into();
+        }
+        self.call_reply(to, v.to_string().into_bytes());
     }
 
     fn call_reply(&mut self, to: CallTo, payload: Vec<u8>) {
@@ -3386,12 +3389,12 @@ impl Loop<'_> {
     }
 
     /// Run a request on an object this loop owns, now or after the ones ahead of it.
-    fn submit(&mut self, origin: Origin, name: String, req: String) {
+    fn submit(&mut self, origin: Origin, name: String, req: CellReq) {
         // No cells (they're starting again): no use claiming objects for
         // them. (The core's own runs never come now: it serves nothing
         // until the cells restore it.)
         if self.line.is_none() && !matches!(origin, Origin::Fleet(_)) {
-            return drop(self.deliver(origin, (503, "{\"error\":\"retry\"}".into())));
+            return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
         }
         if session_sock(&name).is_some() && self.app.procs.get(self.app.object_proc(&name)).is_some_and(|p| p.socket) {
             let origin = self.tok(origin);
@@ -3419,14 +3422,14 @@ impl Loop<'_> {
                     let (now, obj) = (self.core_now(), own::obj_id(&name));
                     let core = self.core.as_ref().unwrap();
                     if !pin.fallback && core.home(now, obj, &ok).is_none() {
-                        return drop(self.deliver(origin, (503, "{\"error\":\"its regions are down\"}".into())));
+                        return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"its regions are down\"}")));
                     }
                     if hops == 0 {
                         if let Some(n) = core.place(now, obj, &ok) {
                             return self.forward(n, FReq { origin, name, cell_req: req, hops: 0, act: 0, resp: None, ws: vec![], retries: 0, seq: None });
                         }
                     } else if !pin.fallback {
-                        return drop(self.deliver(origin, (503, "{\"error\":\"retry\"}".into())));
+                        return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
                     }
                 }
             }
@@ -3490,7 +3493,7 @@ impl Loop<'_> {
         }
     }
 
-    fn fleet_request(&mut self, origin: Origin, name: String, cell_req: String, hops: u8) {
+    fn fleet_request(&mut self, origin: Origin, name: String, cell_req: CellReq, hops: u8) {
         self.next_req += 1;
         let req = self.next_req;
         let obj = own::obj_id(&name);
@@ -3522,8 +3525,8 @@ impl Loop<'_> {
                     }
                 }
                 let reply = match ans {
-                    own::Answer::Done { .. } => fr.resp.unwrap_or((500, "{\"error\":\"no answer\"}".into())),
-                    own::Answer::Failed => (503, "{\"error\":\"retry\"}".into()),
+                    own::Answer::Done { .. } => fr.resp.unwrap_or(Reply::new(500, "{\"error\":\"no answer\"}")),
+                    own::Answer::Failed => Reply::new(503, "{\"error\":\"retry\"}"),
                     // It never ran: route it again (the core now knows who
                     // won the object), so nobody sees the race.
                     own::Answer::NotRun if fr.retries < MAX_NOT_RUN => {
@@ -3534,11 +3537,11 @@ impl Loop<'_> {
                         self.freqs.insert(req, FReq { retries: fr.retries + 1, act: 0, resp: None, ws: vec![], seq: None, ..fr });
                         return self.core_on(own::Event::Request { obj, req });
                     }
-                    own::Answer::NotRun => (503, "{\"error\":\"retry\"}".into()),
+                    own::Answer::NotRun => Reply::new(503, "{\"error\":\"retry\"}"),
                     // Elsewhere (or moved there while it waited): on, a hop
                     // like any other, so nothing bounces between nodes.
                     own::Answer::Redirect(n) | own::Answer::Moved(n) if fr.hops < MAX_HOPS => return self.forward(n, fr),
-                    own::Answer::Redirect(_) | own::Answer::Moved(_) => (503, "{\"error\":\"retry\"}".into()),
+                    own::Answer::Redirect(_) | own::Answer::Moved(_) => Reply::new(503, "{\"error\":\"retry\"}"),
                 };
                 let _ = self.deliver(fr.origin, reply);
             }
@@ -3595,7 +3598,7 @@ impl Loop<'_> {
             Effect::Handed { obj, to } => {
                 if let (Some(name), Some(f)) = (self.names.get(&obj), &self.sh.fleet) {
                     let id = f.next_id.fetch_add(1, Relaxed);
-                    f.wire.send(to, Frame::Forward { id, name: CLAIM.into(), req: name.clone() }, self.me);
+                    f.wire.send(to, Frame::Forward { id, name: CLAIM.into(), req: name.as_str().into() }, self.me);
                 }
             }
             // In a fleet the bucket has it all, and the file is only this
@@ -3684,7 +3687,7 @@ impl Loop<'_> {
     /// core, and say what ran. The rest of a batch changed nothing more
     /// than the first did, so they go to the core as unchanged, after it:
     /// answered once its writes are proven.
-    fn core_ran(&mut self, name: String, req: own::ReqId, reply: (u16, String), wrote: Option<Option<i64>>, ws: Vec<WsOut>, rest: Vec<(own::ReqId, (u16, String))>) {
+    fn core_ran(&mut self, name: String, req: own::ReqId, reply: Reply, wrote: Option<Option<i64>>, ws: Vec<WsOut>, rest: Vec<(own::ReqId, Reply)>) {
         if let (Some(alarm), Some(f)) = (wrote, self.owned.get_mut(&name)) {
             f.keys.committed(alarm);
         }
@@ -3718,7 +3721,7 @@ impl Loop<'_> {
     fn skipped(&mut self, name: &str, req: own::ReqId) {
         let seq = self.owned.get(name).map(|f| f.keys.seq());
         let act = self.freqs.get_mut(&req).map(|fr| {
-            fr.resp = Some((200, "{}".into()));
+            fr.resp = Some(Reply::new(200, "{}"));
             fr.seq = seq;
             fr.act
         });
@@ -3794,7 +3797,7 @@ impl Loop<'_> {
                 continue;
             }
             let id = f.next_id.fetch_add(1, Relaxed);
-            f.wire.send(home, Frame::Forward { id, name: TAKE.into(), req: name.clone() }, self.me);
+            f.wire.send(home, Frame::Forward { id, name: TAKE.into(), req: name.as_str().into() }, self.me);
             self.asks.insert(id, (name, home));
         }
         self.picks = picks;
@@ -3814,7 +3817,7 @@ impl Loop<'_> {
             e.retain(|_, t| t.elapsed() < EXPECT);
             e.insert(name, Instant::now());
         }
-        self.deliver(Origin::Wire(conn, id, None), if yes { (200, "{}".into()) } else { (503, "{\"error\":\"full\"}".into()) })
+        self.deliver(Origin::Wire(conn, id, None), if yes { Reply::new(200, "{}") } else { Reply::new(503, "{\"error\":\"full\"}") })
     }
 
     /// Due alarms from the index: fire each as an ordinary request, routed to
@@ -3834,7 +3837,7 @@ impl Loop<'_> {
             *e = (at, tries, now + (ALARM_BACKOFF_MS << tries.min(7)).min(60_000));
             next_alarm.fetch_min(e.2, Relaxed); // its retry
             self.sh.stats.alarms_fired.fetch_add(1, Relaxed);
-            let req = format!("do ALARM / {}", tries.min(ALARM_TRIES));
+            let req = CellReq::from(format!("do ALARM / {}", tries.min(ALARM_TRIES)));
             let o = owner(&name, self.sh.cfg.threads);
             if o == self.me {
                 self.submit(Origin::Alarm { at, tries }, name, req);
@@ -3892,16 +3895,16 @@ struct LoopSink {
 }
 
 impl wire::Sink for LoopSink {
-    fn forward(&self, conn: usize, id: u64, name: String, req: String, from: Option<own::Node>) {
+    fn forward(&self, conn: usize, id: u64, name: String, req: CellReq, from: Option<own::Node>) {
         // A node starting up asks when we last heard its id (`node_id_free`).
         if name == "_combd/node" {
-            let n: own::Node = req.trim().parse().unwrap_or(u32::MAX);
+            let n: own::Node = req.after("").unwrap_or("").trim().parse().unwrap_or(u32::MAX);
             let body = match self.heard.lock().unwrap().get(&n) {
                 Some((boot, at)) => serde_json::json!({ "boot": boot, "ms": at.elapsed().as_millis() as u64 }).to_string(),
                 None => "{}".into(),
             };
             if let Some(w) = self.wire.get() {
-                w.reply(conn, Frame::Reply { id, status: 200, body });
+                w.reply(conn, Frame::Reply { id, reply: Reply::new(200, body) });
             }
             return;
         }
@@ -3909,7 +3912,7 @@ impl wire::Sink for LoopSink {
         let _ = tx.send(Msg::WireIn { conn, id, name, req, from });
         let _ = waker.wake();
     }
-    fn reply(&self, back: usize, id: u64, reply: (u16, String)) {
+    fn reply(&self, back: usize, id: u64, reply: Reply) {
         let (tx, waker) = &self.loops[back];
         let _ = tx.send(Msg::WireReply { id, reply });
         let _ = waker.wake();
@@ -3956,80 +3959,8 @@ pub(crate) fn json_err(m: &str) -> Vec<u8> {
 }
 
 /// The socket a handshake's answer accepts, if it's a 101.
-/// Several requests (or answers) as one string, for `handle_batch`: each is
-/// its length in bytes, a newline, then itself.
-pub fn frame(parts: &[String]) -> String {
-    let mut s = String::with_capacity(parts.iter().map(|p| p.len() + 8).sum());
-    for p in parts {
-        s.push_str(&p.len().to_string());
-        s.push('\n');
-        s.push_str(p);
-    }
-    s
-}
-
-/// `frame` undone: exactly `n` parts, or why not.
-pub fn unframe(s: &str, n: usize) -> Result<Vec<String>, String> {
-    let mut parts = Vec::with_capacity(n);
-    let mut rest = s;
-    while !rest.is_empty() {
-        let (len, after) = rest.split_once('\n').ok_or("handle_batch: an answer without its length")?;
-        let len: usize = len.parse().map_err(|_| "handle_batch: a bad length")?;
-        let part = after.get(..len).ok_or("handle_batch: an answer shorter than its length")?;
-        parts.push(part.to_string());
-        rest = &after[len..];
-    }
-    if parts.len() != n {
-        return Err(format!("handle_batch: {} answers for {n} requests", parts.len()));
-    }
-    Ok(parts)
-}
-
-pub(crate) fn ws_accepted(answer: &str, ws_open: Option<u64>) -> Option<u64> {
-    ws_open.filter(|_| split_answer(answer).0 == 101)
-}
-
-/// A cell's answer: `"<code> <body>"`, or with headers,
-/// `"<code>\n<name>: <value>\n...\n\n<body>"`. Headers ride along in the
-/// body as `\0<lines>\0<body>` (so they cross loops and the wire unchanged),
-/// and only safe ones get through: never one that frames the message
-/// (`content-length`, `connection`...), so a cell can't split a response.
-/// A body that begins with a `\0` of its own goes behind empty headers
-/// (`\0\0<body>`), or it would be read as some.
-pub(crate) fn split_answer(a: &str) -> (u16, String) {
-    let code = a.get(..3).and_then(|c| c.parse::<u16>().ok()).unwrap_or(500);
-    let plain = |body: &str| if body.starts_with('\0') { format!("\0\0{body}") } else { body.to_string() };
-    match a.as_bytes().get(3) {
-        Some(b'\n') => {
-            let rest = &a[4..];
-            let (head, body) = rest.split_once("\n\n").unwrap_or((rest, ""));
-            let ok: Vec<String> = head
-                .lines()
-                .filter_map(|l| {
-                    let (n, v) = l.split_once(':')?;
-                    let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
-                    let allowed = matches!(n.as_str(), "content-type" | "cache-control" | "location" | "set-cookie" | "etag" | "last-modified" | "vary") || n.starts_with("access-control-");
-                    let named = n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-                    (allowed && named && !v.contains(['\r', '\n', '\0'])).then(|| format!("{n}: {v}"))
-                })
-                .collect();
-            if ok.is_empty() {
-                (code, plain(body))
-            } else {
-                (code, format!("\0{}\0{body}", ok.join("\n")))
-            }
-        }
-        _ => (code, plain(a.get(4..).unwrap_or(""))),
-    }
-}
-
-/// An answer's headers (the safe ones `split_answer` kept) and its body.
-pub(crate) fn reply_parts(payload: &[u8]) -> (Vec<&str>, &[u8]) {
-    let split = payload.strip_prefix(b"\0").and_then(|r| Some(r.split_at(r.iter().position(|&b| b == 0)?)));
-    match split.and_then(|(head, body)| Some((std::str::from_utf8(head).ok()?, &body[1..]))) {
-        Some((head, body)) => (head.lines().collect(), body),
-        None => (vec![], payload),
-    }
+pub(crate) fn ws_accepted(answer: &[u8], ws_open: Option<u64>) -> Option<u64> {
+    ws_open.filter(|_| crate::msg::status_of(answer) == 101)
 }
 
 /// Take one whole request off the front of the read buffer.
@@ -4104,14 +4035,14 @@ fn parse_buf(rbuf: &mut Vec<u8>, close_after: &mut bool, router: &Router, lim: &
         return Ok(None);
     }
     *close_after |= close;
-    let body = String::from_utf8_lossy(&rbuf[hlen..hlen + clen]);
+    let body = &rbuf[hlen..hlen + clen];
     let (method, path) = (req.method.unwrap_or("GET"), req.path.unwrap_or("/"));
     // Only standard methods: `ALARM` is how the host runs an object's alarm,
     // and a client must never be able to fire one.
     if !["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].contains(&method) {
         return Err(400);
     }
-    let line = |kind: &str, path: &str| if body.is_empty() { format!("{kind} {method} {path}") } else { format!("{kind} {method} {path} {body}") };
+    let line = |kind: &str, path: &str| CellReq::new(format!("{kind} {method} {path}"), body);
     // A manifest's routes: by host, then path (the query string isn't part of it).
     if path == "/_combd/nodes" || path == "/_combd/ping" {
         let r = if path == "/_combd/ping" { Req::Ping } else { Req::Nodes };
@@ -4439,49 +4370,6 @@ mod tests {
         assert_eq!(p("GET / HTTP/1.1\r\nhost: a"), Ok(false), "one still arriving, under");
     }
 
-    /// Whatever a cell answers, only the allowed headers come out: a body
-    /// that looks like the headers' framing (`\0...\0`) stays a body. (An
-    /// app echoing `\0content-length: 0\0HTTP/1.1 200...` let its visitor
-    /// write headers, and split the response.)
-    #[test]
-    fn a_body_never_becomes_headers() {
-        for body in ["\0set-cookie: a=b\0hi", "\0content-length: 0\0HTTP/1.1 200 OK\r\n\r\nx", "\0", "\0\0", "\0\0a\0b", "a\0b\0", ""] {
-            for (answer, headers) in [
-                (format!("200 {body}"), vec![]),
-                (format!("200\n\n\n{body}"), vec![]),
-                (format!("200\ncontent-length: 1\n\n{body}"), vec![]),
-                (format!("200\netag: x\n\n{body}"), vec!["etag: x"]),
-                (format!("200\naccess-control-a\0b: x\naccess-control-a\rb: x\n\n{body}"), vec![]),
-            ] {
-                let (status, sent) = split_answer(&answer);
-                assert_eq!((status, reply_parts(sent.as_bytes())), (200, (headers, body.as_bytes())), "{answer:?}");
-            }
-        }
-    }
-
-    /// The same for answers made of the pieces that could confuse it: every
-    /// header that comes out is one we allow, on one line.
-    #[test]
-    fn no_answer_gets_another_header_out() {
-        let pieces = ["\0", "\n", "\r", ":", " ", "\n\n", "etag", "access-control-", "content-length", "set-cookie", "x", "200", "\0\0", "é"];
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..200_000 {
-            let mut a = String::from("200");
-            for _ in 0..12 {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                a.push_str(pieces[seed as usize % pieces.len()]);
-            }
-            let sent = split_answer(&a).1;
-            for h in reply_parts(sent.as_bytes()).0 {
-                let (n, v) = h.split_once(": ").unwrap_or_else(|| panic!("{a:?} let out {h:?}"));
-                let known = ["etag", "set-cookie"].contains(&n) || n.starts_with("access-control-");
-                assert!(known && !h.contains(|c: char| c.is_control()), "{a:?} let out {n:?}: {v:?}");
-            }
-        }
-    }
-
     /// The redirect port: the same host and path, over HTTPS; a host that
     /// isn't a plain name gets 400, not a header of its own.
     #[test]
@@ -4535,8 +4423,8 @@ mod tests {
         let line = |req: &str| {
             let mut rbuf = req.as_bytes().to_vec();
             match parse_buf(&mut rbuf, &mut false, &r, &Limits::default()) {
-                Ok(Some(Req::Object(n, l))) => format!("{n}: {l}"),
-                Ok(Some(Req::Cell(p, l))) => format!("cell {p}: {l}"),
+                Ok(Some(Req::Object(n, l))) => format!("{n}: {}", String::from_utf8_lossy(&l.0)),
+                Ok(Some(Req::Cell(p, l))) => format!("cell {p}: {}", String::from_utf8_lossy(&l.0)),
                 _ => "other".into(),
             }
         };
