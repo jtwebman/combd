@@ -85,7 +85,7 @@ async fn worker(req: Request<'_>) -> Response {
         ("POST", "fetch") => {
             let v = req.json();
             let all = task::join_all((0..num(1)).map(|_| asked(&v).wait())).await;
-            told(all.into_iter().last().unwrap())
+            told(&v, all.into_iter().last().unwrap())
         }
         // Commands, as lists of words, together.
         ("POST", "redis") => said(batch(&req.json()).wait("cache").await),
@@ -132,12 +132,24 @@ async fn worker(req: Request<'_>) -> Response {
 
 fn asked(v: &Value) -> fetch::Fetch {
     let text = |k: &str| v[k].as_str().unwrap_or("");
-    fetch::Fetch::new(text("method"), text("url")).header("x-key", "k").body(text("body")).timeout_ms(v["timeout_ms"].as_u64().unwrap_or(20_000))
+    let mut f = fetch::Fetch::new(text("method"), text("url")).header("x-key", "k").body(text("body")).timeout_ms(v["timeout_ms"].as_u64().unwrap_or(20_000));
+    if let Some(n) = v["sidecar"].as_str() {
+        f = f.sidecar(n);
+    }
+    if let Some(n) = v["redirects"].as_u64() {
+        f = f.redirects(n as u32);
+    }
+    if let Some(h) = v["header"].as_array() {
+        f = f.header(h[0].as_str().unwrap(), h[1].as_str().unwrap());
+    }
+    f
 }
 
-/// The answer as it came, or why there's none.
-fn told(r: Result<fetch::Answer, fetch::Error>) -> Response {
+/// The answer as it came (or, if it was asked for `whole`, told in JSON), or
+/// why there's none.
+fn told(v: &Value, r: Result<fetch::Answer, fetch::Error>) -> Response {
     match r {
+        Ok(a) if v["whole"] == true => Response::json(200, &json!({ "status": a.status, "url": a.url, "headers": a.headers, "text": a.text() })),
         Ok(a) => Response::bytes(a.status, "x/y", a.body),
         Err(e) => Response::json(599, &json!({ "kind": format!("{:?}", e.kind), "sent": e.sent, "error": e.message })),
     }
@@ -199,7 +211,8 @@ fn object(req: Request) -> Response {
             // Its writes from before the wait are kept with the rest.
             sql::run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)", &[]).unwrap();
             sql::run("INSERT OR REPLACE INTO kv VALUES ('asked', 1)", &[]).unwrap();
-            told(asked(&req.json()).send())
+            let v = req.json();
+            told(&v, asked(&v).send())
         }
         ("GET", "/kv") => Response::json(200, &json!(sql::run("SELECT k, v FROM kv ORDER BY k", &[]).unwrap_or_default())),
         ("POST", "/say") => match ws::broadcast(req.body, None) {

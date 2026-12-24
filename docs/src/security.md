@@ -61,6 +61,9 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
   refused, under `*` too, unless both the app and the node's owner name the
   network. That's checked after DNS, on the address connected to, and on
   every redirect.
+- A [sidecar](fetch.md#sidecars) is reached by a name, at an address only
+  the node's owner sets, by the apps the owner lists. No URL or redirect
+  leads to one, and its own redirects lead nowhere else.
 - Certificates are always checked. Keys in headers don't follow a redirect
   to another origin.
 - Requests, bytes, and time are capped per app and per node

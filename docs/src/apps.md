@@ -210,7 +210,8 @@ and lists which processes may use it.
 
 The hosts a process may reach over HTTP, like `["api.example.com",
 "*.example.com"]`, or `["*"]` for the whole internet. None by default, and
-private networks take more than this. See
+private networks take more than this. `"sidecar:recommender"` is a service
+the node's owner runs for apps ([Sidecars](fetch.md#sidecars)). See
 [HTTP requests to the outside](fetch.md).
 
 ### Settings

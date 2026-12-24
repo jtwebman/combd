@@ -27,6 +27,7 @@ use crate::Value;
 pub struct Fetch {
     method: String,
     url: String,
+    sidecar: Option<String>,
     headers: Vec<(String, String)>,
     timeout_ms: Option<u64>,
     redirects: Option<u32>,
@@ -35,7 +36,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub fn new(method: &str, url: &str) -> Fetch {
-        Fetch { method: method.into(), url: url.into(), headers: vec![], timeout_ms: None, redirects: None, body: vec![] }
+        Fetch { method: method.into(), url: url.into(), sidecar: None, headers: vec![], timeout_ms: None, redirects: None, body: vec![] }
     }
 
     pub fn get(url: &str) -> Fetch {
@@ -44,6 +45,14 @@ impl Fetch {
 
     pub fn post(url: &str) -> Fetch {
         Fetch::new("POST", url)
+    }
+
+    /// Ask the sidecar of this name, which the node's operator set up. The
+    /// URL is then only a path: `Fetch::post("/rank").sidecar("recommender")`.
+    /// The process's `fetch` list must have `sidecar:recommender`.
+    pub fn sidecar(mut self, name: &str) -> Fetch {
+        self.sidecar = Some(name.into());
+        self
     }
 
     /// One more header. (`host` and those that frame the message are the
@@ -109,6 +118,9 @@ impl Fetch {
 
     fn pack(&self) -> Vec<u8> {
         let mut v = crate::json!({ "method": self.method, "url": self.url, "headers": self.headers });
+        if let Some(n) = &self.sidecar {
+            v["sidecar"] = n.as_str().into();
+        }
         if let Some(ms) = self.timeout_ms {
             v["timeout_ms"] = ms.into();
         }
@@ -163,7 +175,8 @@ pub enum Kind {
     /// The request makes no sense, or is too large.
     Bad,
     /// The host isn't in the process's `fetch` list, or is on a private
-    /// network its node's owner doesn't allow.
+    /// network its node's owner doesn't allow; or the node has no such
+    /// sidecar for this app.
     Denied,
     /// Too many at once, or a second: try again later.
     Busy,
@@ -221,6 +234,8 @@ mod tests {
         let head: Value = serde_json::from_slice(head).unwrap();
         assert_eq!(head, crate::json!({ "method": "POST", "url": "https://a.com/x", "headers": [["x-k", "a\"b"], ["content-type", "application/json"]], "timeout_ms": 5, "redirects": 0 }));
         assert_eq!(body, b"\n{\"n\":1}");
+        let msg = Fetch::get("/x").sidecar("rec").pack();
+        assert_eq!(serde_json::from_slice::<Value>(&msg).unwrap(), crate::json!({ "method": "GET", "url": "/x", "sidecar": "rec", "headers": [] }));
         let a = unpack(b"{\"status\":200,\"headers\":[[\"x-a\",\"1\"]],\"url\":\"https://a.com/y\"}\n\n\0\xff".to_vec()).unwrap();
         assert_eq!((a.status, a.header("X-A"), a.url.as_str(), &a.body[..]), (200, Some("1"), "https://a.com/y", &b"\n\0\xff"[..]));
         assert_eq!(a.json(), Value::Null);

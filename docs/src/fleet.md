@@ -447,6 +447,7 @@ otherwise.
 | `COMBD_S3_REGION` | `us-east-1` | Its region. R2 uses `auto`. |
 | `COMBD_POOL_ALLOW` | none | Addresses a Postgres or Redis pool may reach that it otherwise can't, like a Postgres on the node itself: `127.0.0.1/32` ([Postgres](postgres.md#where-a-pool-may-connect)). `COMBD_PG_ALLOW`, its old name, works too. |
 | `COMBD_FETCH_ALLOW` | none | Private networks that apps may reach over HTTP if their manifest names them too: `10.0.0.0/8` ([HTTP requests](fetch.md#private-networks)). |
+| `COMBD_SIDECARS` | none | Services beside this node, and which apps may use each: `recommender=http://127.0.0.1:9000 acme/shop; ...` ([Sidecars](fetch.md#sidecars)). |
 | `COMBD_NODE` | none | This node's number. |
 | `COMBD_PEERS` | none | Every node's wire address: `0=host:7100,1=host:7100,...`. |
 | `COMBD_WIRE_PORT` | 7100 | Where this node listens for peers. |
