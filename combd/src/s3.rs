@@ -457,16 +457,16 @@ impl S3 {
         }
         // The race: exactly one of 16 writers may win, for each kind.
         let race = |cond: Cond, key: String| -> Result<usize, String> {
-            let wins: Vec<bool> = std::thread::scope(|sc| {
+            let puts: Vec<_> = std::thread::scope(|sc| {
                 let hs: Vec<_> = (0..16)
                     .map(|i| {
                         let (cond, key) = (cond.clone(), key.clone());
-                        sc.spawn(move || matches!(self.put(&key, format!("racer {i}").as_bytes(), &cond), Ok(Ok(_))))
+                        sc.spawn(move || self.put(&key, format!("racer {i}").as_bytes(), &cond))
                     })
                     .collect();
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            Ok(wins.into_iter().filter(|w| *w).count())
+            winners(puts).map_err(e)
         };
         let n = race(Cond::IfMatch(second), k.clone())?;
         if n != 1 {
@@ -480,6 +480,17 @@ impl S3 {
         let _ = self.delete(&k);
         let _ = self.delete(&format!("{k}-fresh"));
         Ok(())
+    }
+}
+
+/// How many of the storage test's racing writes won. None, with some of them
+/// unanswered, is an error: one of those may have won. That's a bucket out
+/// of reach, not one that breaks its promise.
+fn winners(puts: Vec<Io<Result<String, ()>>>) -> Io<usize> {
+    let won = puts.iter().filter(|p| matches!(p, Ok(Ok(_)))).count();
+    match puts.into_iter().find_map(|p| p.err()) {
+        Some(x) if won == 0 => Err(x),
+        _ => Ok(won),
     }
 }
 
@@ -615,6 +626,19 @@ mod tests {
         let keys = s3.list("_combd/list/").unwrap();
         assert_eq!(keys.len(), 1005, "listing pages past 1,000 keys");
         assert_eq!(keys[0], "_combd/list/00000");
+    }
+
+    /// A race nobody is seen to win is the bucket's fault only if it
+    /// answered everyone; two winners always is.
+    #[test]
+    fn an_unanswered_race_is_not_a_lost_one() {
+        let won = || Ok(Ok("etag".to_string()));
+        let lost = || Ok(Err(()));
+        let no_answer = || Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        assert_eq!(winners(vec![won(), lost(), no_answer()]).unwrap(), 1);
+        assert_eq!(winners(vec![won(), won(), no_answer()]).unwrap(), 2);
+        assert_eq!(winners(vec![lost(), lost()]).unwrap(), 0);
+        assert!(winners(vec![lost(), no_answer()]).is_err());
     }
 
     #[test]
