@@ -174,11 +174,12 @@ fn tables(db: &Db, id: &str) -> Result<(), String> {
         return Ok(());
     }
     // A subscriber: `done`, the last it's finished with; `job`, the batch on
-    // its way (0: none), up to `upto`; `missed`, since the last it got.
+    // its way (0: none), up to `upto`; `missed`, since the last it got;
+    // `again`, it joined while that batch was on its way.
     db.hosted_write(|c| {
         c.execute_batch(
             "CREATE TABLE _combd_topic (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body TEXT NOT NULL);
-             CREATE TABLE _combd_subs (proc TEXT NOT NULL, id TEXT NOT NULL, done INTEGER NOT NULL, job INTEGER NOT NULL, upto INTEGER NOT NULL, missed INTEGER NOT NULL, PRIMARY KEY (proc, id)) WITHOUT ROWID;
+             CREATE TABLE _combd_subs (proc TEXT NOT NULL, id TEXT NOT NULL, done INTEGER NOT NULL, job INTEGER NOT NULL, upto INTEGER NOT NULL, missed INTEGER NOT NULL, again INTEGER NOT NULL, PRIMARY KEY (proc, id)) WITHOUT ROWID;
              CREATE INDEX _combd_subs_done ON _combd_subs (done);
              CREATE INDEX _combd_subs_job ON _combd_subs (job);
              CREATE TABLE _combd_sums (one INTEGER PRIMARY KEY CHECK (one = 1), n INTEGER NOT NULL, bytes INTEGER NOT NULL, last INTEGER NOT NULL, id TEXT NOT NULL);
@@ -209,7 +210,9 @@ fn join(db: &Db, proc: &str, id: &str) -> Result<bool, String> {
             return Ok(false);
         }
         // From here on: not what was published before.
-        c.execute("INSERT OR IGNORE INTO _combd_subs SELECT ?, ?, last, 0, 0, 0 FROM _combd_sums", [proc, id])?;
+        c.execute("INSERT OR IGNORE INTO _combd_subs SELECT ?, ?, last, 0, 0, 0, 0 FROM _combd_sums", [proc, id])?;
+        // It may have answered that batch with a goodbye, before this.
+        c.execute("UPDATE _combd_subs SET again = 1 WHERE proc = ? AND id = ? AND job != 0", [proc, id])?;
         Ok(true)
     })
     .map_err(sql)
@@ -231,7 +234,7 @@ fn settle_subs(db: &Db, c: &Cfg) -> Result<(), String> {
     }
     for (p, to) in &c.subs {
         if *to != To::Durable && !had.iter().any(|h| h.proc == *p) {
-            db.hosted_write(|c| c.execute("INSERT OR IGNORE INTO _combd_subs SELECT ?, '', last, 0, 0, 0 FROM _combd_sums", [p])).map_err(sql)?;
+            db.hosted_write(|c| c.execute("INSERT OR IGNORE INTO _combd_subs SELECT ?, '', last, 0, 0, 0, 0 FROM _combd_sums", [p])).map_err(sql)?;
         }
     }
     Ok(())
@@ -268,9 +271,9 @@ fn went(db: &Db, c: &Cfg, job: i64, ok: bool, leaves: bool) -> Result<(), String
     if !has(db)? || job == 0 {
         return Ok(());
     }
-    let who: Option<(String, String)> = db.hosted(|c| c.prepare_cached("SELECT proc, id FROM _combd_subs WHERE job = ?")?.query_map([job], |r| Ok((r.get(0)?, r.get(1)?)))?.next().transpose()).map_err(sql)?;
-    let Some((proc, id)) = who else { return Ok(()) };
-    if leaves && c.to(&proc) == Some(To::Durable) {
+    let who: Option<(String, String, bool)> = db.hosted(|c| c.prepare_cached("SELECT proc, id, again FROM _combd_subs WHERE job = ?")?.query_map([job], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.next().transpose()).map_err(sql)?;
+    let Some((proc, id, again)) = who else { return Ok(()) };
+    if leaves && !again && c.to(&proc) == Some(To::Durable) {
         return leave(db, &proc, &id);
     }
     if !ok {
@@ -309,7 +312,7 @@ fn beat(db: &Db, c: &Cfg, now: i64) -> Result<(), String> {
         // `None`: too many on their way; the next request looks again.
         let Some(job) = db.job_add(msg.to_string().as_bytes(), now).map_err(sql)? else { break };
         // (`done` moves past what's gone, so a failure doesn't count it twice.)
-        db.hosted_write(|c| c.prepare_cached("UPDATE _combd_subs SET job = ?, upto = ?, done = ?, missed = ? WHERE proc = ? AND id = ?")?.execute(params![job as i64, end.0, first.0 - 1, missed, p.proc, p.id])).map_err(sql)?;
+        db.hosted_write(|c| c.prepare_cached("UPDATE _combd_subs SET job = ?, upto = ?, done = ?, missed = ?, again = 0 WHERE proc = ? AND id = ?")?.execute(params![job as i64, end.0, first.0 - 1, missed, p.proc, p.id])).map_err(sql)?;
     }
     Ok(())
 }
@@ -445,6 +448,32 @@ mod tests {
             q.into_iter().for_each(|q| over(&db, &c, q, true));
         }
         assert_eq!(db.hosted(|c| c.query_row("SELECT n + bytes FROM _combd_sums", [], |r| r.get::<_, i64>(0))).unwrap(), 0, "everyone's had them all");
+    }
+
+    /// An object says goodbye to a batch, and joins again before that's read:
+    /// it stays. The next goodbye counts.
+    #[test]
+    fn a_join_isnt_undone_by_an_older_goodbye() {
+        let dir = Dir::new();
+        let (db, c) = (Db::open(&path_for(&dir.0, "a")).unwrap(), conf(2));
+        say(&db, &c, 0);
+        tx(&db, || join(&db, "room", "x"));
+        let there = || places(&db).unwrap().iter().any(|p| p.proc == "room");
+        let goodbye = || {
+            let job = places(&db).unwrap().iter().find(|p| p.proc == "room").unwrap().job;
+            tx(&db, || {
+                crate::jobs::settle(&db, &crate::jobs::done(job as u64, 200, ""), 0).unwrap();
+                went(&db, &c, job, true, true)?;
+                beat(&db, &c, 0)
+            });
+        };
+        say(&db, &c, 1);
+        tx(&db, || join(&db, "room", "x"));
+        goodbye();
+        assert!(there());
+        say(&db, &c, 1);
+        goodbye();
+        assert!(!there());
     }
 
     #[test]

@@ -279,6 +279,7 @@ fn object(req: Request) -> Response {
             assert!(req.query("crash").is_none(), "as asked");
             Response::json(200, &json!(ids))
         }
+        ("GET", "/id") => Response::json(200, &json!(combd_sdk::object_id())),
         ("POST", "/unsend") => Response::json(200, &json!(combd_sdk::unsend(req.query("id").unwrap().parse().unwrap()))),
         // `/take?as=<k>&fail=<n>`: count it, failing the first n times.
         ("POST", "/take") => {

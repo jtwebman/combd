@@ -125,6 +125,10 @@
   true` with `delay_ms`), as many as it likes, and take one back (`unsend`).
 - `examples/jobs`: background jobs that outlive a killed node.
 - `examples/aws`: messages from Amazon SQS and SNS, handed to a process.
+- An object can ask for its own id (`object_id`), and the SDK has
+  `topic::publish`, `join`, and `leave`.
+- `examples/channels`: a chat channel too big for one object, spread over
+  several, with a topic between them.
 
 ## 0.1.0 (2026-12-23)
 

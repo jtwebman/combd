@@ -2729,6 +2729,7 @@ impl<E: Engine> CellLoop<'_, E> {
             _ => match fresh(eng, &app, &code, proc, &environ) {
                 Ok(mut c) => {
                     c.host().db = Some(o.db.clone());
+                    c.host().id = name.splitn(4, '/').nth(3).unwrap_or(name).into();
                     c
                 }
                 Err(e) => {

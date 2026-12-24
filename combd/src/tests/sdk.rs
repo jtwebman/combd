@@ -492,6 +492,40 @@ fn the_chat_example() {
     assert!(Ws::open(port, "/room/tea/ws").err().unwrap().starts_with("HTTP/1.1 400"));
 }
 
+/// examples/channels: what's said in one hall is heard in all of them, in one
+/// order. A hall that empties goes, and is back with its next person.
+#[test]
+fn the_channels_example() {
+    let (port, _data) = app("examples/channels", "channels", None);
+    let recv = |s: &mut Ws| serde_json::from_str::<Value>(&s.recv_text()).unwrap();
+    let open = |hall: &str| Ws::open(port, &format!("/hall/{hall}/ws"));
+    let mut all: Vec<Ws> = ["news.1", "news.1", "news.2", "news.99"].iter().map(|h| open(h).unwrap()).collect();
+    let mut other = open("sport.1").unwrap();
+    for i in 0..4 {
+        all[i].text(&format!("from {i}"));
+        for s in &mut all {
+            let m = recv(s);
+            assert_eq!((&m["id"], &m["text"]), (&json!(i + 1), &json!(format!("from {i}"))), "{m}");
+        }
+    }
+    // Again and again: the last one out, a message on its way, someone in.
+    for i in 0..5 {
+        let mut last = all.remove(2);
+        last.text("bye");
+        drop(last);
+        all.insert(2, open("news.2").unwrap());
+        all[2].text(&format!("back {i}"));
+        for s in &mut all {
+            while recv(s)["text"] != format!("back {i}") {}
+        }
+    }
+    other.text("goal");
+    assert_eq!(recv(&mut other)["text"], "goal", "and nothing of the other channel's");
+    for bad in ["news", "news.100", "news.01", "news.x", ".1", "NEWS.1"] {
+        assert!(open(bad).err().unwrap().starts_with("HTTP/1.1 404"), "{bad}");
+    }
+}
+
 /// Bodies that aren't text, both ways, in a worker and in an object.
 #[test]
 fn bodies_can_be_any_bytes() {

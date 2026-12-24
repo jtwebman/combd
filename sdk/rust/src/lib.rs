@@ -241,6 +241,7 @@ mod host {
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn send_durable(ptr: *const u8, len: u32) -> i64;
         pub fn unsend(id: u64) -> u32;
+        pub fn object_id(ptr: *mut u8, cap: u32) -> u32;
         pub fn pg_read(ptr: *mut u8, cap: u32) -> u32;
         pub fn pg_query(handle: u64, ptr: *const u8, len: u32) -> u32;
         pub fn body_read(cap: u32) -> i32;
@@ -445,6 +446,20 @@ pub fn send_durable(msg: &Value) -> Option<u64> {
     }
 }
 
+/// This object's own id, as its callers and its route's `:id` have it.
+/// `None`: this isn't an object.
+#[cfg(target_arch = "wasm32")]
+pub fn object_id() -> Option<String> {
+    let mut b = [0u8; 256];
+    let mut n = unsafe { host::object_id(b.as_mut_ptr(), b.len() as u32) } as usize;
+    let mut id = b[..n.min(b.len())].to_vec();
+    if n > id.len() {
+        id.resize(n, 0);
+        n = unsafe { host::object_id(id.as_mut_ptr(), n as u32) } as usize;
+    }
+    (n > 0).then(|| String::from_utf8(id).unwrap_or_default())
+}
+
 /// Take back a `send_durable` that hasn't gone yet, as one with a
 /// `"delay_ms"`. `false`: too late, it has. An object's only.
 #[cfg(target_arch = "wasm32")]
@@ -474,6 +489,33 @@ pub mod queue {
     pub fn put(queue: &str, messages: &[Value]) -> Value {
         let all: Vec<Value> = messages.iter().map(|m| json!({ "body": m })).collect();
         json!({ "to": queue, "method": "POST", "path": "/", "body": json!({ "messages": all }).to_string() })
+    }
+}
+
+/// Topics (`module = "combd:topic"`): messages for `call`, `task::call`,
+/// `send`, or `send_durable`. `id` is the channel.
+pub mod topic {
+    use serde_json::{json, Value};
+
+    /// Say these to everyone who has joined.
+    pub fn publish(topic: &str, id: &str, messages: &[Value]) -> Value {
+        let mut m = crate::queue::put(topic, messages);
+        m["id"] = id.into();
+        m
+    }
+
+    /// Have object `object` of process `process` get what's published from
+    /// now on, as `TOPIC` requests. (Its own: `object_id`.)
+    pub fn join(topic: &str, id: &str, process: &str, object: &str) -> Value {
+        subscriber("PUT", topic, id, process, object)
+    }
+
+    pub fn leave(topic: &str, id: &str, process: &str, object: &str) -> Value {
+        subscriber("DELETE", topic, id, process, object)
+    }
+
+    fn subscriber(method: &str, topic: &str, id: &str, process: &str, object: &str) -> Value {
+        json!({ "to": topic, "id": id, "method": method, "path": "/subscribers", "body": json!({ "to": process, "id": object }).to_string() })
     }
 }
 

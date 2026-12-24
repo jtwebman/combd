@@ -104,6 +104,16 @@ fn an_object_has_many_timers() {
     assert_eq!(kv(port, "b"), json!([]));
 }
 
+#[test]
+fn an_object_knows_its_id() {
+    let (port, _keep) = node();
+    let long = "x".repeat(300);
+    for id in ["a", "b.7", &long] {
+        let (status, r) = post(port, "/call", json!({ "to": "object", "id": id, "method": "GET", "path": "/id" }));
+        assert_eq!((status, r["body"].as_str()), (200, Some(&json!(id).to_string()[..])));
+    }
+}
+
 fn ask(port: u16, req: &str) -> String {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

@@ -21,6 +21,8 @@ pub struct HostState {
     pub out: Vec<u8>,
     /// A Durable Object's storage. Cells without it get an error from `sql`.
     pub db: Option<Arc<Mutex<Db>>>,
+    /// Its id, as its callers write it (`object_id`).
+    pub id: String,
     /// The answer to the last `sql` call, until `sql_read` takes it.
     pub sql_out: Vec<u8>,
     /// The cell changed its alarm in this request.
@@ -385,6 +387,15 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             }
             let msg = mem.read(arg(0)? as u32, len as u32).ok_or("send_durable: bad pointer")?;
             st.send_durable(&msg)?.unwrap_or(0)
+        }
+        // `object_id(ptr, cap)`: this object's own id, cut to `cap` bytes.
+        // Its whole length; 0: not an object.
+        ("combd", "object_id") => {
+            let n = st.id.len().min(arg(1)? as u32 as usize);
+            if !mem.write(arg(0)? as u32, &st.id.as_bytes()[..n]) {
+                return Err("object_id: bad pointer".into());
+            }
+            st.id.len() as u64
         }
         // `unsend(id)`: take back one that hasn't gone yet. 1: it never will;
         // 0: too late.

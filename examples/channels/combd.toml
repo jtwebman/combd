@@ -1,0 +1,18 @@
+# A chat channel too big for one object: its people are spread over halls.
+[app]
+name = "channels"
+domains = ["channels.localhost"]
+
+[modules.channels]
+engine = "interpreted"
+
+# A hall holds some of a channel's WebSockets. Its id is <channel>.<number>.
+[durable.hall]
+module = "channels"
+routes = ["/hall/:id/ws"]
+
+# One of these per channel: what's said in one hall goes to all of them.
+[durable.channel]
+module = "combd:topic"
+subscribers = ["hall"]
+callers = ["hall"]

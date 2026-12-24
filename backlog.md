@@ -51,7 +51,7 @@ its own.
 6. **CPU trial.** Run AAC, FLAC, and image resizing in the compiled tier against native. The result decides whether codecs run in cells or in a sidecar (10).
    - **CPU workers.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/processes.md`). The trial measures what the yield checks cost in compiled code, and so whether they're worth removing here.
    - Then, if it pays: nodes set aside for CPU workers, so encoding never shares a machine with live traffic.
-7. **Durable jobs.** The durable send is done on the branch `0.2` (`combd/src/jobs.rs`, `spec/Jobs.tla`). So are queues and cron (`docs/src/queues.md`). Several timers per object are messages to itself. Still to do: a queue split by key when one object is too slow (the job example is `examples/jobs`). It is: saved with the object's writes, retried until the target answers 2xx, to an object or an HTTP worker. `call` stays the one that waits; there is no durable call. For an answer later, the receiver sends a message back: each message says who sent it and carries an ID. A receiving object skips repeats by itself, and the sender is told if a message is given up on. Several timers per object, at-least-once sends with idempotency keys, fan-out with backpressure, retries, and dead letters. Spec and simulator first, then the job-processing example with kill tests.
+7. **Durable jobs.** The durable send is done on the branch `0.2` (`combd/src/jobs.rs`, `spec/Jobs.tla`). So are queues and cron (`docs/src/queues.md`). Several timers per object are messages to itself. Left until it's measured: a queue split by key when one object is too slow (the job example is `examples/jobs`). It is: saved with the object's writes, retried until the target answers 2xx, to an object or an HTTP worker. `call` stays the one that waits; there is no durable call. For an answer later, the receiver sends a message back: each message says who sent it and carries an ID. A receiving object skips repeats by itself, and the sender is told if a message is given up on. Several timers per object, at-least-once sends with idempotency keys, fan-out with backpressure, retries, and dead letters. Spec and simulator first, then the job-processing example with kill tests.
    - **Queues**, in the shape Cloudflare and workerd use, so it's familiar: a consumer gets a batch, and each message is acknowledged or retried (with a delay) on its own. The settings keep their names: `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue` (another queue). Each queue is a durable object, split by key when busy, and it works across the fleet.
    - **Cron:** a schedule in the manifest, run once per time across the fleet, never overlapping itself; after downtime, one missed run, not all of them. Built on alarms.
    - **A shared SQL database**, like D1: done on the branch `0.2` (`combd/src/db.rs`, `docs/src/sql.md`), on a durable object combd ships (`combd/src/builtin.rs`: a kind is one entry in a list, for cron and queues too). Left out: reads from copies on other nodes, and trying a deploy's migrations on a copy of the real database.
@@ -62,7 +62,7 @@ its own.
    - **Save first (only where needed):** combd topics, several subscribers for one message, and brokers that can't redeliver. The source commits the message, then delivers it with durable sends (7).
    - **Who gets the messages:** the manifest can point a source at one process, like the `api` worker, with no subscribing code; or objects subscribe while running. Deliveries to a worker run in parallel up to a limit, or in order by key.
    - **The contract:** connect, receive, acknowledge, resume, and whether the broker can redeliver.
-   - **Always-on:** the fleet keeps the object running with no request needed. Any object can ask for this. Push sources don't need it.
+   - **Always-on:** the fleet keeps a source running with no request needed. An app's own object needs nothing new for it: a schedule (`cron`) starts it, and its alarm keeps it going, on another node too.
    - **Built in:** combd topics (a queue per subscriber, no outside service), Redis (`SUBSCRIBE` and Streams), and Postgres (`LISTEN`/`NOTIFY`, plus an outbox table example). The node holds the connection for the object, from the pool, counted in `max`.
    - **Write your own, pull:** the source calls the broker over outbound HTTP (2) with long polling. Example: Amazon SQS, done (`examples/aws`), and simpler: a schedule is already once in the fleet, so no source object is needed.
    - **Write your own, push:** the broker calls a combd URL (4), which goes to the source object. It checks the signature, calls the worker, and answers 200 only if the worker did. Example: Amazon SNS, with only listed topics accepted, subscriptions confirmed automatically, and the certificate fetched only from Amazon's hosts. Done (`examples/aws`).
@@ -71,7 +71,7 @@ its own.
    - **combd's own topics** are done on the branch `0.2` (`combd/src/topic.rs`, `docs/src/topics.md`).
    - **Later, not 0.2:** Google Pub/Sub (fits as is); RabbitMQ, Kafka, NATS, and MQTT, which need raw TCP from a cell and their own security design. Check the contract on paper against RabbitMQ now.
    - Caps on subscribers, message size, calls in flight, and stored backlog; at a cap, the source stops pulling. The simulator covers moves, crashes, and duplicates.
-9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8.
+9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8. Done on the branch `0.2` (`examples/channels`).
 10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, telling a sidecar which app asks, and a private CA. What 2 left for later goes for these too.
 11. **Environments.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/apps.md`). Left for later: a scope for every environment of one app (`acme/shop@*`), environments with `serve-apps`, and a list of an app's environments from the admin API.
 
@@ -94,6 +94,8 @@ its own.
   telemetry")
 
 **Security**
+- An object's id in a `call` has no limit but the message's 1 MB. Cap it, as a
+  route's is by its request's head.
 - Per-node bucket credentials, so one compromised node isn't the fleet.
 - combd's own syscall filter refusing `execve` once it has started.
 - Builders isolated from any credential a build could reach.

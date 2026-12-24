@@ -24,12 +24,12 @@ orders. Each is an object of its own, so channels don't slow each other.
 
 ## Publishing
 
-`POST /` with 1 to 100 messages, in the shape a queue takes. `queue::put` makes
-it; the topic also needs the `id`:
+`POST /` with 1 to 100 messages, in the shape a queue takes:
 
 ```rust
-let mut msg = combd_sdk::queue::put("news", &[json!({ "goal": "home" })]);
-msg["id"] = "match-7".into();
+use combd_sdk::topic;
+
+let msg = topic::publish("news", "match-7", &[json!({ "goal": "home" })]);
 combd_sdk::call(&msg);           // or send, or send_durable
 ```
 
@@ -40,11 +40,9 @@ An object joins a channel, or leaves it, with a `PUT` or `DELETE` to
 once.
 
 ```rust
-combd_sdk::call(&json!({
-    "to": "news", "id": "match-7",
-    "method": "PUT", "path": "/subscribers",
-    "body": json!({ "to": "room", "id": "42" }).to_string(),
-}));
+let me = combd_sdk::object_id().unwrap();
+combd_sdk::call(&topic::join("news", "match-7", "room", &me));
+combd_sdk::call(&topic::leave("news", "match-7", "room", &me));
 ```
 
 `GET /` answers who's there, how far each has got, and how many messages are
@@ -68,7 +66,8 @@ send:
 - **`missed` is how many it will never get**, before these: a batch it failed too
   often, or messages that went because it was too far behind (a channel keeps
   10,000, or 64 MB). If it isn't 0, read the current state from where it lives.
-- An object that answers `{"unsubscribe": true}` leaves.
+- An object that answers `{"unsubscribe": true}` leaves, unless it has joined
+  again since it got them.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -80,3 +79,6 @@ send:
 With `keep = false` a message goes straight to whoever has joined, with no wait
 for the disk, and is lost if they can't take it just then. It suits cursors and
 typing marks, not orders.
+
+[`examples/channels`](https://github.com/jtwebman/combd/tree/main/examples/channels)
+spreads one busy chat channel over several objects, with a topic between them.

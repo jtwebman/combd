@@ -382,6 +382,8 @@ cell!(handle);
 A `ws` process gets the same events, with its one socket.
 [`examples/chat`](https://github.com/jtwebman/combd/tree/main/examples/chat)
 is a chat with a page, one object per room.
+[`examples/channels`](https://github.com/jtwebman/combd/tree/main/examples/channels)
+is for a channel too big for one object.
 
 ## Not in the SDK yet
 
