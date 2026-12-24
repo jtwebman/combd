@@ -46,6 +46,7 @@ const IMPORTS: &[(&str, &str, usize)] = &[
     ("combd", "counter_incr", 0),
     ("combd", "sql", 2),
     ("combd", "sql_read", 1),
+    ("combd", "builtin", 4),
     ("combd", "now_ms", 0),
     ("combd", "alarm_set", 1),
     ("combd", "alarm_get", 0),

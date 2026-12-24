@@ -95,6 +95,9 @@ pub struct Proc {
     /// The hosts it may reach over HTTP. The node's to check: the cells
     /// aren't told (`line.rs`).
     pub fetch: Vec<crate::fetch::Rule>,
+    /// An object combd ships (`builtin.rs`), and its config's revision. The
+    /// node's too.
+    pub builtin: Option<u32>,
 }
 
 /// How an idle session sleeps (`hibernate`): the host keeps what its cell
@@ -309,7 +312,7 @@ impl App {
 
     /// One program, the old routes.
     pub fn single(wasm: &[u8], max_concurrent: usize) -> App {
-        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), cpu: None, callers: vec![], owns: vec![], fetch: vec![] };
+        let proc = Proc { name: "main".into(), retired: false, tenant: 0, prog: 0, durable: false, socket: false, fresh: false, stream_max: 0, hibernate: Duration::ZERO, sleep: Sleep::Off, wake_on_close: true, state_max: 0, mailbox: usize::MAX, batch: 100, spread: None, nearest: true, pin: None, memory_pages: None, engine: crate::engine::Kind::Interpreted, max_concurrent, timeout: Duration::from_secs(30), cpu: None, callers: vec![], owns: vec![], fetch: vec![], builtin: None };
         let tenant = Tenant { org: String::new(), app: "main".into(), domains: vec![], environ: Arc::default(), pools: vec![], statics: None };
         let prog = Prog { wasm: wasm.into(), kind: None, what: "the module".into() };
         App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router { headers: exports(wasm, HEADERS), ..Router::legacy() }, by_hash: HashMap::new(), gone: vec![] }
@@ -395,12 +398,20 @@ impl App {
         for a in apps {
             let t = find(&tenants, a.org, a.app).unwrap();
             let key = tenants[t].key();
-            let user: Vec<(&String, &crate::manifest::Process)> = a.resolved.processes.iter().filter(|(_, p)| !p.kind.starts_with("combd:")).collect();
+            let user: Vec<(&String, &crate::manifest::Process)> = a.resolved.processes.iter().filter(|(_, p)| p.ty() != "pool").collect();
             let first = procs.len();
             let index = |n: &str| user.iter().position(|(name, _)| *name == n).map(|i| first + i);
             for (name, p) in &user {
-                let path = crate::manifest::module_path(a.dir, &p.kind);
-                let wasm = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let (wasm, builtin) = match crate::builtin::find(&p.kind) {
+                    Some(k) => {
+                        let (config, rev) = (k.config)(a.dir, name, p).map_err(|e| format!("{key}/{name}: {e}"))?;
+                        (crate::builtin::module(k, &config).map_err(|e| format!("{key}/{name}: {e}"))?, Some(rev))
+                    }
+                    None => {
+                        let path = crate::manifest::module_path(a.dir, &p.kind);
+                        (std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?, None)
+                    }
+                };
                 let hash: [u8; 32] = {
                     use sha2::Digest;
                     sha2::Sha256::digest(&wasm).into()
@@ -456,6 +467,7 @@ impl App {
                     timeout: Duration::from_millis(n("timeout_ms")),
                     callers: p.callers.iter().filter_map(|c| index(c)).collect(),
                     fetch: p.fetch.clone(),
+                    builtin,
                     owns: a.resolved.pools.iter().filter(|(_, pool)| pool.owners.contains(name)).map(|(n, _)| n.clone()).collect(),
                 });
                 for r in &p.routes {
@@ -470,7 +482,7 @@ impl App {
         // Routes: every live process's, from its manifest.
         let mut targets = vec![];
         for (t, a) in apps.iter().map(|a| (find(&tenants, a.org, a.app).unwrap(), a)) {
-            for (name, p) in a.resolved.processes.iter().filter(|(_, p)| !p.kind.starts_with("combd:")) {
+            for (name, p) in a.resolved.processes.iter().filter(|(_, p)| p.ty() != "pool") {
                 let i = procs.iter().position(|x| x.tenant == t && !x.retired && &x.name == name).unwrap();
                 let (durable, stream_max) = (procs[i].durable, procs[i].stream_max);
                 let way = Way {

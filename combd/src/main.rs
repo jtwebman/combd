@@ -18,6 +18,7 @@ mod both;
 mod build;
 #[cfg(feature = "aot-lite")]
 mod builds;
+mod builtin;
 mod aot_gen;
 mod app;
 mod catalog;
@@ -1497,6 +1498,7 @@ fn main_with(args: &[&str]) {
 
 #[cfg(test)]
 mod tests {
+    pub mod builtin;
     mod events;
     mod cpu;
     mod edge;

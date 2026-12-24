@@ -3643,6 +3643,10 @@ impl Loop<'_> {
         if !path.starts_with('/') || path.contains(char::is_whitespace) {
             return Err("path: want /..., with no spaces".into());
         }
+        if proc.builtin.is_some() && !v["id"].is_null() {
+            return Err(format!("{target} is one object: leave out \"id\""));
+        }
+        let path = proc.builtin.map_or(path.to_string(), |rev| crate::builtin::path(rev, path));
         let bytes = v["body_b64"].as_str().map(|b| crate::ws::unbase64(b).ok_or("body_b64: not base64")).transpose()?;
         let body = bytes.as_deref().unwrap_or(v["body"].as_str().unwrap_or("").as_bytes());
         let line = |kind: &str| CellReq::with_head(format!("{kind} {method} {path}"), head, body);
@@ -3705,7 +3709,7 @@ impl Loop<'_> {
                 (None, _) => self.run_obj(origin, name, line("do")),
             }
         } else if proc.durable {
-            let id = v["id"].as_str().filter(|id| !id.is_empty() && !id.contains('/')).ok_or(format!("{target} is durable: name the object, \"id\""))?;
+            let id = proc.builtin.map(|_| crate::builtin::ID).or(v["id"].as_str().filter(|id| !id.is_empty() && !id.contains('/'))).ok_or(format!("{target} is durable: name the object, \"id\""))?;
             let name = self.app.object_name(t, id);
             if name.len() > MAX_NAME {
                 return Err("id: too long".into());
@@ -3827,6 +3831,11 @@ impl Loop<'_> {
         if session_sock(&name).is_some() && self.app.proc_of(&name).is_some_and(|p| p.socket) {
             let origin = self.tok(origin);
             return self.down(Down::Run { origin, name, req, new: false });
+        }
+        // From a node with a newer version of the app, for a process this one
+        // hasn't heard of yet: not a 404, it will be here in a moment.
+        if matches!(origin, Origin::Wire(..)) && self.app.object_proc(&name).is_none() {
+            return drop(self.deliver(origin, Reply::new(503, "{\"error\":\"retry\"}")));
         }
         // A full mailbox refuses what's new: not what the host itself owes
         // the object (alarms, beats, closes). The cells, who hold the
