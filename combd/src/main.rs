@@ -1159,7 +1159,7 @@ fn main_with(args: &[&str]) {
             let seed: u64 = rest.first().and_then(|v| v.parse().ok()).unwrap_or(0);
             let t = Instant::now();
             let st = fuzz_ipc::run(n.parse().unwrap(), seed, &wasm(), rest.get(1) == Some(&"fleet"));
-            println!("fuzz-ipc seed {seed}: {} messages ({} answers) in {:.1} s, the node's check {:?} at worst", st.sent, st.answered, t.elapsed().as_secs_f64(), st.slowest);
+            println!("fuzz-ipc seed {seed}: {} messages ({} answers, {} for streams) in {:.1} s, the node's check {:?} at worst", st.sent, st.answered, st.streamed, t.elapsed().as_secs_f64(), st.slowest);
             for p in st.problems.iter().take(30) {
                 println!("fuzz-ipc PROBLEM {p}");
             }
@@ -2227,6 +2227,42 @@ mod tests {
         assert_eq!(got, [200, 200, 503, 503], "two wait their turn, two are refused");
         assert_eq!(stat(port, "mailbox_refused") - refused.get(), 2);
         assert_eq!(http(port, "GET", &format!("/do/{o}/count"), "").0, 200, "and it takes requests again");
+    }
+
+    /// A socket's message its object can't take closes that socket (1013, try
+    /// again later), so its client knows. (It was dropped, and the socket
+    /// stayed open.) What was taken before it still runs, and the object's
+    /// other sockets stay.
+    #[test]
+    fn a_message_that_cant_be_taken_closes_its_socket() {
+        let dir = store::tempdir::Dir::new();
+        let (port, _, _) = server_app(interp::Interp { max_pages: 16384 }, cfg(&dir.0, 1), |_| {
+            let mut a = app::App::single(&wasm(), 4);
+            a.procs.iter_mut().for_each(|p| p.mailbox = 2);
+            a
+        });
+        let mut quiet = Ws::open(port, "/do/r/ws").unwrap();
+        let mut w = Ws::open(port, "/do/r/ws").unwrap();
+        let c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let busy = Sent::on(c, port, "localhost", "POST", "/do/r/busy", "2000");
+        has_read(port);
+        for m in ["one", "two", "three", "four"] {
+            w.text(m);
+        }
+        has_read(port);
+        assert!(!busy.answered(), "it was done before the messages came");
+        // (Its own two messages come back to it only if it's still there.)
+        assert_eq!(w.recv(), (8, 1013u16.to_be_bytes().to_vec()));
+        let (code, body) = busy.answer();
+        assert_eq!(code, 200, "{body}");
+        // (Until these two have run, its queue is still full.)
+        let mut heard = vec![quiet.recv_text(), quiet.recv_text()];
+        quiet.text("last");
+        while !heard.last().is_some_and(|m: &String| m.contains("\"last\"")) {
+            heard.push(quiet.recv_text());
+        }
+        let said = |t: &str| heard.iter().any(|m| m.contains(&format!("\"{t}\"")));
+        assert_eq!(["one", "two", "three", "four"].map(said), [true, true, false, false], "{heard:?}");
     }
 
     /// Requests waiting on a busy object run as one batch (`handle_batch`):
@@ -3943,11 +3979,22 @@ mod tests {
         let mut back = false;
         for i in 0..40 {
             y.text(&format!("after {i}"));
-            if let Some((1, m)) = y.recv_within(3000) {
-                if String::from_utf8_lossy(&m).contains("after") {
+            match y.recv_within(3000) {
+                Some((1, m)) if String::from_utf8_lossy(&m).contains("after") => {
                     back = true;
                     break;
                 }
+                // Said while nobody owned the room: it's told so, and comes back.
+                Some((8, code)) => {
+                    assert_eq!(code, 1013u16.to_be_bytes());
+                    y = loop {
+                        if let Ok(y) = Ws::open(b, "/do/fws/ws") {
+                            break y;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    };
+                }
+                _ => {}
             }
         }
         assert!(back, "node 1 never took the room over");

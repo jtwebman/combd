@@ -35,6 +35,9 @@ pub const TOO_SLOW: u16 = 1008;
 /// Its session's state is gone: the cells' process died (1012, service
 /// restart: connect again).
 pub const RESTART: u16 = 1012;
+/// Its object couldn't take a message, or didn't answer it (1013, try again
+/// later).
+pub const LATER: u16 = 1013;
 
 /// Joins fragments across reads, up to `max` bytes a message.
 pub struct Decoder {

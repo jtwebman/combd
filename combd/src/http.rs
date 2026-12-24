@@ -2460,6 +2460,15 @@ impl Loop<'_> {
                 if !open {
                     // An event is done: read on if we'd paused.
                     w.inflight = w.inflight.saturating_sub(1);
+                    // Or its object couldn't take it, or didn't answer: the
+                    // client must know. Not sent again from here: it may have
+                    // run, and those behind it would go first.
+                    if matches!(reply.status, 503 | 504) && w.open && !w.gone {
+                        c.wbuf.extend_from_slice(&crate::ws::close(crate::ws::LATER));
+                        c.close_after = true;
+                        self.drop_socket(who, crate::ws::LATER);
+                        return self.settle(who.0);
+                    }
                     return self.ws_read(who.0);
                 }
                 if reply.status == 101 && !w.gone {

@@ -21,9 +21,6 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
   - A second node with the same id can start: `node_id_free` takes one window
     with no reply (a third of a lease) as "the id is free". `deploys_reach_every_node`
     can fail on a busy machine because of it, and is left strict.
-  - A WebSocket message can vanish: if the object's owner refuses it or
-    answers late, it's dropped and the socket stays open, so the sender never
-    knows (read in `http.rs`, not yet shown).
   - The limits on a statement (100 ms) and on a request's host time (1 s) are
     wall time, so a busy machine can stop a request that did little.
     `a_big_wal_is_checkpointed_once` may fail there for this reason.
@@ -46,7 +43,7 @@ its own.
   The full `check.sh` runs them, for a release; `check.sh quick`, on every
   push, doesn't.
 
-1. **Bytes and streams inside combd.** Bodies are text today, from the edge to the cell. Outbound calls and uploads both need this. Old modules keep working.
+1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Left for later: an event module (`cell_async!`) can't stream yet.
 2. **Outbound HTTP.** The node makes the call and the cell sleeps, as with Postgres. The manifest lists allowed hosts; private, loopback, and metadata addresses are refused after DNS and on every redirect. Caps on time, size, concurrency, and rate. `fetch` in the SDK.
    - **Many requests in one cell, in the SDK.** HTTP workers can already do this (event cells: one instance, 32 requests by default, each yielding while it waits), but only through the low-level calls. Wrap it as `async` handlers, with `fetch`, Postgres, Redis, timers, and `call` all awaitable.
    - **`*` in the allow list** lets an app call any host on the internet, for apps that shouldn't be locked down (`*.example.com` works too). Private addresses and cloud metadata stay closed under `*`: those are the machine's and its neighbors', not the internet. An app that needs one names it, as `10.0.0.5` or `10.0.0.0/8`, and the node's owner has to allow it.

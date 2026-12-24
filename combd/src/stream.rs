@@ -125,6 +125,7 @@ impl Rx {
     }
 
     /// Bytes held now, for the memory guard.
+    #[cfg(test)]
     pub fn held(&self) -> usize {
         self.held.len()
     }

@@ -92,7 +92,7 @@ cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a
 ./target/release/combd fuzz-host 1000 | tee "$out" | grep -q "no problems" || { cat "$out"; echo "check: fuzz-host found a problem"; exit 1; }
 # The line from the node's side: a hostile cells' process, on a node alone
 # and in a fleet (with the bucket). Its log is the node's, and long.
-for run in "1" "2" ${COMBD_S3:+"1 fleet" "2 fleet"}; do
+for run in "1" "2" "3" ${COMBD_S3:+"1 fleet" "2 fleet"}; do
     ./target/release/combd fuzz-ipc 20000 $run 2>/dev/null | tee "$out" | grep -q "no problems" || { cat "$out"; echo "check: fuzz-ipc found a problem"; exit 1; }
 done
 echo "check: ok"

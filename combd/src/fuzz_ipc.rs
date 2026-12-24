@@ -10,7 +10,8 @@
 //! - each loop keeps reading its line,
 //! - and last, bytes that don't decode close only the line they came on
 //!   (a real node's cells are stopped then, and start again), and the node
-//!   goes on.
+//!   goes on. So does a word a stream's state doesn't allow (seeds 3, 7, 11,
+//!   ..., which have a route whose bodies are streams).
 //!
 //! What a cordon may name (its own tenants' objects, sockets, and
 //! handles) is checked once there's more than one (plan.md, step 5).
@@ -23,6 +24,7 @@ use crate::host::WsOut;
 use crate::http::{self, Origin};
 use crate::line::{Asked, CallTo, DbAsk, Down, Up};
 use crate::sim::Rng;
+use crate::stream::End;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -46,11 +48,67 @@ struct Seen {
     /// The fleet core's requests (`Origin::Fleet`), which `Ran` answers.
     reqs: Vec<u64>,
     procs: Vec<usize>,
+    /// The process whose bodies are streams, if there's one.
+    streams: Option<usize>,
+    /// The streams under way: the line each is on, and its token.
+    flows: Vec<(usize, u64, Flow)>,
+}
+
+/// A stream as its cell has it: what of its body came and isn't read, and
+/// what of its answer went and isn't taken.
+#[derive(Default, Clone)]
+struct Flow {
+    unread: usize,
+    started: bool,
+    out: usize,
+}
+
+/// The next word on some stream of line `k`: any its state allows (one it doesn't
+/// closes the line, as it should: see the end of `run`). `None`: there's
+/// none, or nothing to say.
+fn flow_up(r: &mut Rng, seen: &mut Seen, k: usize) -> Option<Up> {
+    if r.chance(0.1) {
+        // A stream there never was, or that's over.
+        let token = 1 << 60 | num(r);
+        return Some(Up::AnswerBytes { token, bytes: bytes(r) });
+    }
+    let mine: Vec<usize> = (0..seen.flows.len()).rev().filter(|&i| seen.flows[i].0 == k).take(8).collect();
+    let i = *mine.get(r.below(mine.len().max(1) as u64) as usize)?;
+    let (_, token, f) = &mut seen.flows[i];
+    let token = *token;
+    match r.below(8) {
+        0..=2 if f.unread > 0 => {
+            let n = 1 + r.below(f.unread as u64) as usize;
+            f.unread -= n;
+            Some(Up::BodyMore { token, n })
+        }
+        3 if !f.started => {
+            f.started = true;
+            Some(Up::AnswerStart { token, reply: Reply { body: vec![], ..reply(r) } })
+        }
+        4..=6 if f.started => {
+            let mut bytes = bytes(r);
+            bytes.truncate(crate::stream::WINDOW - f.out);
+            f.out += bytes.len();
+            Some(Up::AnswerBytes { token, bytes })
+        }
+        7 if f.started => {
+            seen.flows.remove(i);
+            Some(Up::AnswerEnd { token, end: if r.chance(0.7) { End::Whole } else { End::Cut } })
+        }
+        // Or it answers whole, whatever has come.
+        7 if r.chance(0.2) => {
+            seen.flows.remove(i);
+            Some(Up::Answer { token, reply: reply(r) })
+        }
+        _ => None,
+    }
 }
 
 pub struct Stats {
     pub sent: u64,
     pub answered: u64,
+    pub streamed: u64,
     pub slowest: Duration,
     pub problems: Vec<String>,
 }
@@ -66,7 +124,7 @@ fn read_frame(s: &mut UnixStream) -> Option<Vec<u8>> {
     Some(b)
 }
 
-fn learn(seen: &Mutex<Seen>, m: &Down) {
+fn learn(seen: &Mutex<Seen>, k: usize, m: &Down) {
     let mut g = seen.lock().unwrap();
     let s = &mut *g;
     let mut name = |n: &String| {
@@ -87,6 +145,11 @@ fn learn(seen: &Mutex<Seen>, m: &Down) {
             s.procs.push(*proc);
             if let Origin::Token(t) = origin {
                 s.tokens.push(*t);
+                if s.streams == Some(*proc) {
+                    s.flows.push((k, *t, Flow::default()));
+                    let over = s.flows.len().saturating_sub(200);
+                    s.flows.drain(..over);
+                }
             }
         }
         Down::Session { name: n, sock, proc } => {
@@ -105,6 +168,16 @@ fn learn(seen: &Mutex<Seen>, m: &Down) {
             s.acts.push(*act);
         }
         Down::Drop { name: n } => name(n),
+        Down::Body { token, bytes } => {
+            if let Some((.., f)) = s.flows.iter_mut().find(|f| (f.0, f.1) == (k, *token)) {
+                f.unread += bytes.len();
+            }
+        }
+        Down::AnswerMore { token, n } => {
+            if let Some((.., f)) = s.flows.iter_mut().find(|f| (f.0, f.1) == (k, *token)) {
+                f.out = f.out.saturating_sub(*n);
+            }
+        }
         _ => {}
     }
     for v in [&mut s.tokens, &mut s.socks, &mut s.acts, &mut s.reqs] {
@@ -237,6 +310,32 @@ fn ask(port: u16, method: &str, path: &str, wait: Duration) -> (u16, Duration) {
     (out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0), t.elapsed())
 }
 
+/// A client of a streaming route: its body in chunks, some of them broken or
+/// never finished; it takes what comes of the answer, or leaves.
+fn streamed(port: u16, i: u64) {
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
+    let mut r = Rng::new(i);
+    let _ = write!(s, "POST /up/{i} HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
+    for _ in 0..r.below(6) {
+        let b = bytes(&mut r);
+        let says = if r.chance(0.9) { b.len() } else { num(&mut r) as usize };
+        if b.is_empty() || write!(s, "{says:x}\r\n").and_then(|()| s.write_all(&b)).and_then(|()| s.write_all(b"\r\n")).is_err() {
+            break;
+        }
+    }
+    if r.chance(0.7) {
+        let _ = s.write_all(b"0\r\n\r\n");
+    }
+    let mut b = vec![0; 64 << 10];
+    for _ in 0..r.below(8) {
+        if !matches!(s.read(&mut b), Ok(n) if n > 0) {
+            break;
+        }
+    }
+}
+
 /// `fleet`: a node in a fleet of one, on the bucket `COMBD_S3` names, so
 /// what only a fleet's cells say reaches what handles it.
 pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
@@ -245,7 +344,7 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
         PANICS.lock().unwrap().push(format!("{p}"));
         default_hook(p);
     }));
-    let mut st = Stats { sent: 0, answered: 0, slowest: Duration::ZERO, problems: vec![] };
+    let mut st = Stats { sent: 0, answered: 0, streamed: 0, slowest: Duration::ZERO, problems: vec![] };
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let data = std::env::temp_dir().join(format!("combd-fuzz-ipc-{}-{seed}", std::process::id()));
     let threads = 2;
@@ -293,17 +392,19 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
         ours.push(b);
     }
     // Even seeds: no app yet, as a fleet node before its first deploy.
-    let app = if seed % 2 == 0 { App::empty() } else { App::single(wasm, 4) };
+    // And every other odd one has a route whose bodies are streams.
+    let streams = seed % 4 == 3;
+    let app = if seed % 2 == 0 { App::empty() } else { if streams { App::streaming(wasm, 8 << 20) } else { App::single(wasm, 4) } };
     std::thread::spawn(move || http::serve_linked(&http::Live::new(app), port, cfg, None, node_ends));
-    let seen = Arc::new(Mutex::new(Seen::default()));
+    let seen = Arc::new(Mutex::new(Seen { streams: streams.then_some(1), ..Seen::default() }));
     // Each line, once the node has closed it.
     let closed: Vec<Arc<AtomicBool>> = (0..threads).map(|_| Arc::default()).collect();
-    for (s, closed) in ours.iter().zip(&closed) {
+    for (k, (s, closed)) in ours.iter().zip(&closed).enumerate() {
         let (mut s, seen, closed) = (s.try_clone().unwrap(), seen.clone(), closed.clone());
         std::thread::spawn(move || {
             while let Some(b) = read_frame(&mut s) {
                 if let Some(m) = Down::decode(&b) {
-                    learn(&seen, &m);
+                    learn(&seen, k, &m);
                 }
             }
             closed.store(true, Relaxed);
@@ -333,6 +434,8 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
                     *s = (*s).max(if code == 200 { took } else { Duration::MAX });
                     drop(s);
                     std::thread::sleep(Duration::from_millis(20));
+                } else if k == 1 && streams {
+                    streamed(port, i);
                 } else {
                     ask(port, "POST", &format!("/do/o{}/incr", i % 7), Duration::from_millis(300));
                 }
@@ -343,7 +446,9 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     let mut b = vec![];
     for i in 0..n {
         let k = r.below(threads as u64) as usize;
-        let m = up(&mut r, &seen.lock().unwrap());
+        let word = if streams && r.chance(0.6) { flow_up(&mut r, &mut seen.lock().unwrap(), k) } else { None };
+        st.streamed += word.is_some() as u64;
+        let m = word.unwrap_or_else(|| up(&mut r, &seen.lock().unwrap()));
         b.clear();
         m.encode(&mut b);
         let s = &mut ours[k];
@@ -375,6 +480,26 @@ pub fn run(n: u64, seed: u64, wasm: &[u8], fleet: bool) -> Stats {
     let shut: Vec<bool> = closed.iter().map(|c| c.load(Relaxed)).collect();
     if shut.first() != Some(&true) || shut[1..].contains(&true) {
         st.problems.push(format!("seed {seed}: after junk on line 0, the lines closed are {shut:?}"));
+    }
+    // And a word on a stream that its state doesn't allow (here, room for
+    // bytes it was never sent) closes the line it came on.
+    if streams {
+        let t = Instant::now();
+        while !closed[1].load(Relaxed) && t.elapsed() < PATIENCE {
+            let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) else { continue };
+            seen.lock().unwrap().flows.clear();
+            let _ = write!(c, "POST /up/last HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n");
+            std::thread::sleep(Duration::from_millis(100));
+            for &(_, token, _) in seen.lock().unwrap().flows.iter().filter(|f| f.0 == 1) {
+                b.clear();
+                Up::BodyMore { token, n: usize::MAX }.encode(&mut b);
+                let _ = ours[1].write_all(&(b.len() as u32).to_le_bytes()).and_then(|()| ours[1].write_all(&b));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !closed[1].load(Relaxed) {
+            st.problems.push(format!("seed {seed}: a stream's rules were broken, and line 1 stayed open"));
+        }
     }
     stop.store(true, Relaxed);
     let up = (0..20).any(|_| ask(port, "GET", "/_combd/ping", SLOW).0 == 200);

@@ -24,6 +24,9 @@
 - WebSockets in `combd-sdk` (`ws`): open, text, binary, and close as typed
   events; accept or refuse; send, close, list, and broadcast, to all or all
   but one. And `tick_every`. `examples/chat` is a chat, one object per room.
+- Fixed: a WebSocket message its object couldn't take (a full queue, a move
+  between nodes) was dropped, and nobody was told. The socket closes with
+  1013 now, "try again later".
 - Fixed: a plain `send` from an event module said it was queued and was
   dropped, and after 16 MB of them every one was refused. And a crash in one
   logs its reason and what it printed, as other modules' crashes do.

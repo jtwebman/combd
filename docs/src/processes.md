@@ -177,6 +177,12 @@ once its writes are safe. The object's sockets are kept in its storage.
 When it goes quiet and leaves memory, its sockets stay open, and the next
 message wakes it. Pings never wake it.
 
+If a message can't reach its object (its queue is full, it's moving to
+another node) or isn't answered in time, combd closes that socket with 1013,
+"try again later", so the client knows and can connect again. The messages
+before it still run. Answering one with 503 does the same. A crash doesn't:
+that message is lost, and the socket stays open.
+
 In Rust, that's the SDK's [`ws` module](rust-sdk.md#websockets-ws).
 
 ## WebSocket sessions

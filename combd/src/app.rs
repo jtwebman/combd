@@ -238,6 +238,18 @@ impl App {
         App { progs: vec![prog], procs: vec![proc], tenants: vec![tenant], router: Router::legacy(), by_hash: HashMap::new(), gone: vec![] }
     }
 
+    /// For `fuzz-ipc`: `single`, but by a manifest's kind of routes: objects at
+    /// `/do/:id/*`, and a worker at `/up/*` whose bodies are streams.
+    pub fn streaming(wasm: &[u8], max: u64) -> App {
+        let mut a = App::single(wasm, 4);
+        a.procs.push(Proc { name: "up".into(), stream_max: max, ..a.procs[0].clone() });
+        a.procs[0].durable = true;
+        let target = |proc: usize, route: &str, name: &str| Target { route: crate::manifest::parse_route(route).unwrap(), proc, tenant: 0, name: format!("{}/{name}", a.tenants[0].key()), durable: proc == 0, stream_max: if proc == 1 { max } else { 0 } };
+        let routes = vec![target(0, "/do/:id/*", "main"), target(1, "/up/*", "up")];
+        a.router = Router::new(routes, vec![vec![]]);
+        a
+    }
+
     /// No apps yet.
     pub fn empty() -> App {
         App { progs: vec![], procs: vec![], tenants: vec![], router: Router::new(vec![], vec![]), by_hash: HashMap::new(), gone: vec![] }
