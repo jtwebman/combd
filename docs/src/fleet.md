@@ -342,7 +342,8 @@ walks through it. The parts worth copying:
 - **`combd-update.sh`** runs every minute from cron and moves the node to
   a new combd, as below.
 - **`combd watch`** runs every minute from cron too, if `/etc/combd/alerts`
-  is there. It tells you when the next node is down. See
+  is there. It tells you when the next node is down, or its certificate is
+  near its end. See
   [Alerts](stats.md#alerts).
 - **`tls.sh`** gives every node a renewed certificate, which combd picks
   up within seconds.

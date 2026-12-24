@@ -141,6 +141,18 @@ can't start is seen too.
 - It says so again every hour while the node stays down.
 - It says when the node answers again.
 
+It also reads the TLS certificate the node serves there, checked as a
+browser would check it:
+
+- 21 days before it ends, it says so, and again every day.
+- At 7 days it says so at once, marked urgent, and again every day, past
+  its end too.
+- It says when a new certificate is there.
+
+Automatic renewal should have replaced a 90-day certificate by 30 days
+before its end, so an alert at 21 means that failed. A `http://` URL in
+`COMBD_PUBLIC_URLS` has no certificate to check.
+
 Where alerts go is a file, named by `COMBD_ALERTS`, one place a line. It
 holds keys, so keep it mode 600.
 
@@ -156,8 +168,8 @@ webhook https://example.com/hook
 |---|---|
 | `forwardemail <api key> <from> <to>` | An email through [Forward Email](https://forwardemail.net). `from` must be an alias of a domain set up there for sending. |
 | `slack <webhook url>` | A Slack channel, by an incoming webhook. |
-| `pagerduty <routing key>` | A PagerDuty incident (Events API v2). It opens when the node goes down and closes when it's back. |
-| `webhook <url>` | A POST of `{"key", "state", "subject", "text"}` as JSON. `state` is `down` or `up`. |
+| `pagerduty <routing key>` | A PagerDuty incident (Events API v2). It opens when the node goes down and closes when it's back. A certificate near its end is a `warning`, and at 7 days an incident of its own, `critical`. |
+| `webhook <url>` | A POST of `{"key", "state", "severity", "subject", "text"}` as JSON. `state` is `down`, or `up` once it's over. `severity` is `critical`, or `warning` for a certificate with more than 7 days left. `key` is the same for both, and a certificate's has `certificate` in it. |
 
 `combd watch test` sends a test alert to every line and says which ones
 failed. Run it once after you write the file.
@@ -168,8 +180,8 @@ The cron line, as the arena's nodes have it:
 * * * * * root [ -s /etc/combd/alerts ] && { set -a; . /etc/combd/env; set +a; COMBD_ALERTS=/etc/combd/alerts /opt/combd/current/combd/target/release/combd watch 2>&1 | logger -t combd-watch; }
 ```
 
-It keeps what it knows in `COMBD_DATA/watch`. Without `COMBD_ALERTS` it
-does nothing.
+It keeps what it knows in `COMBD_DATA/watch` and `COMBD_DATA/watch-cert`.
+Without `COMBD_ALERTS` it does nothing.
 
 If every machine is off at once, no node is left to say so. For that,
 point an outside checker at `/_combd/ping` as well.

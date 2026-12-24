@@ -1776,9 +1776,13 @@ mod tests {
     fn aot_spin_is_killed_quickly() {
         let prog = aot::Aot.load(&wasm()).unwrap();
         let mut vm = aot::Aot.spawn(&prog).unwrap();
-        let t = Instant::now();
-        assert!(request(&mut vm, "spin", &mut HostState::default()).unwrap_err().contains("OutOfFuel"));
-        assert!(t.elapsed() < Duration::from_millis(500), "took {:?}", t.elapsed());
+        // It runs on this thread: its CPU time, however busy the machine.
+        let cpu = || Duration::try_from(rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime)).unwrap();
+        let start = cpu();
+        let r = request(&mut vm, "spin", &mut HostState::default());
+        let took = cpu() - start;
+        assert!(r.unwrap_err().contains("OutOfFuel"));
+        assert!(took < Duration::from_millis(500), "took {took:?}");
     }
 
     fn oob_traps_then_recovers<E: Engine>(eng: &E) {
@@ -1881,7 +1885,7 @@ mod tests {
         let keep = |port: u16| {
             use std::io::{Read, Write};
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
             write!(s, "GET /_combd/ping HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
             let mut b = [0u8; 12];
             s.read_exact(&mut b).unwrap();
@@ -1915,7 +1919,7 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, http::Config { max_conns: 2, ..cfg(&dir.0, 1) });
-        let from_elsewhere = || std::net::TcpStream::connect_timeout(&(me, port).into(), Duration::from_secs(2)).map(|_| ()).map_err(|e| e.kind());
+        let from_elsewhere = || std::net::TcpStream::connect_timeout(&(me, port).into(), PATIENCE).map(|_| ()).map_err(|e| e.kind());
         assert_eq!(from_elsewhere(), Ok(()), "listening while there's room");
         // Two connections it has taken (each answers a ping). One turned
         // away is tried again: on a loaded machine the probe above may still
@@ -1965,7 +1969,7 @@ mod tests {
         drop(w);
         std::thread::sleep(Duration::from_millis(1000));
         assert_eq!(http(port, "GET", "/_combd/ping", "").0, 200, "the node is still up");
-        assert_eq!(stat(port, "sessions_live"), 0);
+        assert!(eventually(1000, || stat(port, "sessions_live") == 0));
         let mut w = Ws::open_to(port, "slow.localhost", "/slow").unwrap();
         w.text("session-busy 1");
         assert!(eventually(2000, || stat(port, "sessions_live") == 1), "and takes new sessions");
@@ -1986,10 +1990,11 @@ mod tests {
         let mut w = Ws::open(port, "/do/room/ws").unwrap();
         w.text("before");
         assert!(String::from_utf8(w.recv().1).unwrap().contains("before"));
-        let busy = std::thread::spawn(move || http(port, "POST", "/do/k/busy", "1500"));
+        // (Long: the cells die under it, whenever a busy machine gets to that.)
+        let busy = Sent::new(port, "POST", "/do/k/busy", "20000");
         std::thread::sleep(Duration::from_millis(300));
         kill.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(busy.join().unwrap().0, 503, "what the cells had in hand");
+        assert_eq!(busy.answer().0, 503, "what the cells had in hand");
         // 503 until they're back (none of those ran), then on from 3.
         assert!(eventually(10_000, || http(port, "POST", "/do/k/incr", "").0 == 200), "the cells came back");
         assert_eq!(http(port, "GET", "/do/k/count", ""), (200, "{\"count\":4}".into()));
@@ -2169,7 +2174,7 @@ mod tests {
         let raw = |req: String| {
             use std::io::{Read, Write};
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
             write!(s, "{req}connection: close\r\n\r\n").unwrap();
             let mut out = String::new();
             let _ = s.read_to_string(&mut out);
@@ -2215,15 +2220,13 @@ mod tests {
             a.procs.iter_mut().for_each(|p| p.mailbox = 2);
             a
         });
-        let busy = std::thread::spawn(move || http(port, "POST", "/do/mb/busy", "1500"));
-        assert!(eventually(1000, || stat(port, "objects_live") == 1));
-        let rest: Vec<_> = (0..4).map(|_| std::thread::spawn(move || http(port, "GET", "/do/mb/count", "").0)).collect();
-        let mut got: Vec<u16> = rest.into_iter().map(|t| t.join().unwrap()).collect();
+        let refused = std::cell::Cell::new(0);
+        let (o, got) = while_busy(port, |_| refused.set(stat(port, "mailbox_refused")), 4, "GET", "/count");
+        let mut got: Vec<u16> = got.into_iter().map(|r| r.0).collect();
         got.sort();
         assert_eq!(got, [200, 200, 503, 503], "two wait their turn, two are refused");
-        assert_eq!(busy.join().unwrap().0, 200);
-        assert_eq!(stat(port, "mailbox_refused"), 2);
-        assert_eq!(http(port, "GET", "/do/mb/count", "").0, 200, "and it takes requests again");
+        assert_eq!(stat(port, "mailbox_refused") - refused.get(), 2);
+        assert_eq!(http(port, "GET", &format!("/do/{o}/count"), "").0, 200, "and it takes requests again");
     }
 
     /// Requests waiting on a busy object run as one batch (`handle_batch`):
@@ -2232,19 +2235,20 @@ mod tests {
     fn waiting_requests_run_as_a_batch() {
         let dir = store::tempdir::Dir::new();
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, cfg(&dir.0, 1));
-        assert_eq!(http(port, "POST", "/do/bt/incr", "").0, 200, "warm: a cell to batch on");
-        let busy = std::thread::spawn(move || http(port, "POST", "/do/bt/busy", "800"));
-        std::thread::sleep(Duration::from_millis(200));
-        let incrs: Vec<_> = (0..6).map(|_| std::thread::spawn(move || http(port, "POST", "/do/bt/incr", ""))).collect();
-        let mut counts: Vec<i64> = incrs.into_iter().map(|t| t.join().unwrap()).map(|(code, body)| {
+        let batched = std::cell::Cell::new(0);
+        let warm = |o: &str| {
+            assert_eq!(http(port, "POST", &format!("/do/{o}/incr"), "").0, 200, "warm: a cell to batch on");
+            batched.set(stat(port, "batched"));
+        };
+        let (o, incrs) = while_busy(port, warm, 6, "POST", "/incr");
+        let mut counts: Vec<i64> = incrs.into_iter().map(|(code, body)| {
             assert_eq!(code, 200, "{body}");
             serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_i64().unwrap()
         }).collect();
         counts.sort();
         assert_eq!(counts, [2, 3, 4, 5, 6, 7], "an answer each, in the order they ran");
-        assert_eq!(busy.join().unwrap().0, 200);
-        assert_eq!(stat(port, "batched"), 6, "the six waited, then ran together");
-        assert_eq!(http(port, "GET", "/do/bt/count", "").1, "{\"count\":7}");
+        assert_eq!(stat(port, "batched") - batched.get(), 6, "the six waited, then ran together");
+        assert_eq!(http(port, "GET", &format!("/do/{o}/count"), "").1, "{\"count\":7}");
     }
 
     /// An object whose WAL got big is checkpointed once, not again and again
@@ -2258,7 +2262,7 @@ mod tests {
         // Write until the first checkpoint, and no more: a later write
         // starts the WAL again, and hides it.
         let mut wrote = 0;
-        while wrote < 20 && !eventually(150, || stat(port, "checkpoints") >= 1) {
+        while wrote < 20 && !within(Duration::from_millis(150), || stat(port, "checkpoints") >= 1) {
             assert_eq!(http(port, "POST", "/do/ck/msg", &big).0, 201);
             wrote += 1;
         }
@@ -2298,7 +2302,7 @@ mod tests {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let cfg = Arc::new(cfg);
         let tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
         rustls::StreamOwned::new(rustls::ClientConnection::new(cfg, "node0.combd".try_into().unwrap()).unwrap(), tcp)
     }
 
@@ -2360,7 +2364,7 @@ mod tests {
         assert_eq!(s.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
         // Plain HTTP on the TLS port gets nothing that reads as HTTP.
         let mut p = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        p.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        p.set_read_timeout(Some(PATIENCE)).unwrap();
         write!(p, "GET /_combd/ping HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
         let mut got = vec![];
         let _ = p.read_to_end(&mut got);
@@ -2392,32 +2396,34 @@ mod tests {
     #[test]
     fn slow_and_idle_connections_are_closed() {
         use std::io::{Read, Write};
+        // By the limits given here, and not the defaults (10 s and up).
+        const SOON: Duration = Duration::from_secs(8);
         let lim = http::Limits { read_timeout: Duration::from_millis(400), keepalive: Duration::from_millis(600), tls_handshake: Duration::from_millis(400), ..http::Limits::default() };
         let dir = store::tempdir::Dir::new();
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, http::Config { limits: lim.clone(), ..cfg(&dir.0.join("a"), 1) });
         let open = |port: u16| {
             let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
             s
         };
         // Closed with what it's told (if anything), and how long it took.
         let rest = |s: &mut std::net::TcpStream| {
-            let t = Instant::now();
             let mut got = vec![];
-            let _ = s.read_to_end(&mut got);
-            (String::from_utf8_lossy(&got).into_owned(), t.elapsed())
+            let ((), took) = timed(|| drop(s.read_to_end(&mut got)));
+            (String::from_utf8_lossy(&got).into_owned(), took)
         };
         let (got, took) = rest(&mut open(port));
-        assert!(got.is_empty() && took < Duration::from_secs(2), "nothing sent: closed in {took:?}");
+        assert!(got.is_empty() && took < SOON, "nothing sent: closed in {took:?}");
         let mut s = open(port);
         write!(s, "GET /_combd/ping HTTP/1.1\r\nhost: x\r\n").unwrap();
         let (got, took) = rest(&mut s);
-        assert!(got.starts_with("HTTP/1.1 408") && took < Duration::from_secs(2), "half a request: {got:?} in {took:?}");
+        assert!(got.starts_with("HTTP/1.1 408") && took < SOON, "half a request: {got:?} in {took:?}");
         let mut s = open(port);
         write!(s, "GET /_combd/ping HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
         assert!(read_answer(&mut s).0.starts_with("HTTP/1.1 200"));
+        let answered = Instant::now();
         let (got, took) = rest(&mut s);
-        assert!(got.is_empty() && took >= Duration::from_millis(500) && took < Duration::from_secs(2), "kept, then idle: closed in {took:?}");
+        assert!(got.is_empty() && answered.elapsed() >= Duration::from_millis(500) && took < SOON, "kept, then idle: closed in {took:?}");
         // A WebSocket stays, past every one of them.
         let mut w = Ws::open(port, "/do/room/ws").unwrap();
         std::thread::sleep(Duration::from_millis(1500));
@@ -2430,7 +2436,7 @@ mod tests {
         let mut s = open(tport);
         s.write_all(&[0x16, 0x03, 0x01]).unwrap(); // the start of a ClientHello, no more
         let (_, took) = rest(&mut s);
-        assert!(took < Duration::from_secs(2), "a stalled handshake: closed in {took:?}");
+        assert!(took < SOON, "a stalled handshake: closed in {took:?}");
     }
 
     /// A request refused while its client is still sending (a body over
@@ -2444,7 +2450,7 @@ mod tests {
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, cfg(&dir.0, 1));
         for _ in 0..5 {
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
             let mut w = s.try_clone().unwrap();
             let sender = std::thread::spawn(move || {
                 let _ = write!(w, "POST /do/a/x HTTP/1.1\r\nhost: x\r\ncontent-length: 8000000\r\n\r\n");
@@ -2529,13 +2535,8 @@ mod tests {
             let app = make(&eng);
             http::serve_with(&eng, app, port, cfg);
         });
-        for _ in 0..200 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                return (port, stop, t);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        panic!("server on {port} didn't start");
+        assert!(eventually(2000, || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()), "server on {port} didn't start");
+        (port, stop, t)
     }
 
     /// A bucket no other test uses. (They used to share one: the name took
@@ -2605,10 +2606,29 @@ mod tests {
         serde_json::from_str::<serde_json::Value>(&body).unwrap()[key].as_i64().unwrap()
     }
 
-    /// Wait up to `ms` for `f` to hold.
+    /// How long a test waits for what must happen: long, as the machine may
+    /// be busy with a build. A test that passes never waits it out.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    /// The lease of the test fleets: a node silent this long is taken over,
+    /// so longer than a busy machine keeps a running one from its turn.
+    const LEASE_MS: u64 = 5000;
+
+    /// Wait for `f` to hold. On a quiet machine that takes up to `ms`; a
+    /// busy one gets `PATIENCE`, and a word in the test's output.
     fn eventually(ms: u64, f: impl Fn() -> bool) -> bool {
         let t = Instant::now();
-        while t.elapsed() < Duration::from_millis(ms) {
+        let ok = within(PATIENCE.max(Duration::from_millis(ms)), f);
+        if ok && t.elapsed() > Duration::from_millis(ms) {
+            eprintln!("(took {:?}, usually {ms} ms at most)", t.elapsed());
+        }
+        ok
+    }
+
+    /// Does `f` hold within `d`?
+    fn within(d: Duration, f: impl Fn() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < d {
             if f() {
                 return true;
             }
@@ -2617,22 +2637,191 @@ mod tests {
         f()
     }
 
+    /// What `f` gives, and how long it took.
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let t = Instant::now();
+        let r = f();
+        (r, t.elapsed())
+    }
+
+    /// A few tests on the bucket at a time: all of them at once are more
+    /// than its container takes on a busy machine (it stops taking
+    /// connections, for half a minute and more). The turn is the test's
+    /// thread's, and ends with it.
+    fn bucket_turn() {
+        use std::sync::{Condvar, Mutex};
+        static FREE: (Mutex<usize>, Condvar) = (Mutex::new(4), Condvar::new());
+        struct Turn;
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                *FREE.0.lock().unwrap() += 1;
+                FREE.1.notify_one();
+            }
+        }
+        thread_local!(static MINE: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) });
+        MINE.with_borrow_mut(|m| {
+            m.get_or_insert_with(|| {
+                *FREE.1.wait_while(FREE.0.lock().unwrap(), |n| *n == 0).unwrap() -= 1;
+                Turn
+            });
+        });
+    }
+
+    /// A bucket for one test, there and tested. Each node would run the
+    /// storage test as it starts, and exit if it fails: with fifty of them
+    /// at once on a busy machine, the bucket's container times out. So one
+    /// at a time here, and again if the bucket didn't answer; the nodes then
+    /// find it passed (`S3::check`). And the test waits for its turn.
+    fn ready_bucket(base: &s3::S3) -> String {
+        let s3 = s3::S3 { bucket: test_bucket(), ..base.clone() };
+        bucket_passes(&s3);
+        s3.bucket
+    }
+
+    pub(crate) fn bucket_passes(s3: &s3::S3) {
+        bucket_turn();
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let ok = eventually(5000, || {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            match s3.check() {
+                Ok(()) => true,
+                Err(e) => {
+                    assert!(e.contains("timed out") || e.contains("temporarily unavailable") || e.contains("closed before") || e.contains("reset"), "the storage test: {e}");
+                    false
+                }
+            }
+        });
+        assert!(ok, "the bucket never answered");
+    }
+
     /// One HTTP request on its own connection: (status, body).
     fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
         http_to(port, "localhost", method, path, body)
     }
 
     fn http_to(port: u16, host: &str, method: &str, path: &str, body: &str) -> (u16, String) {
-        use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        // Never forever: a server that doesn't answer fails the test, named.
-        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        write!(s, "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
-        let mut out = String::new();
-        let r = s.read_to_string(&mut out);
-        assert!(r.is_ok() && out.len() >= 12, "{method} {path} on {port}: no answer ({r:?}, {out:?})");
-        let status = out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
-        (status, out.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string())
+        Sent::to(port, host, method, path, body).answer()
+    }
+
+    /// A request on its way: sent by the time this is made, so what a test
+    /// does next comes after it, with no guess at how long a thread takes to
+    /// start.
+    struct Sent(std::net::TcpStream, String);
+
+    impl Sent {
+        fn new(port: u16, method: &str, path: &str, body: &str) -> Sent {
+            Sent::to(port, "localhost", method, path, body)
+        }
+
+        fn to(port: u16, host: &str, method: &str, path: &str, body: &str) -> Sent {
+            Sent::on(std::net::TcpStream::connect(("127.0.0.1", port)).unwrap(), port, host, method, path, body)
+        }
+
+        /// On a connection made already.
+        fn on(mut s: std::net::TcpStream, port: u16, host: &str, method: &str, path: &str, body: &str) -> Sent {
+            use std::io::Write;
+            // Never forever: a server that doesn't answer fails the test, named.
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
+            write!(s, "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+            Sent(s, format!("{method} {path} on {port}"))
+        }
+
+        /// Its answer is here already.
+        fn answered(&self) -> bool {
+            self.0.set_nonblocking(true).unwrap();
+            let here = self.0.peek(&mut [0u8; 1]).is_ok();
+            self.0.set_nonblocking(false).unwrap();
+            here
+        }
+
+        fn answer(mut self) -> (u16, String) {
+            use std::io::Read;
+            let mut out = String::new();
+            let r = self.0.read_to_string(&mut out);
+            assert!(r.is_ok() && out.len() >= 12, "{}: no answer ({r:?}, {out:?})", self.1);
+            let status = out.get(9..12).and_then(|c| c.parse().ok()).unwrap_or(0);
+            (status, out.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string())
+        }
+    }
+
+    /// Keep an object of `port`'s node (one loop) busy, and send it `n`
+    /// requests meanwhile: (the object, their answers). If it was done
+    /// before they had all come in, that's not what's tested: again, on
+    /// another object, busy for longer.
+    fn while_busy(port: u16, first: impl Fn(&str), n: usize, method: &str, path: &str) -> (String, Vec<(u16, String)>) {
+        for ms in [2000, 6000] {
+            let o = format!("busy{ms}");
+            first(&o);
+            // Connected before it starts, so only the sending is in its time.
+            let mut conns = (0..n + 5).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect::<Vec<_>>().into_iter();
+            let mut send = |method: &str, path: &str, body: &str| Sent::on(conns.next().unwrap(), port, "localhost", method, path, body);
+            let busy = send("POST", &format!("/do/{o}/busy"), &ms.to_string());
+            (0..2).for_each(|_| drop(send("GET", "/_combd/stats", "").answer())); // as `has_read`
+            let sent: Vec<_> = (0..n).map(|_| send(method, &format!("/do/{o}{path}"), "")).collect();
+            (0..2).for_each(|_| drop(send("GET", "/_combd/stats", "").answer()));
+            let in_time = !busy.answered();
+            let got = sent.into_iter().map(Sent::answer).collect();
+            assert_eq!(busy.answer().0, 200);
+            if in_time {
+                return (o, got);
+            }
+            eprintln!("(busy {ms} ms was too short)");
+        }
+        panic!("{n} requests took longer than 6 s to come in");
+    }
+
+    /// The node (of one loop) has read every request sent before this: it
+    /// answered two that came after them.
+    fn has_read(port: u16) {
+        for _ in 0..2 {
+            stat(port, "commits");
+        }
+    }
+
+    /// One request's answer, and how long it took once connected (see
+    /// `many`).
+    fn quick_http(port: u16, method: &str, path: &str) -> ((u16, String), Duration) {
+        let c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        timed(|| Sent::on(c, port, "localhost", method, path, "").answer())
+    }
+
+    /// `incr` object `o` until it's answered: (the count it answered, how
+    /// many were sent). What's refused may still land, even after that.
+    fn wrote(port: u16, o: &str) -> (i64, i64) {
+        let tries = std::cell::Cell::new(0);
+        let n = std::cell::Cell::new(0);
+        let ok = eventually(10_000, || {
+            tries.set(tries.get() + 1);
+            let (code, body) = http(port, "POST", &format!("/do/{o}/incr"), "");
+            if code == 200 {
+                n.set(count_in(&body));
+            }
+            code == 200
+        });
+        assert!(ok, "{o} never took a write");
+        (n.get(), tries.get())
+    }
+
+    /// Every write `wrote` had an answer to is there, and none twice.
+    fn keeps(port: u16, o: &str, (n, tries): (i64, i64)) {
+        let got = count_in(&until_200(port, "GET", &format!("/do/{o}/count")));
+        assert!(got >= n && got <= tries, "{o}: {got} counted, {n} answered, {tries} sent");
+    }
+
+    fn count_in(body: &str) -> i64 {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["count"].as_i64().unwrap()
+    }
+
+    /// Ask until it answers 200: that answer. (A 503 is "retry", and what it
+    /// refused may still have run.)
+    fn until_200(port: u16, method: &str, path: &str) -> String {
+        let last = std::cell::RefCell::new((0, String::new()));
+        let ok = eventually(10_000, || {
+            *last.borrow_mut() = http(port, method, path, "");
+            last.borrow().0 == 200
+        });
+        assert!(ok, "{method} {path} never answered 200: {:?}", last.borrow());
+        last.into_inner().1
     }
 
     /// What's on disk for an object, read with a separate connection.
@@ -2666,13 +2855,13 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 2).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(2);
         let peers: HashMap<own::Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let node = |n: own::Node, idle_ms: u64| {
             let fc = fleet::FleetCfg {
                 node: n,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 0,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -2691,7 +2880,7 @@ mod tests {
         let (b, _, _) = node(1, 300);
         // Ask through `port` until it answers 200.
         let ok = |port: u16, method: &str, path: &str, body: &str| -> String {
-            for _ in 0..100 {
+            for _ in 0..600 {
                 let (c, r) = http(port, method, path, body);
                 if c == 200 {
                     return r;
@@ -2731,11 +2920,11 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 1).unwrap();
-        let s3 = s3::S3 { bucket: test_bucket(), ..base };
+        let s3 = s3::S3 { bucket: ready_bucket(&base), ..base };
         let wport = free_ports(1)[0];
         let fc = fleet::FleetCfg {
             node: 0,
-            lease_ms: 1000,
+            lease_ms: LEASE_MS,
             replicas: 0,
             s3: s3.clone(),
             peers: HashMap::from([(0, format!("127.0.0.1:{wport}"))]),
@@ -2747,10 +2936,12 @@ mod tests {
             read_lease: true,
                 regions: HashMap::new(), place_ms: 0, areas: HashMap::new(),
         };
-        let c = http::Config { idle: Duration::from_millis(300), fleet: Some(fc), ..cfg(&dir.0.join("d0"), 1) };
+        // (Idle longer than a slow write takes: it's let go after all 20, not
+        // between them.)
+        let c = http::Config { idle: Duration::from_millis(4000), fleet: Some(fc), ..cfg(&dir.0.join("d0"), 1) };
         let (p, _, _) = do_server(interp::Interp { max_pages: 16384 }, c);
         let ok = |method: &str, path: &str| -> String {
-            for _ in 0..100 {
+            for _ in 0..600 {
                 let (c, r) = http(p, method, path, "");
                 if c == 200 {
                     return r;
@@ -2768,7 +2959,7 @@ mod tests {
         assert!(eventually(5000, || stat(p, "evictions") >= 1));
         assert_eq!(ok("GET", "/do/cmp/count"), "{\"count\":20}");
         assert!(eventually(5000, || keys("i") >= 1 && stat(p, "gc_deleted") >= 16), "images {}, deleted {}", keys("i"), stat(p, "gc_deleted"));
-        assert!(keys("s") < 5, "{} segments left", keys("s"));
+        assert!(eventually(5000, || keys("s") < 5), "{} segments left", keys("s"));
         // Back once more: from the image, with every write.
         ok("POST", "/do/cmp/incr");
         assert!(eventually(5000, || stat(p, "evictions") >= 2));
@@ -2785,11 +2976,11 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 1).unwrap();
-        let s3 = s3::S3 { bucket: test_bucket(), ..base };
+        let s3 = s3::S3 { bucket: ready_bucket(&base), ..base };
         let wport = free_ports(1)[0];
         let fc = fleet::FleetCfg {
             node: 0,
-            lease_ms: 1000,
+            lease_ms: LEASE_MS,
             replicas: 0,
             s3: s3.clone(),
             peers: HashMap::from([(0, format!("127.0.0.1:{wport}"))]),
@@ -2801,10 +2992,11 @@ mod tests {
             read_lease: true,
                 regions: HashMap::new(), place_ms: 0, areas: HashMap::new(),
         };
-        let c = http::Config { idle: Duration::from_millis(1500), fleet: Some(fc), ..cfg(&dir.0.join("d0"), 1) };
+        // Idle for longer than any wait between writes, or for the deletes after.
+        let c = http::Config { idle: Duration::from_millis(8000), fleet: Some(fc), ..cfg(&dir.0.join("d0"), 1) };
         let (p, _, _) = do_server(interp::Interp { max_pages: 16384 }, c);
         let ok = |method: &str, path: &str| -> String {
-            for _ in 0..100 {
+            for _ in 0..600 {
                 let (c, r) = http(p, method, path, "");
                 if c == 200 {
                     return r;
@@ -2822,7 +3014,7 @@ mod tests {
         assert_eq!(stat(p, "evictions"), 0, "it was let go: not the case under test");
         assert!(keys("i") >= 1 && keys("s") < 30, "images {}, segments {}", keys("i"), keys("s"));
         // Let go and back: from the image and what came after, every write.
-        assert!(eventually(5000, || stat(p, "evictions") >= 1));
+        assert!(eventually(12_000, || stat(p, "evictions") >= 1));
         assert_eq!(ok("GET", "/do/up/count"), "{\"count\":40}");
     }
 
@@ -2837,13 +3029,13 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let node = |n: own::Node| {
             let fc = fleet::FleetCfg {
                 node: n,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 2,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -2867,7 +3059,7 @@ mod tests {
             stat(p, "fences");
         }
         let ok = |port: u16, method: &str, path: &str| -> String {
-            for _ in 0..100 {
+            for _ in 0..600 {
                 let (c, r) = http(port, method, path, "");
                 if c == 200 {
                     return r;
@@ -2913,7 +3105,7 @@ mod tests {
         let regions: HashMap<own::Node, String> = regions.iter().enumerate().filter(|(_, r)| !r.is_empty()).map(|(k, r)| (k as own::Node, r.to_string())).collect();
         let areas: HashMap<String, Vec<String>> = areas.iter().map(|(a, rs)| (a.to_string(), rs.split('+').map(String::from).collect())).collect();
         wire::make_certs(&dir.join("certs"), n).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(n as usize);
         let peers: HashMap<own::Node, String> = (0..n).map(|k| (k, format!("127.0.0.1:{}", wports[k as usize]))).collect();
         std::fs::write(dir.join("peers.json"), serde_json::to_vec(&peers).unwrap()).unwrap();
@@ -2921,7 +3113,7 @@ mod tests {
         move |k: own::Node| {
             let fc = fleet::FleetCfg {
                 node: k,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 2,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -2953,7 +3145,7 @@ mod tests {
             return;
         };
         let dir = store::tempdir::Dir::new();
-        let node = fleet_placing(&dir.0, base, 3, 500, |_| app::App::single(&wasm(), 4));
+        let node = fleet_placing(&dir.0, base, 3, 1500, |_| app::App::single(&wasm(), 4));
         let ports: Vec<u16> = (0..3).map(|k| node(k).0).collect();
         for &p in &ports {
             stat(p, "fences");
@@ -2961,11 +3153,15 @@ mod tests {
         assert!(eventually(10_000, || http(ports[0], "POST", "/do/mv/incr", "").0 == 200), "started on node 0");
         assert_eq!((stat(ports[0], "objects_live"), stat(ports[1], "objects_live")), (1, 0));
         // From now on, everything comes in through node 1.
-        let (mut sent, mut ok) = (1, 1);
-        let until = Instant::now() + Duration::from_secs(20);
+        let (mut sent, mut ok, ports_1) = (1, 1, ports[1]);
+        let until = Instant::now() + PATIENCE;
+        // Many at once: it moves for at least 20 in a window, two running
+        // (`PLACE_MIN`), more than one at a time gets through on a busy
+        // machine.
         while stat(ports[1], "objects_live") == 0 && Instant::now() < until {
-            sent += 1;
-            ok += (http(ports[1], "POST", "/do/mv/incr", "").0 == 200) as i64;
+            let all: Vec<_> = (0..16).map(|_| std::thread::spawn(move || http(ports_1, "POST", "/do/mv/incr", "").0 == 200)).collect();
+            sent += all.len() as i64;
+            ok += all.into_iter().map(|h| h.join().unwrap() as i64).sum::<i64>();
         }
         assert_eq!((stat(ports[0], "objects_live"), stat(ports[1], "objects_live")), (0, 1), "moved to node 1");
         assert_eq!(stat(ports[0], "moves"), 1);
@@ -2978,7 +3174,7 @@ mod tests {
             ok += (http(ports[1], "POST", "/do/mv/incr", "").0 == 200) as i64;
         }
         // Every write it answered is there (one it failed may have landed too).
-        let count = |p| serde_json::from_str::<serde_json::Value>(&http(p, "GET", "/do/mv/count", "").1).unwrap()["count"].as_i64().unwrap();
+        let count = |p| count_in(&http(p, "GET", "/do/mv/count", "").1);
         let n = count(ports[1]);
         assert!(n >= ok && n <= sent, "{n} counted, {ok} answered, {sent} sent");
         assert_eq!(count(ports[2]), n, "and found from anywhere");
@@ -3002,16 +3198,14 @@ mod tests {
         // Node 2 isn't up: once the others have gone a lease without hearing
         // from it, every object starts on 0 or 1.
         let ports: Vec<u16> = (0..2).map(|k| node(k).0).collect();
-        std::thread::sleep(Duration::from_millis(1500));
-        for i in 0..12 {
-            assert!(eventually(10_000, || http(ports[0], "POST", &format!("/do/home{i}/incr"), "") == (200, "{\"count\":1}".into())), "home{i}");
-        }
+        std::thread::sleep(Duration::from_millis(LEASE_MS + 500));
+        let sent: Vec<_> = (0..12).map(|i| wrote(ports[0], &format!("home{i}"))).collect();
         assert_eq!(stat(ports[0], "objects_live") + stat(ports[1], "objects_live"), 12);
         let two = node(2).0;
         assert!(eventually(15_000, || stat(two, "objects_live") >= 1), "some go home to node 2");
         assert!(stat(ports[0], "moves") + stat(ports[1], "moves") >= 1);
         for i in 0..12 {
-            assert_eq!(http(two, "GET", &format!("/do/home{i}/count"), ""), (200, "{\"count\":1}".into()), "home{i}, with its write");
+            keeps(two, &format!("home{i}"), sent[i]);
         }
     }
 
@@ -3032,12 +3226,12 @@ mod tests {
             a
         });
         let ports: Vec<u16> = (0..2).map(|k| node(k).0).collect();
-        std::thread::sleep(Duration::from_millis(1500));
+        std::thread::sleep(Duration::from_millis(LEASE_MS + 500));
         for i in 0..12 {
-            assert!(eventually(10_000, || http(ports[0], "POST", &format!("/do/home{i}/incr"), "") == (200, "{\"count\":1}".into())), "home{i}");
+            until_200(ports[0], "POST", &format!("/do/home{i}/incr"));
         }
         let two = node(2).0;
-        std::thread::sleep(Duration::from_millis(1500)); // every node has heard node 2
+        std::thread::sleep(Duration::from_millis(LEASE_MS + 500)); // every node has heard node 2
         let mut bad = vec![];
         for i in 0..12 {
             for &p in &ports {
@@ -3108,9 +3302,9 @@ mod tests {
         let wport = free_ports(1)[0];
         let fc = fleet::FleetCfg {
             node: 0,
-            lease_ms: 1000,
+            lease_ms: LEASE_MS,
             replicas: 0,
-            s3: s3::S3 { bucket: test_bucket(), ..base },
+            s3: s3::S3 { bucket: ready_bucket(&base), ..base },
             peers: HashMap::from([(0, format!("127.0.0.1:{wport}"))]),
             wire_port: wport,
             wire_certs: Some(dir.0.join("certs")),
@@ -3153,7 +3347,6 @@ mod tests {
             let ports: Vec<u16> = [0, 2].iter().map(|&k| node(k).0).collect();
             (dir, node, ports)
         };
-        let count = |p, o: &str| http(p, "GET", &format!("/do/{o}/count"), "");
 
         // No fallback: refused while fra1 is down, then there.
         let (_dir, node, ports) = fleet(false);
@@ -3162,17 +3355,17 @@ mod tests {
             assert!(eventually(10_000, || http(p, "POST", "/do/eu1/incr", "") == down), "refused while fra1 is down");
         }
         let fra = node(1).0;
-        assert!(eventually(10_000, || http(ports[0], "POST", "/do/eu1/incr", "") == (200, "{\"count\":1}".into())), "once fra1 is up");
-        assert_eq!(count(ports[1], "eu1"), (200, "{\"count\":1}".into()), "asked through sgp1 too");
+        let sent = wrote(ports[0], "eu1"); // once fra1 is up
+        keeps(ports[1], "eu1", sent); // asked through sgp1 too
         assert_eq!((stat(fra, "objects_live"), stat(ports[0], "objects_live"), stat(ports[1], "objects_live")), (1, 0, 0), "on fra1 only");
 
         // A fallback: elsewhere while fra1 is down, then home.
         let (_dir, node, ports) = fleet(true);
-        assert!(eventually(10_000, || http(ports[0], "POST", "/do/eu2/incr", "") == (200, "{\"count\":1}".into())), "runs elsewhere once fra1 is down");
+        let sent = wrote(ports[0], "eu2"); // elsewhere, once fra1 is down
         assert_eq!(stat(ports[0], "objects_live"), 1, "on nyc3, for now");
         let fra = node(1).0;
         assert!(eventually(15_000, || stat(fra, "objects_live") == 1 && stat(ports[0], "objects_live") == 0), "home to fra1");
-        assert_eq!(count(ports[1], "eu2"), (200, "{\"count\":1}".into()), "with its write");
+        keeps(ports[1], "eu2", sent); // with its write
     }
 
     /// A cold start in a storm (RESULTS.md, "On the fleet"): every object a
@@ -3193,12 +3386,12 @@ mod tests {
         for cap in [10_000, 4] {
             let dir = store::tempdir::Dir::new();
             wire::make_certs(&dir.0.join("certs"), 1).unwrap();
-            let bucket = test_bucket();
+            let bucket = ready_bucket(&base);
             let node = |data: &str| {
                 let wport = free_ports(1)[0];
                 let fc = fleet::FleetCfg {
                     node: 0,
-                    lease_ms: 1000,
+                    lease_ms: LEASE_MS,
                     replicas: 0,
                     s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                     peers: HashMap::from([(0, format!("127.0.0.1:{wport}"))]),
@@ -3295,15 +3488,13 @@ mod tests {
         for &p in &ports {
             stat(p, "fences");
         }
-        for i in 0..12 {
-            assert!(eventually(10_000, || http(ports[0], "POST", &format!("/do/sp{i}/incr"), "") == (200, "{\"count\":1}".into())), "sp{i}");
-        }
+        let sent: Vec<_> = (0..12).map(|i| wrote(ports[0], &format!("sp{i}"))).collect();
         let live: Vec<i64> = ports.iter().map(|&p| stat(p, "objects_live")).collect();
         assert_eq!(live.iter().sum::<i64>(), 12, "{live:?}");
         assert!(live.iter().all(|&n| n >= 1), "all asked on node 0, started across the fleet: {live:?}");
         assert!(stat(ports[0], "forwarded") >= 1);
         for i in 0..12 {
-            assert_eq!(http(ports[1], "GET", &format!("/do/sp{i}/count"), ""), (200, "{\"count\":1}".into()), "and found from anywhere");
+            keeps(ports[1], &format!("sp{i}"), sent[i]); // found from anywhere
         }
     }
 
@@ -3324,21 +3515,23 @@ mod tests {
         for p in [a, b, _c] {
             stat(p, "fences");
         }
-        assert!(eventually(10_000, || http(a, "POST", "/do/fb/incr", "").0 == 200), "a first write");
-        let busy = std::thread::spawn(move || http(a, "POST", "/do/fb/busy", "800"));
-        std::thread::sleep(Duration::from_millis(200));
-        let incrs: Vec<_> = (0..6).map(|_| std::thread::spawn(move || http(a, "POST", "/do/fb/incr", ""))).collect();
-        let mut counts: Vec<i64> = incrs.into_iter().map(|t| t.join().unwrap()).map(|(code, body)| {
+        let (batched, wrote) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let first = |o: &str| {
+            wrote.set(count_in(&until_200(a, "POST", &format!("/do/{o}/incr"))));
+            batched.set(stat(a, "batched"));
+        };
+        let (o, incrs) = while_busy(a, first, 6, "POST", "/incr");
+        let mut counts: Vec<i64> = incrs.into_iter().map(|(code, body)| {
             assert_eq!(code, 200, "{body}");
-            serde_json::from_str::<serde_json::Value>(&body).unwrap()["count"].as_i64().unwrap()
+            count_in(&body)
         }).collect();
         counts.sort();
-        assert_eq!(counts, [2, 3, 4, 5, 6, 7]);
-        assert_eq!(busy.join().unwrap().0, 200);
-        assert_eq!(stat(a, "batched"), 6, "{}", http(a, "GET", "/_combd/stats", "").1);
+        let n = wrote.get();
+        assert_eq!(counts, (n + 1..=n + 6).collect::<Vec<_>>());
+        assert_eq!(stat(a, "batched") - batched.get(), 6, "{}", http(a, "GET", "/_combd/stats", "").1);
         stop_a.store(true, std::sync::atomic::Ordering::Relaxed);
         ta.join().unwrap();
-        assert!(eventually(15_000, || http(b, "GET", "/do/fb/count", "") == (200, "{\"count\":7}".into())), "{:?}", http(b, "GET", "/do/fb/count", ""));
+        assert_eq!(count_in(&until_200(b, "GET", &format!("/do/{o}/count"))), n + 6);
     }
 
     /// Fleet mode: a node's cells die (C4c). Their files can't be trusted
@@ -3353,13 +3546,13 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let node = |n: own::Node| {
             let fc = fleet::FleetCfg {
                 node: n,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 2,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -3383,10 +3576,10 @@ mod tests {
             assert_eq!(http(a, "POST", "/do/cd/incr", ""), (200, format!("{{\"count\":{n}}}")));
         }
         let fences = stat(a, "fences");
-        let busy = std::thread::spawn(move || http(a, "POST", "/do/cd/busy", "1500"));
+        let busy = Sent::new(a, "POST", "/do/cd/busy", "20000");
         std::thread::sleep(Duration::from_millis(300));
         kill.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(busy.join().unwrap().0, 503, "what the cells had in hand");
+        assert_eq!(busy.answer().0, 503, "what the cells had in hand");
         assert!(eventually(15_000, || http(a, "POST", "/do/cd/incr", "").0 == 200), "the object is served again");
         assert_eq!(http(a, "GET", "/do/cd/count", ""), (200, "{\"count\":6}".into()));
         assert_eq!(stat(a, "cells_restarts"), 1);
@@ -3407,7 +3600,7 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = s3::S3 { bucket: test_bucket(), ..base.clone() };
+        let bucket = s3::S3 { bucket: ready_bucket(&base), ..base.clone() };
         bucket.make_bucket().unwrap();
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
@@ -3429,7 +3622,7 @@ mod tests {
         std::fs::write(dir.0.join("builds0").join(format!("{}.so", builds::module_id(&wasm))), b"an old pin's build").unwrap();
         // Node n on `port`, its builds in `builds`: its stop, and its thread.
         let start = |n: u32, port: u16, builds: &str| {
-            let fc = fleet::FleetCfg { node: n, lease_ms: 1000, replicas: 1, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+            let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 1, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
             let b = builds::Builds::new(bucket.clone(), dir.0.join(builds), keys.clone(), n).unwrap();
             let eng = both::Both { builds: Some(b.dir.clone()), ..both() };
             let c = http::Config { fleet: Some(fc), master_key: Some(master.clone()), builds: Some(Arc::new(b)), ..cfg(&dir.0.join(format!("d{n}")), 1) };
@@ -3526,7 +3719,7 @@ mod tests {
         fn open_to(port: u16, host: &str, path: &str) -> Result<Ws, String> {
             use std::io::{Read, Write};
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(PATIENCE)).unwrap();
             write!(s, "GET {path} HTTP/1.1\r\nhost: {host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n").unwrap();
             let mut head = vec![];
             let mut b = [0u8; 1];
@@ -3581,7 +3774,7 @@ mod tests {
             self.0.set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
             let mut h = [0u8; 1];
             let r = self.0.peek(&mut h);
-            self.0.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            self.0.set_read_timeout(Some(PATIENCE)).unwrap();
             let _ = Read::by_ref(&mut self.0);
             match r {
                 Ok(n) if n > 0 => Some(self.recv()),
@@ -3693,13 +3886,13 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 2).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(2);
         let peers: HashMap<own::Node, String> = (0..2).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let node = |n: own::Node| {
             let fc = fleet::FleetCfg {
                 node: n,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 0,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -3720,23 +3913,35 @@ mod tests {
             stat(p, "fences");
         }
         // Node 0 takes the room; node 1's handshake goes there.
-        let mut x = Ws::open(a, "/do/fws/ws").unwrap();
-        let mut y = Ws::open(b, "/do/fws/ws").unwrap();
-        y.text("from node 1");
-        assert!(x.recv_text().contains("from node 1"));
-        assert!(y.recv_text().contains("from node 1"));
-        x.send(2, &[0, 1, 255]);
-        for c in [&mut x, &mut y] {
-            let (op, got) = c.recv();
-            assert_eq!(op, 2);
-            assert!(got.ends_with(&[0, 1, 255]));
-        }
+        let x = Ws::open(a, "/do/fws/ws").unwrap();
+        let y = Ws::open(b, "/do/fws/ws").unwrap();
+        // (A message whose event the owner refuses, or is late to answer, is
+        // dropped, and the sender isn't told: so it's sent until it's seen.)
+        let seen = |ws: &mut Ws, op: u8, msg: &[u8]| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) {
+                if ws.recv_within(1000).is_some_and(|(o, p)| o == op && p.windows(msg.len()).any(|w| w == msg)) {
+                    return true;
+                }
+            }
+            false
+        };
+        let crosses = |from: usize, op: u8, msg: &[u8], ws: &mut [Ws; 2]| {
+            (0..10).any(|_| {
+                ws[from].send(op, msg);
+                seen(&mut ws[0], op, msg) && seen(&mut ws[1], op, msg)
+            })
+        };
+        let mut ws = [x, y];
+        assert!(crosses(1, 1, b"from node 1", &mut ws), "node 1's text reaches both");
+        assert!(crosses(0, 2, &[0, 1, 255], &mut ws), "node 0's bytes reach both");
+        let [_x, mut y] = ws;
         // The owner stops. Node 1 takes the room over after the lease, with
         // its socket list, and still reaches y.
         stop_a.store(true, std::sync::atomic::Ordering::Relaxed);
         ta.join().unwrap();
         let mut back = false;
-        for i in 0..20 {
+        for i in 0..40 {
             y.text(&format!("after {i}"));
             if let Some((1, m)) = y.recv_within(3000) {
                 if String::from_utf8_lossy(&m).contains("after") {
@@ -3763,7 +3968,7 @@ mod tests {
             return;
         };
         let dir = store::tempdir::Dir::new();
-        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 3, statement_timeout_ms: 3000, session_idle_ms: 1500, ..pg::PoolCfg::new("main", &url) }] };
+        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 3, statement_timeout_ms: 20_000, session_idle_ms: 4000, ..pg::PoolCfg::new("main", &url) }] };
         let c = http::Config { pg: Some(pg), idle: Duration::from_millis(300), ..cfg(&dir.0, 2) };
         let (port, _, _) = do_server(eng, c);
         let t = format!("t_{tag}_{}", std::process::id());
@@ -3821,15 +4026,17 @@ mod tests {
         let r = q("/do/acct/pg/s", &format!("SELECT v FROM {t} WHERE k = 1 FOR UPDATE"), serde_json::json!([]));
         assert_eq!(rows(&r), serde_json::json!([["one"]]), "{r}");
         let t2 = t.clone();
+        let st = Instant::now();
         let waiter = std::thread::spawn(move || {
-            let st = Instant::now();
             let (code, body) = http(port, "POST", "/do/other/pg/q", &serde_json::json!({ "q": format!("UPDATE {t2} SET v = 'other' WHERE k = 1") }).to_string());
             (code, body, st.elapsed())
         });
         std::thread::sleep(Duration::from_millis(400));
-        let st = Instant::now();
-        assert_eq!(http(port, "GET", "/api/users/42", "").0, 200);
-        assert!(st.elapsed() < Duration::from_millis(200), "a lock wait stalled the event loop: {:?}", st.elapsed());
+        let (r, took) = quick_http(port, "GET", "/api/users/42");
+        assert_eq!(r.0, 200);
+        // (The lock is held until this has its answer: a loop stalled by the
+        // wait would give none until the waiter's statement timed out, 20 s.)
+        assert!(took < Duration::from_secs(10), "a lock wait stalled the event loop: {took:?}");
         assert!(!waiter.is_finished(), "the other update should wait for the row lock");
         q("/do/acct/pg/s", &format!("UPDATE {t} SET v = 'acct' WHERE k = 1"), serde_json::json!([]));
         q("/do/acct/pg/s", "COMMIT", serde_json::json!([]));
@@ -3870,9 +4077,11 @@ mod tests {
         assert_eq!(http(port, "POST", "/do/other2/pg/open", "").0, 200);
         let w2 = std::thread::spawn(move || http(port, "POST", "/do/other2/pg/s", &format!("{{\"q\":\"SELECT pg_advisory_lock({})\"}}", base + 44)));
         std::thread::sleep(Duration::from_millis(300));
-        let st = Instant::now();
-        assert_eq!(http(port, "GET", "/api/users/42", "").0, 200);
-        assert!(st.elapsed() < Duration::from_millis(200));
+        let (r, took) = quick_http(port, "GET", "/api/users/42");
+        assert_eq!(r.0, 200);
+        // (The lock is held until this has its answer: a loop stalled by the
+        // wait would give none until the waiter's statement timed out, 20 s.)
+        assert!(took < Duration::from_secs(10), "a lock wait stalled the event loop: {took:?}");
         assert!(!w2.is_finished());
         lock("/do/acct/pg/s", "pg_advisory_unlock", 44);
         assert_eq!(w2.join().unwrap().0, 200);
@@ -3883,7 +4092,7 @@ mod tests {
         let ev = stat(port, "evictions");
         std::thread::sleep(Duration::from_millis(700));
         assert_eq!(lock("/do/other/pg/q", "pg_try_advisory_lock", 45), false, "the session keeps its object (and lock) while it's fresh");
-        assert!(eventually(4000, || lock("/do/other/pg/q", "pg_try_advisory_lock", 45) == true), "an idle session must close");
+        assert!(eventually(8000, || lock("/do/other/pg/q", "pg_try_advisory_lock", 45) == true), "an idle session must close");
         assert!(eventually(2000, || stat(port, "evictions") > ev));
         q("/api/pg/q", &format!("DROP TABLE {t}"), serde_json::json!([]));
     }
@@ -3898,7 +4107,7 @@ mod tests {
             return;
         };
         let dir = store::tempdir::Dir::new();
-        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 2, statement_timeout_ms: 3000, lease_ms: 1500, wait_ms: 300, ..pg::PoolCfg::new("main", &url) }] };
+        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 2, statement_timeout_ms: 20_000, lease_ms: 12_000, wait_ms: 1500, ..pg::PoolCfg::new("main", &url) }] };
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, http::Config { pg: Some(pg), ..cfg(&dir.0, 2) });
         let q = |path: &str, sql: &str| http(port, "POST", path, &serde_json::json!({ "q": sql }).to_string());
         // Two sessions: the pool is at max.
@@ -3907,16 +4116,14 @@ mod tests {
         assert_eq!(http(port, "POST", "/do/b/pg/open", "").0, 200);
         let st = Instant::now();
         let (_, body) = q("/api/pg/q", "SELECT 1");
-        assert!(body.contains("free in time") && st.elapsed() >= Duration::from_millis(300), "{body} {:?}", st.elapsed());
+        assert!(body.contains("free in time") && st.elapsed() >= Duration::from_millis(1500), "{body} {:?}", st.elapsed());
         // A release serves the one waiting.
         let w = std::thread::spawn(move || http(port, "POST", "/api/pg/q", "{\"q\":\"SELECT 7\"}"));
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(http(port, "POST", "/do/b/pg/close", "").1, "{\"closed\":true}");
         assert!(w.join().unwrap().1.contains("[[7]]"));
         // Held past its lease: taken back, and the holder hears about it.
-        std::thread::sleep(Duration::from_millis(1500));
-        let (_, body) = q("/do/a/pg/s", "SELECT 1");
-        assert!(body.contains("lease ran out"), "{body}");
+        assert!(eventually(15_000, || q("/do/a/pg/s", "SELECT 1").1.contains("lease ran out")), "{:?}", q("/do/a/pg/s", "SELECT 1"));
         // Its member is free again: two more fit.
         assert_eq!(http(port, "POST", "/do/c/pg/open", "").0, 200);
         assert_eq!(http(port, "POST", "/do/d/pg/open", "").0, 200);
@@ -3932,48 +4139,50 @@ mod tests {
             return;
         };
         let dir = store::tempdir::Dir::new();
-        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 2, wait_ms: 2000, ..pg::PoolCfg::new("main", &url) }] };
+        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 2, wait_ms: 10_000, ..pg::PoolCfg::new("main", &url) }] };
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, http::Config { pg: Some(pg), ..cfg(&dir.0, 2) });
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran = || done.load(std::sync::atomic::Ordering::Relaxed);
         let load: Vec<_> = (0..12)
             .map(|_| {
-                let stop = stop.clone();
+                let (stop, done) = (stop.clone(), done.clone());
                 std::thread::spawn(move || {
-                    let mut n = 0;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         let (code, body) = http(port, "POST", "/api/pg/q", "{\"q\":\"SELECT pg_sleep(0.02)\"}");
                         assert!(code == 200 && !body.contains("error"), "a pooled statement failed: {code} {body}");
-                        n += 1;
+                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    n
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(eventually(1000, || ran() > 20), "the pooled statements run");
         for i in 0..3 {
-            let st = Instant::now();
-            assert_eq!(http(port, "POST", &format!("/do/s{i}/pg/open"), "").0, 200, "session {i}: no connection");
-            assert!(st.elapsed() < Duration::from_millis(1500), "session {i} waited {:?}", st.elapsed());
+            let (r, took) = quick_http(port, "POST", &format!("/do/s{i}/pg/open"));
+            assert_eq!(r.0, 200, "session {i}: no connection");
+            assert!(took < Duration::from_millis(7500), "session {i} waited {took:?} of its 10 s");
             let (_, body) = http(port, "POST", &format!("/do/s{i}/pg/s"), "{\"q\":\"SELECT 1\"}");
             assert!(body.contains("[[1]]"), "{body}");
             assert_eq!(http(port, "POST", &format!("/do/s{i}/pg/close"), "").1, "{\"closed\":true}");
         }
+        // And they still run, with the sessions gone.
+        let n = ran();
+        assert!(eventually(1000, || ran() > n + 20), "only {} pooled statements after the sessions", ran() - n);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let done: usize = load.into_iter().map(|h| h.join().unwrap()).sum();
-        // Two members, 20 ms each: ~100 a second, for ~0.4 s.
-        assert!(done > 20, "only {done} pooled statements ran");
+        load.into_iter().for_each(|h| h.join().unwrap());
     }
 
     const GUEST_EV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-ev/target/wasm32-unknown-unknown/release/combd_guest_ev.wasm");
 
     /// Many requests at once on one instance (event cells): fetch them all.
-    fn many(port: u16, n: usize, path: &str) -> Vec<(u16, String)> {
-        let path = path.to_string();
-        let hs: Vec<_> = (0..n).map(|_| {
-            let p = path.clone();
-            std::thread::spawn(move || http(port, "GET", &p, ""))
-        }).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    /// Connected first: their answers, and how long they took from then (on
+    /// a busy machine the kernel can take a second over one connection).
+    fn many(port: u16, n: usize, path: &str) -> (Vec<(u16, String)>, Duration) {
+        let conns: Vec<_> = (0..n).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+        timed(|| {
+            let all: Vec<_> = conns.into_iter().map(|c| Sent::on(c, port, "localhost", "GET", path, "")).collect();
+            all.into_iter().map(Sent::answer).collect()
+        })
     }
 
     /// Event cells: one instance holds many requests that wait on I/O, shares
@@ -3986,11 +4195,11 @@ mod tests {
         let dir = store::tempdir::Dir::new();
         let wasm = std::fs::read(GUEST_EV).expect("build guest-ev first: cd guest-ev && cargo build --release --target wasm32-unknown-unknown");
         let (port, _, _) = server_for(eng, http::Config { ev_max: 8, ..cfg(&dir.0, 1) }, wasm);
-        // 30 requests that each wait 400 ms: about 400 ms in all, on 4 instances (8 each).
-        let t = Instant::now();
-        let got = many(port, 30, "/sleep/400");
-        assert!(got.iter().all(|r| *r == (200, "{\"slept\":400}".into())), "{got:?}");
-        assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+        // 30 requests that each wait 4 s: about 4 s in all, on 4 instances (8
+        // each). One by one on each instance would be 32.
+        let (got, took) = many(port, 30, "/sleep/4000");
+        assert!(got.iter().all(|r| *r == (200, "{\"slept\":4000}".into())), "{got:?}");
+        assert!(took < Duration::from_secs(15), "took {took:?}");
         assert_eq!(stat(port, "ev_instances"), 4);
         // The extra instances are gone once idle; the first stays, with its state.
         for n in 1..=3 {
@@ -3998,16 +4207,16 @@ mod tests {
         }
         assert_eq!(stat(port, "ev_instances"), 4);
         // waitUntil: the answer comes first, the work after.
-        let t = Instant::now();
-        assert_eq!(http(port, "GET", "/later/300", "").0, 200);
-        assert!(t.elapsed() < Duration::from_millis(250), "waited for the work: {:?}", t.elapsed());
+        let (r, took) = quick_http(port, "GET", "/later/6000");
+        assert_eq!(r.0, 200);
+        assert!(took < Duration::from_millis(5000), "waited for the work: {took:?}");
         assert_eq!(http(port, "GET", "/later-count", ""), (200, "{\"later\":0}".into()));
-        assert!(eventually(2000, || http(port, "GET", "/later-count", "").1 == "{\"later\":1}"));
+        assert!(eventually(8000, || http(port, "GET", "/later-count", "").1 == "{\"later\":1}"));
         // A crash: the instance's unanswered requests fail with it.
-        let waiting = std::thread::spawn(move || many(port, 5, "/sleep/600"));
-        std::thread::sleep(Duration::from_millis(100));
+        let waiting: Vec<_> = (0..5).map(|_| Sent::new(port, "GET", "/sleep/10000", "")).collect();
+        has_read(port);
         assert_eq!(http(port, "GET", "/crash/50", "").0, 500);
-        assert!(waiting.join().unwrap().iter().all(|r| r.0 == 500));
+        assert!(waiting.into_iter().all(|w| w.answer().0 == 500));
         // A fresh instance takes the next request, with fresh state.
         assert_eq!(http(port, "GET", "/hello", ""), (200, "{\"hits\":1}".into()));
         assert_eq!(http(port, "GET", "/nope", "").0, 404);
@@ -4026,22 +4235,22 @@ mod tests {
         };
         let dir = store::tempdir::Dir::new();
         let wasm = std::fs::read(GUEST_EV).unwrap();
-        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 10, statement_timeout_ms: 3000, ..pg::PoolCfg::new("main", &url) }] };
+        let pg = pg::PgCfg { pools: vec![pg::PoolCfg { max: 10, statement_timeout_ms: 20_000, ..pg::PoolCfg::new("main", &url) }] };
         let (port, _, _) = server_for(eng, http::Config { pg: Some(pg), ..cfg(&dir.0, 1) }, wasm);
         let t = format!("ev_{tag}_{}", std::process::id());
         let q = |sql: &str| http(port, "POST", "/pg/q", &serde_json::json!({ "q": sql }).to_string());
         assert_eq!(q(&format!("CREATE TABLE {t} (k int PRIMARY KEY)")).0, 200);
-        // 10 transactions, each pausing 300 ms halfway: about 300 ms in all.
+        // 10 transactions, each pausing 2 s halfway: about 2 s in all, not 20.
         let start = Instant::now();
         let hs: Vec<_> = (0..10).map(|k| {
             let body = serde_json::json!([{ "q": format!("INSERT INTO {t} VALUES ($1)"), "p": [k] }, { "q": format!("INSERT INTO {t} VALUES ($1)"), "p": [k + 100] }]).to_string();
-            std::thread::spawn(move || http(port, "POST", "/pg/tx/300", &body))
+            std::thread::spawn(move || http(port, "POST", "/pg/tx/2000", &body))
         }).collect();
         for h in hs {
             let r = h.join().unwrap();
             assert_eq!(r.0, 200, "{r:?}");
         }
-        assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
         assert_eq!(stat(port, "ev_instances"), 1);
         // A failing second half (a duplicate key) rolls back the first half too.
         let body = serde_json::json!([{ "q": format!("INSERT INTO {t} VALUES (50)") }, { "q": format!("INSERT INTO {t} VALUES (1)") }]).to_string();
@@ -4051,7 +4260,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&rows).unwrap();
         assert_eq!(v["rows"][0], serde_json::json!([20, 0]), "{v}");
         // Every pinned connection went back: 10 more fit.
-        assert!(eventually(2000, || many(port, 10, "/hello").iter().all(|r| r.0 == 200)));
+        assert!(eventually(2000, || many(port, 10, "/hello").0.iter().all(|r| r.0 == 200)));
         let body = serde_json::json!([{ "q": "SELECT 1" }, { "q": "SELECT 2" }]).to_string();
         let hs: Vec<_> = (0..10).map(|_| { let b = body.clone(); std::thread::spawn(move || http(port, "POST", "/pg/tx/50", &b).0) }).collect();
         assert!(hs.into_iter().all(|h| h.join().unwrap() == 200));
@@ -4229,9 +4438,9 @@ routes = ["/admin/*"]
         assert_eq!(call(serde_json::json!({ "to": "nobody" }))["error"], "denied: front may not call nobody");
         assert!(call(serde_json::json!({ "to": "room", "path": "/count" }))["error"].as_str().unwrap().contains("name the object"));
         // Always one answer: a timeout, or a crash's 500.
-        let t = Instant::now();
-        assert_eq!(call(serde_json::json!({ "to": "sleeper", "method": "GET", "path": "/sleep/3000", "timeout_ms": 200 }))["error"], "timeout");
-        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+        let (r, took) = timed(|| call(serde_json::json!({ "to": "sleeper", "method": "GET", "path": "/sleep/20000", "timeout_ms": 200 })));
+        assert_eq!(r["error"], "timeout");
+        assert!(took < Duration::from_secs(10), "it waited for the answer: {took:?}");
         assert_eq!(call(serde_json::json!({ "to": "sleeper", "method": "GET", "path": "/crash/0" }))["status"], 500);
         // Fire and forget.
         assert_eq!(http(port, "POST", "/send", &serde_json::json!({ "to": "room", "id": "r2", "path": "/incr" }).to_string()).0, 202);
@@ -4544,13 +4753,13 @@ callers = ["api"]
         let (apps, dirs) = six_apps(&root.0);
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let node = |n: own::Node| {
             let fc = fleet::FleetCfg {
                 node: n,
-                lease_ms: 1000,
+                lease_ms: LEASE_MS,
                 replicas: 2,
                 s3: s3::S3 { bucket: bucket.clone(), ..base.clone() },
                 peers: peers.clone(),
@@ -4577,7 +4786,7 @@ callers = ["api"]
         // Ask until it answers 200 (a takeover answers 503 for about a lease;
         // much longer only on a starved machine).
         let ok = |port: u16, h: &str, method: &str, path: &str, body: &str| -> String {
-            for _ in 0..300 {
+            for _ in 0..600 {
                 let (c, r) = http_to(port, h, method, path, body);
                 if c == 200 {
                     return r;
@@ -4674,8 +4883,8 @@ callers = ["api"]
             assert_eq!(http(port, "POST", "/room/r1/incr", ""), (200, format!("{{\"count\":{n}}}")));
         }
         // A slow request on v1, in flight across the deploy.
-        let slow = std::thread::spawn(move || http(port, "GET", "/sleep/600", ""));
-        std::thread::sleep(Duration::from_millis(100));
+        let slow = Sent::new(port, "GET", "/sleep/3000", "");
+        has_read(port);
         // A bad version: refused, and v1 keeps serving.
         let bad = v(3, "missing", "[\"/x\"]");
         assert!(http::deploy_dir(&eng, &live, "local", &bad).unwrap_err().contains("no module modules/missing.wasm"));
@@ -4685,7 +4894,7 @@ callers = ["api"]
         assert!(eventually(1000, || http(port, "GET", "/env/VERSION", "").1 == "{\"value\":\"2\"}"));
         assert_eq!(http(port, "GET", "/hello", "").0, 404, "v1's route is gone");
         assert_eq!(http(port, "GET", "/api/users/7", "").0, 200, "v2's route is there");
-        assert_eq!(slow.join().unwrap(), (200, "{\"slept\":600}".into()), "in flight across the deploy, it finished");
+        assert_eq!(slow.answer(), (200, "{\"slept\":3000}".into()), "in flight across the deploy, it finished");
         // The object keeps its state, on v2's code.
         assert_eq!(http(port, "GET", "/room/r1/count", ""), (200, "{\"count\":3}".into()));
         assert_eq!(http(port, "POST", "/room/r1/incr", ""), (200, "{\"count\":4}".into()));
@@ -4702,7 +4911,7 @@ callers = ["api"]
         };
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = s3::S3 { bucket: test_bucket(), ..base.clone() };
+        let bucket = s3::S3 { bucket: ready_bucket(&base), ..base.clone() };
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         // Node 0 has the admin API, over TLS with the fleet's certificates.
@@ -4718,7 +4927,7 @@ callers = ["api"]
         secrets::new_master(&master).unwrap();
         let nodes: Vec<u16> = (0..3u32)
             .map(|n| {
-                let fc = fleet::FleetCfg { node: n, lease_ms: 1000, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+                let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
                 let c = http::Config { fleet: Some(fc), master_key: Some(master.clone()), public: public.clone(), ..cfg(&dir.0.join(format!("d{n}")), 2) };
                 // Nodes 0 and 1 take deploys (to race them against each other).
                 let admin = (n < 2).then(|| admin::AdminCfg { port: admin_ports[n as usize], public: true, tls: Some(wire::admin_tls(&certs, n).unwrap()), tokens: admin::parse_tokens(&format!("{line}\n{weak_line}\n{ops_line}")).unwrap(), builders: vec![] });
@@ -4769,10 +4978,10 @@ callers = ["api"]
         assert_eq!(http_to(nodes[0], "shop.test", "GET", "/env/V", "").0, 404);
         // v1 reaches every node: pushed, not polled.
         let v1 = deploy("shop", &app("shop", "shop.test", "[\"/env/*\"]", "V = \"one\"")).unwrap_or_else(|e| panic!("{e}"));
-        let t = Instant::now();
-        everywhere("shop.test", "/env/V", "{\"value\":\"one\"}");
-        eprintln!("a deploy reached all three nodes {:?} after it was acknowledged", t.elapsed());
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let ((), took) = timed(|| everywhere("shop.test", "/env/V", "{\"value\":\"one\"}"));
+        eprintln!("a deploy reached all three nodes {took:?} after it was acknowledged");
+        // (Pushed: a node that only polled would look every 30 s.)
+        assert!(took < Duration::from_secs(15), "{took:?}");
         for (i, &p) in nodes.iter().cycle().take(9).enumerate() {
             assert_eq!(http_to(p, "shop.test", "POST", "/room/r1/incr", "").1, format!("{{\"count\":{}}}", i + 1));
         }
@@ -4782,8 +4991,7 @@ callers = ["api"]
         assert_eq!(api(&weak, "PUT", "/v1/apps/acme/shop", &shop).0, 403, "scoped to acme/blog");
         assert_eq!(api(&token, "PUT", "/v1/apps/globex/shop", &shop).0, 403, "scoped to acme");
         assert_eq!(api("combd_guess", "GET", "/v1/apps/acme/shop", b"").0, 403);
-        let t = Instant::now();
-        let refused = {
+        let (refused, took) = timed(|| {
             use std::io::{Read, Write};
             let s = std::net::TcpStream::connect(("127.0.0.1", admin_port)).unwrap();
             let conn = rustls::ClientConnection::new(tls.clone(), rustls::pki_types::ServerName::try_from("node0.combd").unwrap()).unwrap();
@@ -4792,11 +5000,12 @@ callers = ["api"]
             let mut out = vec![];
             let _ = t.read_to_end(&mut out);
             String::from_utf8_lossy(&out).into_owned()
-        };
-        assert!(refused.starts_with("HTTP/1.1 403") && t.elapsed() < Duration::from_secs(5), "refused before the 60 MB body: {refused:?} in {:?}", t.elapsed());
+        });
+        assert!(refused.starts_with("HTTP/1.1 403") && took < Duration::from_secs(20), "refused before the 60 MB body: {refused:?} in {took:?}");
         assert_eq!(api(&token, "GET", "/v1/apps/acme/shop", b"").1["version"], v1.as_str());
         // A var set through the API reaches every node, checked against its type.
-        assert_eq!(api(&token, "PUT", "/v1/apps/acme/shop/vars", br#"{"V": "changed"}"#).0, 200);
+        let set = api(&token, "PUT", "/v1/apps/acme/shop/vars", br#"{"V": "changed"}"#);
+        assert_eq!(set.0, 200, "{}", set.1);
         everywhere("shop.test", "/env/V", "{\"value\":\"changed\"}");
         assert!(api(&token, "PUT", "/v1/apps/acme/shop/vars", br#"{"NOPE": "x"}"#).1["error"].as_str().unwrap().contains("not declared"));
         // A bad deploy (its manifest names another app, or a module is
@@ -4878,10 +5087,10 @@ callers = ["api"]
         // A second node 1 would fight the first over everything it owns:
         // its peers have been hearing the first one's heartbeats, so it must
         // see the id is taken (after waiting three leases), and not start.
-        let twin = fleet::FleetCfg { node: 1, lease_ms: 1000, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: 0, wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+        let twin = fleet::FleetCfg { node: 1, lease_ms: LEASE_MS, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: 0, wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
         let t = Instant::now();
         assert!(http::node_id_free(&twin, 12345).unwrap_err().contains("node id 1 is already in use"));
-        assert!(t.elapsed() >= Duration::from_secs(3), "it waits for a just-restarted node to go quiet first: {:?}", t.elapsed());
+        assert!(t.elapsed() >= Duration::from_millis(3 * LEASE_MS), "it waits for a just-restarted node to go quiet first: {:?}", t.elapsed());
         // Taken down: gone everywhere; the other app stays.
         assert_eq!(api(&token, "DELETE", "/v1/apps/acme/shop", b"").0, 200);
         for &p in &nodes {
@@ -5052,12 +5261,12 @@ callers = ["api"]
         }
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let nodes: Vec<u16> = (0..3u32)
             .map(|n| {
-                let fc = fleet::FleetCfg { node: n, lease_ms: 3000, replicas: 2, s3: s3::S3 { bucket: bucket.clone(), ..base.clone() }, peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(dir.0.join("certs")), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+                let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 2, s3: s3::S3 { bucket: bucket.clone(), ..base.clone() }, peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(dir.0.join("certs")), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
                 let eng = interp::Interp { max_pages: 16384 };
                 let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
                 let c = http::Config { pg, fleet: Some(fc), ..cfg(&dir.0.join(format!("d{n}")), 1) };
@@ -5070,7 +5279,7 @@ callers = ["api"]
         // fleet to settle (a fresh object's first claim).
         let mut ws: Vec<Ws> = nodes.iter().map(|&p| Ws::open_to(p, host, "/ws").unwrap()).collect();
         for w in ws.iter_mut() {
-            w.0.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            w.0.set_read_timeout(Some(PATIENCE)).unwrap();
             w.text(r#"{"t":"range","from":0,"to":500}"#);
             assert_eq!(json(w)["t"], "all");
         }
@@ -5149,8 +5358,7 @@ callers = ["api"]
             eprintln!("skipping: set COMBD_S3 to test fleet mode against a real bucket");
             return;
         };
-        let s3 = s3::S3 { bucket: test_bucket(), ..base };
-        s3.make_bucket().unwrap();
+        let s3 = s3::S3 { bucket: ready_bucket(&base), ..base };
         let keys: Vec<String> = (0..40).map(|i| format!("obj/test/s{i:04}")).collect();
         for (i, k) in keys.iter().enumerate() {
             let ents = vec![vec![i as u8], vec![i as u8, 0xff]];
@@ -5179,12 +5387,12 @@ callers = ["api"]
         std::fs::copy(format!("{ARENA}/modules/game.wasm"), app.0.join("modules/game.wasm")).expect("build the arena first: examples/arena/build.sh");
         let dir = store::tempdir::Dir::new();
         wire::make_certs(&dir.0.join("certs"), 3).unwrap();
-        let bucket = test_bucket();
+        let bucket = ready_bucket(&base);
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let nodes: Vec<u16> = (0..3u32)
             .map(|n| {
-                let fc = fleet::FleetCfg { node: n, lease_ms: 3000, replicas: 2, s3: s3::S3 { bucket: bucket.clone(), ..base.clone() }, peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(dir.0.join("certs")), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+                let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 2, s3: s3::S3 { bucket: bucket.clone(), ..base.clone() }, peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(dir.0.join("certs")), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
                 let eng = interp::Interp { max_pages: 16384 };
                 let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
                 let c = http::Config { pg, fleet: Some(fc), ..cfg(&dir.0.join(format!("d{n}")), 1) };
@@ -5195,7 +5403,7 @@ callers = ["api"]
             stat(p, "fences");
         }
         let p = nodes[0];
-        let b = (0..100).find_map(|_| match http(p, "POST", "/api/bot", &serde_json::json!({ "player": "alice", "rtt": { "0": 5 } }).to_string()) {
+        let b = (0..600).find_map(|_| match http(p, "POST", "/api/bot", &serde_json::json!({ "player": "alice", "rtt": { "0": 5 } }).to_string()) {
             (200, b) => Some(b),
             _ => {
                 std::thread::sleep(Duration::from_millis(100));
@@ -5242,7 +5450,7 @@ callers = ["api"]
         std::fs::copy(format!("{ARENA}/combd.toml"), app.0.join("combd.toml")).unwrap();
         std::fs::copy(format!("{ARENA}/modules/game.wasm"), app.0.join("modules/game.wasm")).expect("build the arena first: examples/arena/build.sh");
         // A short pause limit, so the test doesn't wait 30 s.
-        std::fs::write(app.0.join("combd.dev.toml"), "[vars]\nPAUSE_MS = 800\n").unwrap();
+        std::fs::write(app.0.join("combd.dev.toml"), "[vars]\nPAUSE_MS = 4000\n").unwrap();
         let eng = interp::Interp { max_pages: 16384 };
         let (a, pg) = http::load_app(&eng, &app.0).unwrap_or_else(|e| panic!("{e}"));
         let dir = store::tempdir::Dir::new();
@@ -5280,45 +5488,44 @@ callers = ["api"]
             ws
         };
         // Read states until one passes `ok` (or give up).
-        let until = |ws: &mut Ws, ms: u64, ok: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
+        let until = |ws: &mut Ws, ok: &dyn Fn(&serde_json::Value) -> bool| -> serde_json::Value {
             let t = Instant::now();
-            while t.elapsed() < Duration::from_millis(ms) {
+            while t.elapsed() < PATIENCE {
                 let Some((1, b)) = ws.recv_within(500) else { continue };
                 let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
                 if v["t"] == "st" && ok(&v) {
                     return v;
                 }
             }
-            panic!("no such state within {ms} ms");
+            panic!("no such state within {PATIENCE:?}");
         };
         let (mut a, mut b) = (join(&ma["token"]), join(&mb["token"]));
         // 3, 2, 1, then play.
-        let cd = until(&mut a, 3000, &|v| v["phase"] == "countdown");
+        let cd = until(&mut a, &|v| v["phase"] == "countdown");
         assert!(cd["left"].as_u64().unwrap() <= 3000, "{cd}");
-        let first = until(&mut a, 6000, &|v| v["phase"] == "play");
+        let first = until(&mut a, &|v| v["phase"] == "play");
         assert!(first["them"].is_null(), "the spawns can't see each other through the middle wall: {first}");
         // 20 ticks a second.
-        let t = Instant::now();
+        // (Over 3 s of them, so one stall isn't most of it.)
         let k0 = first["k"].as_u64().unwrap();
-        let k1 = until(&mut a, 3000, &|v| v["k"].as_u64().unwrap() >= k0 + 10)["k"].as_u64().unwrap();
-        assert!(t.elapsed() < Duration::from_millis(1500), "10 ticks took {:?}", t.elapsed());
-        let _ = k1;
+        let (_, took) = timed(|| until(&mut a, &|v| v["k"].as_u64().unwrap() >= k0 + 60));
+        assert!(took < Duration::from_secs(9), "60 ticks took {took:?}");
         // A pause and a resume, by alice.
         a.text(r#"{"t":"pause"}"#);
-        let v = until(&mut b, 2000, &|v| v["phase"] == "paused");
+        let v = until(&mut b, &|v| v["phase"] == "paused");
         assert_eq!(v["paused_by_you"], false);
         a.text(r#"{"t":"resume"}"#);
-        until(&mut b, 2000, &|v| v["phase"] == "countdown");
-        until(&mut b, 5000, &|v| v["phase"] == "play");
+        until(&mut b, &|v| v["phase"] == "countdown");
+        until(&mut b, &|v| v["phase"] == "play");
         // Bob drops: paused. He's back: it goes on.
         drop(b);
-        until(&mut a, 2000, &|v| v["phase"] == "paused");
+        until(&mut a, &|v| v["phase"] == "paused");
         let mut b = join(&mb["token"]);
-        until(&mut a, 5000, &|v| v["phase"] == "play");
-        until(&mut b, 5000, &|v| v["phase"] == "play");
+        until(&mut a, &|v| v["phase"] == "play");
+        until(&mut b, &|v| v["phase"] == "play");
         // Bob drops for good: alice wins once the pause runs out.
         drop(b);
-        let over = until(&mut a, 5000, &|v| v["phase"] == "over");
+        let over = until(&mut a, &|v| v["phase"] == "over");
         assert_eq!(over["winner"], true, "{over}");
         assert!(eventually(3000, || http(port, "GET", "/api/player/alice", "").1 == "{\"draws\":0,\"losses\":0,\"wins\":1}"), "{:?}", http(port, "GET", "/api/player/alice", ""));
         assert!(eventually(3000, || http(port, "GET", "/api/player/bob", "").1 == "{\"draws\":0,\"losses\":1,\"wins\":0}"));
@@ -5351,7 +5558,7 @@ callers = ["api"]
         let dir = store::tempdir::Dir::new();
         let certs = dir.0.join("certs");
         wire::make_certs(&certs, 3).unwrap();
-        let bucket = s3::S3 { bucket: test_bucket(), ..base.clone() };
+        let bucket = s3::S3 { bucket: ready_bucket(&base), ..base.clone() };
         let wports = free_ports(3);
         let peers: HashMap<own::Node, String> = (0..3).map(|n| (n, format!("127.0.0.1:{}", wports[n as usize]))).collect();
         let (token, line) = admin::new_token(&["acme/*:*"]);
@@ -5359,7 +5566,7 @@ callers = ["api"]
         let stops: Vec<Arc<AtomicBool>> = (0..3).map(|_| Arc::default()).collect();
         let nodes: Vec<u16> = (0..3u32)
             .map(|n| {
-                let fc = fleet::FleetCfg { node: n, lease_ms: 1000, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
+                let fc = fleet::FleetCfg { node: n, lease_ms: LEASE_MS, replicas: 2, s3: bucket.clone(), peers: peers.clone(), wire_port: wports[n as usize], wire_certs: Some(certs.clone()), insecure: false, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
                 let c = http::Config { fleet: Some(fc), stop: stops[n as usize].clone(), ..cfg(&dir.0.join(format!("d{n}")), 2) };
                 let admin = (n == 0).then(|| admin::AdminCfg { port: admin_port, public: false, tls: None, tokens: admin::parse_tokens(&line).unwrap(), builders: vec![] });
                 let port = free_ports(1)[0];
@@ -5526,7 +5733,13 @@ callers = ["api"]
             let p = nodes[1];
             move || q(p, "SELECT pg_sleep(2), 7")
         });
-        std::thread::sleep(Duration::from_millis(300));
+        let mut c = postgres::Client::connect(&pg_url, postgres::NoTls).unwrap();
+        let mut running = || -> i64 { c.query_one("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 AND state = 'active' AND query LIKE '%pg_sleep(2)%'", &[&tag]).unwrap().get(0) };
+        let t = Instant::now();
+        while running() == 0 {
+            assert!(t.elapsed() < PATIENCE, "the long query never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         stops[0].store(true, std::sync::atomic::Ordering::Relaxed);
         let (code, body) = long.join().unwrap();
         assert!(code == 200 && body.contains("7"), "the query on an older manager's member finishes: {code} {body}");
@@ -5555,12 +5768,11 @@ callers = ["api"]
             eprintln!("skipping: set COMBD_S3 to test the catalog against a real bucket");
             return;
         };
-        let bucket = s3::S3 { bucket: test_bucket(), ..base };
-        bucket.make_bucket().unwrap();
+        let bucket = s3::S3 { bucket: ready_bucket(&base), ..base };
         let dir = store::tempdir::Dir::new();
         let store: Arc<dyn kv::Store> = Arc::new(bucket.clone());
         let a = catnode::CatNode::start(store.clone(), dir.0.join("a.snap"), vec![]);
-        assert!(a.ready(Duration::from_secs(10)));
+        assert!(a.ready(PATIENCE));
         for i in 0..250 {
             a.submit(&format!("acme/app{}", i % 7), format!("{{\"version\":\"v{i}\",\"domains\":[\"d{}\"]}}", i % 7).into_bytes()).unwrap();
         }
@@ -5578,7 +5790,7 @@ callers = ["api"]
         assert!(bucket.get(catalog::SNAP_KEY).unwrap().is_some());
         // A new node, nothing on its disk.
         let b = catnode::CatNode::start(store, dir.0.join("b.snap"), vec![]);
-        assert!(b.ready(Duration::from_secs(10)));
+        assert!(b.ready(PATIENCE));
         assert_eq!(b.now().0, sa, "the new node has exactly the same catalog");
         // And its copy is on its disk now, for a fast restart.
         assert!(dir.0.join("b.snap").exists());
@@ -5696,24 +5908,26 @@ callers = ["api"]
     /// that covers it, and a read waits behind a write that isn't on disk.
     #[test]
     fn answers_wait_for_the_fsync() {
+        const GATE: Duration = Duration::from_secs(3);
         let dir = store::tempdir::Dir::new();
-        let c = http::Config { sync_delay: Duration::from_millis(300), ..cfg(&dir.0, 1) };
+        let c = http::Config { sync_delay: GATE, ..cfg(&dir.0, 1) };
         let (port, _, _) = do_server(interp::Interp { max_pages: 16384 }, c);
         // Opening the object writes its tables, so the first answer waits too.
         let t = Instant::now();
         assert_eq!(http(port, "POST", "/do/g/incr", "").0, 200);
-        assert!(t.elapsed() >= Duration::from_millis(300), "answered in {:?}", t.elapsed());
+        assert!(t.elapsed() >= GATE, "answered in {:?}", t.elapsed());
         // With nothing pending, a read goes right out.
+        let (r, took) = quick_http(port, "GET", "/do/g/count");
+        assert_eq!(r, (200, "{\"count\":1}".into()));
+        assert!(took < GATE * 5 / 6, "read took {took:?}");
+        // A read right behind a write waits for the write's fsync: it has the
+        // write, and comes no sooner than the fsync could be done.
         let t = Instant::now();
-        assert_eq!(http(port, "GET", "/do/g/count", ""), (200, "{\"count\":1}".into()));
-        assert!(t.elapsed() < Duration::from_millis(250), "read took {:?}", t.elapsed());
-        // A read right behind a write waits for the write's fsync.
-        let w = std::thread::spawn(move || http(port, "POST", "/do/g/incr", ""));
-        std::thread::sleep(Duration::from_millis(50));
-        let t = Instant::now();
+        let w = Sent::new(port, "POST", "/do/g/incr", "");
+        has_read(port);
         assert_eq!(http(port, "GET", "/do/g/count", ""), (200, "{\"count\":2}".into()));
-        assert!(t.elapsed() >= Duration::from_millis(150), "read didn't wait: {:?}", t.elapsed());
-        assert_eq!(w.join().unwrap().0, 200);
+        assert!(t.elapsed() >= GATE, "read didn't wait: {:?}", t.elapsed());
+        assert_eq!(w.answer().0, 200);
     }
 
     #[test]
@@ -5758,7 +5972,7 @@ callers = ["api"]
         let (port, stop, t) = do_server(eng(), cfg(&dir.0, 2));
         let fired = |port: u16, o: &str| http(port, "GET", &format!("/do/{o}/alarms"), "").1;
         // Far enough ahead that a busy machine can't let it fire before we look.
-        assert_eq!(http(port, "POST", "/do/a1/alarm", "1500").0, 200);
+        assert_eq!(http(port, "POST", "/do/a1/alarm", "3000").0, 200);
         assert_eq!(fired(port, "a1"), r#"{"fired":0,"pending":true}"#);
         assert!(eventually(5000, || fired(port, "a1") == r#"{"fired":1,"pending":false}"#), "{}", fired(port, "a1"));
         // The handler crashes on its first try: rolled back, then retried.

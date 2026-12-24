@@ -93,7 +93,8 @@ can't tell.
 Run it every minute from cron, with the node's own environment and
 `COMBD_ALERTS`. It checks the next node answers, and tells the places in
 that file when it goes down, every hour while it's down, and when it's
-back. `combd watch test` sends a test alert to each place. See
+back. It warns too when the node's TLS certificate is within 21 days of
+its end. `combd watch test` sends a test alert to each place. See
 [Alerts](stats.md#alerts).
 
 ### `combd bucket-check`

@@ -41,6 +41,9 @@ fn takes_bytes(boot: u64) -> bool {
     boot >> 32 == BYTES_BOOT >> 32
 }
 
+/// How long to wait to connect to a peer. (Longer in the tests, as
+/// `s3::CONNECT` is.)
+const DIAL: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 500 });
 const LISTENER: Token = Token(usize::MAX);
 const WAKE: Token = Token(usize::MAX - 1);
 
@@ -367,13 +370,13 @@ impl<S: Sink> Hub<S> {
         }
     }
 
-    /// ponytail: the dial is blocking (500 ms at most per address), on the
+    /// ponytail: the dial is blocking (`DIAL` at most per address), on the
     /// hub thread.
     fn connect(&mut self, node: Node) -> Option<usize> {
         use std::net::ToSocketAddrs;
         let addr = self.peers.get(&node)?;
         // Try every address the name gives (localhost may be IPv6 first).
-        let s = addr.to_socket_addrs().ok()?.find_map(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(500)).ok());
+        let s = addr.to_socket_addrs().ok()?.find_map(|a| std::net::TcpStream::connect_timeout(&a, DIAL).ok());
         let Some(s) = s else {
             eprintln!("wire: can't reach node {node} at {addr}");
             return None;
@@ -605,26 +608,26 @@ mod tests {
         let (a, ra) = hub(port[0], &peers, Some(load_tls(&dir.0.join("fleet"), 0).unwrap()));
         let (_b, _rb) = hub(port[1], &peers, Some(load_tls(&dir.0.join("fleet"), 1).unwrap()));
         a.send(1, Frame::Forward { id: 7, name: "room".into(), req: "do GET /count".into() }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (7, Reply::new(200, "room:do GET /count")));
+        assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap(), (7, Reply::new(200, "room:do GET /count")));
         // Big frames both ways (rustls's default 64 KB send cap broke them).
         let big = "x".repeat(1 << 20);
         a.send(1, Frame::Forward { id: 12, name: "room".into(), req: big.as_str().into() }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (12, Reply::new(200, format!("room:{big}"))));
+        assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap(), (12, Reply::new(200, format!("room:{big}"))));
         a.send(1, Frame::Peer { id: 10, call: PeerCall::Fence { obj: 1, epoch: 2 } }, 0);
-        assert_eq!(ra.recv_timeout(Duration::from_secs(5)).unwrap(), (10, Reply::new(200, "peer")));
+        assert_eq!(ra.recv_timeout(Duration::from_secs(60)).unwrap(), (10, Reply::new(200, "peer")));
 
         // A node with a certificate from another CA gets nothing through.
         let (x, rx) = hub(port[2], &peers, Some(load_tls(&dir.0.join("other"), 0).unwrap()));
         x.send(1, Frame::Forward { id: 8, name: "room".into(), req: "do GET /count".into() }, 0);
-        let (id, Reply { status, .. }) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (id, Reply { status, .. }) = rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!((id, status), (8, 503), "a stranger's request must fail");
         x.send(1, Frame::Peer { id: 11, call: PeerCall::Fence { obj: 1, epoch: 2 } }, 0);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (11, Reply::new(503, "peer")), "a stranger's peer call is lost");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(60)).unwrap(), (11, Reply::new(503, "peer")), "a stranger's peer call is lost");
 
         // Nor does a plain-TCP node.
         let (p, rp) = hub(port[3], &peers, None);
         p.send(1, Frame::Forward { id: 9, name: "room".into(), req: "do GET /count".into() }, 0);
-        let (id, Reply { status, .. }) = rp.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (id, Reply { status, .. }) = rp.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!((id, status), (9, 503), "a plain-TCP request must fail");
     }
 

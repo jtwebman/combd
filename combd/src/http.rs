@@ -485,9 +485,10 @@ const ALARM_SCAN: Duration = Duration::from_secs(30);
 /// floor leaves room for the owner's own work: a fresh object's start is a
 /// few bucket calls first, and a bucket can be an ocean away. (A dead owner
 /// is found by its silence, not by this.)
-const FORWARD_MIN: Duration = Duration::from_secs(5);
-const FORWARD_MAX: Duration = Duration::from_secs(30);
-const FORWARD_FIRST: Duration = Duration::from_secs(5);
+/// (Longer in the tests, as `s3::CONNECT` is.)
+const FORWARD_MIN: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
+const FORWARD_MAX: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 30 });
+const FORWARD_FIRST: Duration = FORWARD_MIN;
 
 /// Bucket I/O is slow and parallel; these threads do it.
 const BUCKET_THREADS: usize = 32;
@@ -1781,13 +1782,13 @@ fn start_fleet(fc: FleetCfg, loops: &[(Sender<Msg>, Arc<LoopWaker>)], threads: u
     // The startup storage test: never serve on a bucket that can't do CAS.
     if let Err(e) = fc.s3.check_once(data) {
         eprintln!("combd     the bucket at {} failed the storage test: {e}", fc.s3.host);
-        std::process::exit(1);
+        crate::fleet::stop_node();
     }
     println!("combd     node {} in a fleet, bucket {} passed the storage test", fc.node, fc.s3.host);
     let boot = wire::boot_number(rand_u64());
     if let Err(e) = node_id_free(&fc, boot) {
         eprintln!("combd     {e}");
-        std::process::exit(1);
+        crate::fleet::stop_node();
     }
     let (tx, rx) = channel::<Job>();
     let rx = Arc::new(Mutex::new(rx));
@@ -1847,7 +1848,7 @@ fn start_fleet(fc: FleetCfg, loops: &[(Sender<Msg>, Arc<LoopWaker>)], threads: u
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("combd     can't load the wire certificates from {}: {e}", dir.display());
-                std::process::exit(1);
+                crate::fleet::stop_node();
             }
         },
         None if fc.insecure => {
@@ -1856,7 +1857,7 @@ fn start_fleet(fc: FleetCfg, loops: &[(Sender<Msg>, Arc<LoopWaker>)], threads: u
         }
         None => {
             eprintln!("combd     set COMBD_WIRE_CERTS (see `combd wire-certs`), or COMBD_WIRE_INSECURE=1 for plain TCP");
-            std::process::exit(1);
+            crate::fleet::stop_node();
         }
     };
     // The peer store first: the wire hands it calls as soon as it's up. If
@@ -1872,11 +1873,11 @@ fn start_fleet(fc: FleetCfg, loops: &[(Sender<Msg>, Arc<LoopWaker>)], threads: u
     };
     if let Err(e) = fc.s3.put(&own::lease_key(fc.node), (cur + 1).to_string().as_bytes(), &crate::s3::Cond::Any) {
         eprintln!("combd     can't write this node's lease: {e}");
-        std::process::exit(1);
+        crate::fleet::stop_node();
     }
     let mut disk = DiskPeers::open(&data.join("peers"), ran_before).unwrap_or_else(|e| {
         eprintln!("combd     can't open the peer store: {e}");
-        std::process::exit(1);
+        crate::fleet::stop_node();
     });
     // Read leases: half a lease, so a takeover waits at most that much more.
     disk.promise(fc.lease_ms / 2);

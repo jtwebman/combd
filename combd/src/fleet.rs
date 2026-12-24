@@ -643,7 +643,17 @@ pub fn serve_peers<B: Send + 'static>(
 /// rather than answer without the entry on disk.
 fn fatal(e: std::io::Error) -> ! {
     eprintln!("combd     the peer store can't write: {e}");
-    std::process::exit(1);
+    stop_node()
+}
+
+/// The node can't go on: the process ends, and whoever started it says so.
+/// In a test the process is every other test's too: there it's a panic, so
+/// one test fails, by name, and not all of them with no word.
+pub fn stop_node() -> ! {
+    if cfg!(test) {
+        panic!("the node would have stopped (why is printed above)");
+    }
+    std::process::exit(1)
 }
 
 #[cfg(test)]

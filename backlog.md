@@ -16,7 +16,17 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
 - `combd-sdk` on crates.io (JT's account). A trademark search for the name.
 - The TLS certificate renews by itself: it expires 2027-03-23.
   `combd watch` warns before a certificate ends.
-- Tests that fail on a busy machine and hold up a push.
+- Suspected bugs, seen while making the tests steady (each needs a test that
+  shows it first):
+  - A second node with the same id can start: `node_id_free` takes one window
+    with no reply (a third of a lease) as "the id is free". `deploys_reach_every_node`
+    can fail on a busy machine because of it, and is left strict.
+  - A WebSocket message can vanish: if the object's owner refuses it or
+    answers late, it's dropped and the socket stays open, so the sender never
+    knows (read in `http.rs`, not yet shown).
+  - The limits on a statement (100 ms) and on a request's host time (1 s) are
+    wall time, so a busy machine can stop a request that did little.
+    `a_big_wal_is_checkpointed_once` may fail there for this reason.
 - Articles: the 11 days down and the $90 of writes; moving off celld.
 
 ## 0.2.0, in order: ready to host a real product

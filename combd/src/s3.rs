@@ -44,16 +44,26 @@ pub(crate) struct Conn {
 /// more than this many.
 const KEEP_IDLE: Duration = Duration::from_secs(10);
 const MAX_POOLED: usize = 16;
+/// How long to wait to connect, and for each read and write. Longer in the
+/// tests: what they check isn't these, and on a busy Mac whose connections
+/// go through a filter (a VPN's, an antivirus's), one to this same machine
+/// can take seconds.
+const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 2 });
+const IO: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
 
 /// HTTPS: Mozilla's root certificates, made once.
 pub fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
     static C: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     C.get_or_init(|| {
-        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-        let c = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("TLS versions").with_root_certificates(roots).with_no_client_auth();
+        let c = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().expect("TLS versions").with_root_certificates(roots()).with_no_client_auth();
         std::sync::Arc::new(c)
     })
     .clone()
+}
+
+/// Mozilla's root certificates.
+pub fn roots() -> rustls::RootCertStore {
+    rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -217,7 +227,7 @@ impl S3 {
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the bucket's name doesn't resolve");
         let addr = if self.host.contains(':') { self.host.clone() } else { format!("{}:{}", self.host, if self.tls { 443 } else { 80 }) };
         for a in addr.to_socket_addrs()? {
-            match TcpStream::connect_timeout(&a, Duration::from_secs(2)) {
+            match TcpStream::connect_timeout(&a, CONNECT) {
                 Ok(c) => {
                     s = Some(c);
                     break;
@@ -226,8 +236,8 @@ impl S3 {
             }
         }
         let s = s.ok_or(last)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        s.set_read_timeout(Some(IO))?;
+        s.set_write_timeout(Some(IO))?;
         s.set_nodelay(true)?;
         let s: Box<dyn ReadWrite + Send> = if self.tls {
             let name = rustls::pki_types::ServerName::try_from(self.host.split(':').next().unwrap_or_default().to_string()).map_err(std::io::Error::other)?;
@@ -453,16 +463,16 @@ impl S3 {
         }
         // The race: exactly one of 16 writers may win, for each kind.
         let race = |cond: Cond, key: String| -> Result<usize, String> {
-            let wins: Vec<bool> = std::thread::scope(|sc| {
+            let puts: Vec<_> = std::thread::scope(|sc| {
                 let hs: Vec<_> = (0..16)
                     .map(|i| {
                         let (cond, key) = (cond.clone(), key.clone());
-                        sc.spawn(move || matches!(self.put(&key, format!("racer {i}").as_bytes(), &cond), Ok(Ok(_))))
+                        sc.spawn(move || self.put(&key, format!("racer {i}").as_bytes(), &cond))
                     })
                     .collect();
                 hs.into_iter().map(|h| h.join().unwrap()).collect()
             });
-            Ok(wins.into_iter().filter(|w| *w).count())
+            winners(puts).map_err(e)
         };
         let n = race(Cond::IfMatch(second), k.clone())?;
         if n != 1 {
@@ -476,6 +486,17 @@ impl S3 {
         let _ = self.delete(&k);
         let _ = self.delete(&format!("{k}-fresh"));
         Ok(())
+    }
+}
+
+/// How many of the storage test's racing writes won. None, with some of them
+/// unanswered, is an error: one of those may have won. That's a bucket out
+/// of reach, not one that breaks its promise.
+fn winners(puts: Vec<Io<Result<String, ()>>>) -> Io<usize> {
+    let won = puts.iter().filter(|p| matches!(p, Ok(Ok(_)))).count();
+    match puts.into_iter().find_map(|p| p.err()) {
+        Some(x) if won == 0 => Err(x),
+        _ => Ok(won),
     }
 }
 
@@ -604,13 +625,26 @@ mod tests {
             eprintln!("skipping: set COMBD_S3 to test against a real bucket");
             return;
         };
-        s3.check().unwrap();
+        crate::tests::bucket_passes(&s3);
         for i in 0..1005 {
             s3.put(&format!("_combd/list/{i:05}"), b"x", &Cond::Any).unwrap().unwrap();
         }
         let keys = s3.list("_combd/list/").unwrap();
         assert_eq!(keys.len(), 1005, "listing pages past 1,000 keys");
         assert_eq!(keys[0], "_combd/list/00000");
+    }
+
+    /// A race nobody is seen to win is the bucket's fault only if it
+    /// answered everyone; two winners always is.
+    #[test]
+    fn an_unanswered_race_is_not_a_lost_one() {
+        let won = || Ok(Ok("etag".to_string()));
+        let lost = || Ok(Err(()));
+        let no_answer = || Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"));
+        assert_eq!(winners(vec![won(), lost(), no_answer()]).unwrap(), 1);
+        assert_eq!(winners(vec![won(), won(), no_answer()]).unwrap(), 2);
+        assert_eq!(winners(vec![lost(), lost()]).unwrap(), 0);
+        assert!(winners(vec![lost(), no_answer()]).is_err());
     }
 
     #[test]

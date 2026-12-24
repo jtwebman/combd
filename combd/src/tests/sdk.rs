@@ -74,12 +74,11 @@ fn async_requests_wait_together() {
     get(port, "/hits");
     let ms = 400;
     for n in [1, 10, 100] {
-        let t = Instant::now();
-        let got = many(port, n, &format!("/sleep/{ms}"));
-        println!("{n} requests, each waiting {ms} ms: {} ms in all", t.elapsed().as_millis());
+        let (got, took) = many(port, n, &format!("/sleep/{ms}"));
+        println!("{n} requests, each waiting {ms} ms: {} ms in all", took.as_millis());
         assert!(got.iter().all(|r| *r == (200, format!("{{\"slept\":{ms}}}"))), "{got:?}");
     }
-    let met = many(port, 50, "/meet/50");
+    let (met, _) = many(port, 50, "/meet/50");
     assert!(met.iter().all(|r| r.0 == 200), "{met:?}");
     // And many waits in one request.
     let t = Instant::now();
@@ -111,7 +110,7 @@ fn async_work_after_the_answer_and_a_crash() {
     let waiting = std::thread::spawn(move || many(port, 5, "/meet/1000"));
     assert!(eventually(25_000, || get(port, "/held").1["reqs"] == 6));
     assert_eq!(get(port, "/panic/20").0, 500);
-    assert!(waiting.join().unwrap().iter().all(|r| r.0 == 500));
+    assert!(waiting.join().unwrap().0.iter().all(|r| r.0 == 500));
     assert_eq!(get(port, "/hits").1, json!({ "hits": 1 }), "a fresh one");
     // `call` and `send`, to an object in the same module.
     let r = post(port, "/call", json!({ "to": "object", "id": "a", "method": "GET", "path": "/kv" })).1;

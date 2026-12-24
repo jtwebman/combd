@@ -23,6 +23,9 @@
 - Fixed: a plain `send` from an event module said it was queued and was
   dropped, and after 16 MB of them every one was refused. And a crash in one
   logs its reason and what it printed, as other modules' crashes do.
+- `combd watch` warns when the TLS certificate a node serves is near its
+  end: 21 days before, then daily, urgently from 7 days, and once when a
+  new one is there. A webhook's alert has a `severity` now.
 
 ## 0.1.0 (2026-12-23)
 
