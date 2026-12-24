@@ -60,12 +60,22 @@ pub struct Ask<'a> {
 pub const KINDS: &[Kind] = &[
     crate::cron::KIND,
     crate::queue::KIND,
+    crate::topic::KIND,
     #[cfg(test)]
     crate::tests::builtin::TALLY,
 ];
 
 pub fn find(module: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.name == module)
+}
+
+/// The methods only an object of combd's own can send: how a process knows
+/// what a request is.
+pub const METHODS: [&str; 3] = ["CRON", "QUEUE", "TOPIC"];
+
+/// A topic is an object for each `id`; the others, one for their process.
+pub fn has_ids(module: &str) -> bool {
+    module == crate::topic::KIND.name
 }
 
 /// The one object's id. No other can have it: an id from a route or a `call`

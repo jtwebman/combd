@@ -1,4 +1,4 @@
-//! Queues and cron, through real nodes: guest-sdk's worker is the consumer,
+//! Queues, cron, and topics, through real nodes: guest-sdk's worker is the consumer,
 //! and counts what it gets in an object named for the queue.
 
 use super::jobs::{becomes, kv};
@@ -147,4 +147,42 @@ fn queues_and_schedules_outlive_their_node() {
     let all = times(b);
     assert!(all.windows(2).all(|w| w[1].0 > w[0].0 && w[0].0 % 60_000 == 0), "{all:?}");
     assert!(all.iter().all(|t| t.1 == 1), "each time once: {all:?}");
+}
+
+/// A topic with an object, the worker, and a queue subscribed, and one that
+/// keeps nothing.
+#[test]
+fn a_topic_through_a_node() {
+    let topics = "[durable.news]\nmodule = \"combd:topic\"\nsubscribers = [\"object\", \"worker\", \"mail\"]\ncallers = [\"worker\"]\n[durable.live]\nmodule = \"combd:topic\"\nsubscribers = [\"object\"]\nkeep = false\ncallers = [\"worker\"]\n";
+    let (port, _keep) = app("guest-sdk", "guest", Some(&format!("{}{topics}", manifest())));
+    let ask = |to: &str, id: &str, method: &str, path: &str, body: Value| {
+        let r = post(port, "/call", json!({ "to": to, "id": id, "method": method, "path": path, "body": body.to_string() })).1;
+        (r["status"].as_u64().unwrap_or(0), serde_json::from_str::<Value>(r["body"].as_str().unwrap_or("")).unwrap_or(r))
+    };
+    let join = |to: &str, id: &str, obj: &str| ask(to, id, "PUT", "/subscribers", json!({ "to": "object", "id": obj })).0;
+    let say = |to: &str, id: &str, k: &str| ask(to, id, "POST", "/", messages(&[json!({ "k": k })]));
+    assert_eq!((join("news", "a", "x"), join("news", "a", "y"), join("news", "b", "x")), (200, 200, 200));
+    assert_eq!(say("news", "a", "one"), (200, json!({ "ids": [1] })));
+    say("news", "b", "two");
+    say("news", "a", "bye");
+    say("news", "a", "late");
+    // Each object has what it asked for; `a` until it said goodbye.
+    becomes(port, "x", json!([["a:bye", 1], ["a:one", 1], ["b:two", 1]]));
+    becomes(port, "y", json!([["a:bye", 1], ["a:one", 1]]));
+    // The worker and the queue have them all.
+    let all = json!([["bye", 1], ["late", 1], ["one", 1], ["two", 1]]);
+    becomes(port, "web", all.clone());
+    becomes(port, "mail", all);
+    assert_eq!(ask("news", "a", "GET", "/", json!(null)).1["kept"], 0);
+    // Not saved, and it leaves when it's told.
+    assert_eq!(join("live", "r", "z"), 200);
+    assert_eq!(say("live", "r", "now"), (200, json!({ "sent": 1, "subscribers": 1 })));
+    becomes(port, "z", json!([["r:now", 1]]));
+    assert_eq!(ask("live", "r", "DELETE", "/subscribers", json!({ "to": "object", "id": "z" })).0, 200);
+    assert_eq!(say("live", "r", "gone").1, json!({ "sent": 0, "subscribers": 0 }));
+    // What's wrong is said.
+    assert_eq!(ask("news", "a", "PUT", "/subscribers", json!({ "to": "worker", "id": "x" })).0, 400);
+    assert_eq!(ask("live", "r", "PUT", "/subscribers", json!({ "to": "object" })).0, 400);
+    assert!(ask("news", "a b", "GET", "/", json!(null)).1["error"].as_str().unwrap().contains("no spaces"));
+    assert!(post(port, "/call", json!({ "to": "news" })).1["error"].as_str().unwrap().contains("\"id\""));
 }

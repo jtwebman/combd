@@ -75,6 +75,15 @@ fn a_worker_can_tell_a_repeat() {
     assert!(r.starts_with("HTTP/1.1 500"), "{r}");
 }
 
+/// A message that's refused (no `id`) was tried once each time, and told of
+/// once: not again when the call it never made would have timed out.
+#[test]
+fn a_refused_message_is_answered_once() {
+    let (port, _keep) = node();
+    post(port, "/o/a/post", json!([{ "to": "object", "path": "/take?as=x", "timeout_ms": 1500, "max_retries": 1 }]));
+    becomes(port, "a", json!([["unsent /take?as=x 0 2", 1]]));
+}
+
 fn ask(port: u16, req: &str) -> String {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

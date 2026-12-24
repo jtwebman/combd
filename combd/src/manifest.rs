@@ -116,6 +116,8 @@ pub struct Process {
     /// When it's run on its own (`cron`, `cron.rs`): `minute hour day month
     /// weekday`, in UTC. Each is checked, and there once.
     pub cron: Vec<String>,
+    /// A topic's (`topic.rs`), as it reads them.
+    pub subscribers: Vec<String>,
 }
 
 impl Process {
@@ -636,6 +638,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             errs.push(format!("{at}.cron: only an http process runs on a schedule (an object has its alarm)"));
         }
         let callers = names_of(&format!("{at}.callers"), callers_v, &mut errs);
+        let subscribers = if module == crate::topic::KIND.name { names_of(&format!("{at}.subscribers"), flat.remove("subscribers"), &mut errs) } else { vec![] };
         if *ty == "pool" {
             if !POOLABLE.contains(&module.as_str()) {
                 errs.push(format!("{at}.module {module:?}: a pool hands out a built-in kind (combd:postgres, combd:redis)"));
@@ -658,7 +661,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             check_settings(&at, &both, &flat, &names, &mut errs);
             let (mine, mut theirs): (BTreeMap<_, _>, BTreeMap<_, _>) = flat.into_iter().partition(|(k, _)| conn.contains_key(k));
             theirs.insert("member".into(), Json::String(pname.clone()));
-            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![], cron: vec![] });
+            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![], cron: vec![], subscribers: vec![] });
             pools.insert(pname.clone(), Pool { settings: theirs, owners: callers });
             continue;
         }
@@ -743,7 +746,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         // How it runs, as the host reads it.
         flat.insert("durable".into(), Json::Bool(durable));
         flat.insert("socket".into(), Json::Bool(*ty == "ws"));
-        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, cron });
+        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, cron, subscribers });
     }
     // A queue calls its consumer, and its dead letters' queue. (Written out:
     // who may reach whom doesn't change with the environment.)
@@ -760,6 +763,28 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             }
         }
     }
+    // A topic calls its subscribers.
+    let topics: Vec<(String, Vec<String>)> = processes.iter().filter(|(_, p)| p.kind == crate::topic::KIND.name).map(|(n, p)| (n.clone(), p.subscribers.clone())).collect();
+    for (t, subs) in topics {
+        let at = format!("durable.{t}.subscribers");
+        if subs.is_empty() {
+            errs.push(format!("{at}: required: which processes get its messages"));
+        }
+        let mut all = vec![];
+        for s in subs {
+            match processes.get_mut(&s).and_then(|p| crate::topic::subscriber(&s, p).map(|to| (p, to))) {
+                Some((_, to)) if all.contains(&to) => errs.push(format!("{at}: {s} twice")),
+                Some((p, to)) => {
+                    if !p.callers.contains(&t) {
+                        p.callers.push(t.clone());
+                    }
+                    all.push(to);
+                }
+                None => errs.push(format!("{at}: {s}: want an http process, a durable one, or a queue")),
+            }
+        }
+        processes.get_mut(&t).unwrap().subscribers = all;
+    }
     // Nothing declared that nothing can reach.
     for (n, (ty, _)) in &procs {
         if let Some(p) = processes.get(n).filter(|_| *ty != "pool") {
@@ -775,7 +800,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             p.callers.push(crate::cron::PROC.into());
         }
         let settings = BTreeMap::from([("durable".into(), Json::Bool(true)), ("socket".into(), Json::Bool(false))]);
-        processes.insert(crate::cron::PROC.into(), Process { kind: crate::cron::KIND.name.into(), settings, routes: vec![], callers: vec![], fetch: vec![], cron });
+        processes.insert(crate::cron::PROC.into(), Process { kind: crate::cron::KIND.name.into(), settings, routes: vec![], callers: vec![], fetch: vec![], cron, subscribers: vec![] });
     }
     for p in processes.values() {
         for r in &p.routes {

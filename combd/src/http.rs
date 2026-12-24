@@ -3636,6 +3636,16 @@ impl Loop<'_> {
     /// `from`. The manifest's `callers` decide; `Err` says why not. A call
     /// always ends in exactly one answer: the target's, or a timeout.
     fn start_call(&mut self, from: usize, msg: &[u8], to: Option<Asker>, head: &str) -> Result<(), String> {
+        let before = self.next_call;
+        let r = self.try_call(from, msg, to, head);
+        // Refused: that's its answer, and no timeout may bring a second.
+        if r.is_err() && self.next_call != before {
+            self.calls.remove(&self.next_call);
+        }
+        r
+    }
+
+    fn try_call(&mut self, from: usize, msg: &[u8], to: Option<Asker>, head: &str) -> Result<(), String> {
         let v: serde_json::Value = serde_json::from_slice(msg).map_err(|_| "want JSON: {\"to\", \"method\", \"path\", \"body\"}".to_string())?;
         let target = v["to"].as_str().ok_or("name the process: \"to\"")?;
         // The cells never have a newer app than the node's: a process past
@@ -3648,9 +3658,9 @@ impl Loop<'_> {
         let t = self.app.proc_in(tenant, target).filter(allowed).ok_or_else(|| format!("denied: {caller} may not call {target}"))?;
         let proc = &self.app.procs[t];
         let method = v["method"].as_str().unwrap_or("POST");
-        // Its own two are how a process knows a schedule or a queue by its
-        // method: nothing else can send them, from outside or in.
-        let own = me.builtin.is_some() && ["CRON", "QUEUE"].contains(&method);
+        // combd's own objects' are how a process knows a schedule or a queue:
+        // nothing else can send them, from outside or in.
+        let own = me.builtin.is_some() && crate::builtin::METHODS.contains(&method);
         if !own && !METHODS.contains(&method) {
             return Err(format!("method {method:?}"));
         }
@@ -3658,10 +3668,15 @@ impl Loop<'_> {
         if !path.starts_with('/') || path.contains(char::is_whitespace) {
             return Err("path: want /..., with no spaces".into());
         }
-        if proc.builtin.is_some() && !v["id"].is_null() {
+        if !proc.ids && !v["id"].is_null() {
             return Err(format!("{target} is one object: leave out \"id\""));
         }
-        let path = proc.builtin.map_or(path.to_string(), |rev| crate::builtin::path(rev, path));
+        // One with ids has its own in the path: it can't tell otherwise.
+        let its = v["id"].as_str().filter(|_| proc.ids && proc.builtin.is_some());
+        if its.is_some_and(|id| id.contains(char::is_whitespace)) {
+            return Err(format!("{target}'s \"id\": no spaces"));
+        }
+        let path = proc.builtin.map_or(path.to_string(), |rev| crate::builtin::path(rev, &its.map_or(path.to_string(), |id| format!("/{id}{path}"))));
         let bytes = v["body_b64"].as_str().map(|b| crate::ws::unbase64(b).ok_or("body_b64: not base64")).transpose()?;
         let body = bytes.as_deref().unwrap_or(v["body"].as_str().unwrap_or("").as_bytes());
         let line = |kind: &str| CellReq::with_head(format!("{kind} {method} {path}"), head, body);
@@ -3724,7 +3739,7 @@ impl Loop<'_> {
                 (None, _) => self.run_obj(origin, name, line("do")),
             }
         } else if proc.durable {
-            let id = proc.builtin.map(|_| crate::builtin::ID).or(v["id"].as_str().filter(|id| !id.is_empty() && !id.contains('/'))).ok_or(format!("{target} is durable: name the object, \"id\""))?;
+            let id = Some(crate::builtin::ID).filter(|_| !proc.ids).or(v["id"].as_str().filter(|id| !id.is_empty() && !id.contains('/'))).ok_or(format!("{target} is durable: name the object, \"id\""))?;
             let name = self.app.object_name(t, id);
             if name.len() > MAX_NAME {
                 return Err("id: too long".into());

@@ -86,6 +86,9 @@ pub fn first_due(msg: &[u8], now: i64) -> Result<i64, String> {
     if !v["to"].is_string() {
         return Err("send_durable: name the process: \"to\"".into());
     }
+    if !v["tell"].is_null() {
+        return Err("send_durable: nobody waits for an answer: have the receiver send a message back".into());
+    }
     let n = |k: &str, max: u64| match &v[k] {
         serde_json::Value::Null => Ok(None),
         x => x.as_u64().filter(|n| *n <= max).map(Some).ok_or(format!("send_durable: {k}: a whole number, up to {max}")),
@@ -104,7 +107,8 @@ pub enum Settled {
     Kept,
     /// Out of tries: off the list, if the cell takes this request.
     GivenUp(CellReq),
-    /// A queue's batch (`queue.rs`): the same, with what it was answered.
+    /// The same, with what it was answered: for combd's own objects, whose
+    /// messages ask for it (`"tell"`).
     Answered(CellReq),
 }
 
@@ -119,9 +123,7 @@ pub fn settle(db: &Db, req: &CellReq, now: i64) -> rusqlite::Result<Settled> {
     let mut v: serde_json::Value = serde_json::from_slice(&msg).unwrap_or_default();
     if (200..300).contains(&status) {
         db.job_drop(id)?;
-        // (Only an object of combd's own can send with this method and be
-        // answered: `http::start_call`.)
-        return Ok(if v["method"] == "QUEUE" { Settled::Answered(CellReq::new(format!("do ANSWERED /{id}"), why.as_bytes())) } else { Settled::Kept });
+        return Ok(if v["tell"] == true { Settled::Answered(CellReq::new(format!("do ANSWERED /{id}"), why.as_bytes())) } else { Settled::Kept });
     }
     let most = v["max_retries"].as_u64().map_or(RETRIES, |n| n as u32);
     if tries <= most {
@@ -316,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_bad_message_is_refused_at_once() {
-        for bad in ["", "[]", "{}", r#"{"to":1}"#, r#"{"to":"a","delay_ms":-1}"#, r#"{"to":"a","delay_ms":99999999999999}"#, r#"{"to":"a","max_retries":1001}"#, r#"{"to":"a","max_retries":"3"}"#] {
+        for bad in ["", "[]", "{}", r#"{"to":1}"#, r#"{"to":"a","delay_ms":-1}"#, r#"{"to":"a","delay_ms":99999999999999}"#, r#"{"to":"a","max_retries":1001}"#, r#"{"to":"a","max_retries":"3"}"#, r#"{"to":"a","tell":true}"#] {
             assert!(first_due(bad.as_bytes(), 5).is_err(), "{bad}");
         }
         assert_eq!(first_due(br#"{"to":"a","delay_ms":10}"#, 5), Ok(15));

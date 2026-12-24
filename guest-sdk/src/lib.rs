@@ -122,6 +122,13 @@ async fn worker(req: Request<'_>) -> Response {
             task::call(&json!({ "to": "object", "id": "cron", "method": "POST", "path": format!("/count?as={}", req.json()["time"]) })).await;
             Response::text(200, "")
         }
+        // A topic's, counted by what they say.
+        ("TOPIC", _) => {
+            for m in req.json()["messages"].as_array().unwrap() {
+                task::call(&json!({ "to": "object", "id": "web", "method": "POST", "path": format!("/count?as={}", m["body"]["k"].as_str().unwrap()) })).await;
+            }
+            Response::text(200, "")
+        }
         // A batch of `{"k", "fail"}`: count each, and fail it its first
         // `fail` times. `"all"`: fail the batch. `"slow"`: take that long.
         ("QUEUE", _) => {
@@ -284,6 +291,13 @@ fn object(req: Request) -> Response {
         ("POST", "/count") => {
             count(req.query("as").unwrap());
             Response::text(200, "")
+        }
+        // A topic's messages, told apart by its id. `bye` is the last it wants.
+        ("TOPIC", _) => {
+            let v = req.json();
+            let all = v["messages"].as_array().unwrap();
+            all.iter().for_each(|m| count(&format!("{}:{}", v["id"].as_str().unwrap(), m["body"]["k"].as_str().unwrap())));
+            Response::json(200, &json!({ "unsubscribe": all.iter().any(|m| m["body"]["k"] == "bye") }))
         }
         ("TICK", _) => {
             let _ = ws::broadcast(&format!("tick {}", req.body), None);

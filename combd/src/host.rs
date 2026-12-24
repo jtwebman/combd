@@ -175,7 +175,7 @@ impl WsOut {
             WsOut::Message(_) | WsOut::Job(_) => 0,
         }
     }
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             WsOut::Send(_, m) => m.len(),
             WsOut::Binary(_, b) | WsOut::Message(b) => b.len(),

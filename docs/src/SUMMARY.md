@@ -12,6 +12,7 @@
   - [Static files](static-files.md)
 - [Processes](processes.md)
 - [Queues and cron](queues.md)
+- [Topics (pub/sub)](topics.md)
 - [Storage and durability](storage.md)
 - [Postgres pools](postgres.md)
 - [Redis pools](redis.md)

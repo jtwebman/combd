@@ -68,6 +68,7 @@ its own.
    - **Write your own, push:** the broker calls a combd URL (4), which goes to the source object. It checks the signature, calls the worker, and answers 200 only if the worker did. Example: Amazon SNS, with only listed topics accepted, subscriptions confirmed automatically, and the certificate fetched only from Amazon's hosts.
    - **Sources that can't redeliver** (`SUBSCRIBE`, `LISTEN`): subscribers get a "you may have missed some" event after a gap. As a setting, a second node listens too and keeps recent messages for the source to replay after a crash. For chat-like traffic, a setting skips the save.
    - **Scale:** a busy source splits into several objects. Order by key is a setting. Measure one source's ceiling before the docs give a number.
+   - **combd's own topics** are done on the branch `0.2` (`combd/src/topic.rs`, `docs/src/topics.md`).
    - **Later, not 0.2:** Google Pub/Sub (fits as is); RabbitMQ, Kafka, NATS, and MQTT, which need raw TCP from a cell and their own security design. Check the contract on paper against RabbitMQ now.
    - Caps on subscribers, message size, calls in flight, and stored backlog; at a cap, the source stops pulling. The simulator covers moves, crashes, and duplicates.
 9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8.

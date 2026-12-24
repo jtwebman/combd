@@ -178,9 +178,10 @@ pub enum Put {
     Full,
 }
 
-/// `{"messages": [{"body": <any JSON>, "delay_ms": 0}]}`: all of them, or none.
-pub fn put(db: &Db, body: &[u8], now: i64) -> Result<Put, String> {
-    let bad = |s: String| Ok(Put::Bad(s));
+/// `{"messages": [{"body": <any JSON>, "delay_ms": 0}]}`: each one's body, as
+/// text, and its delay, if it says; or what's wrong. (A topic's too.)
+pub fn bodies(body: &[u8]) -> Result<Vec<(String, Option<i64>)>, String> {
+    let bad = |s: String| Err(s);
     let Ok(v) = serde_json::from_slice::<Value>(body) else { return bad("want JSON: {\"messages\": [{\"body\"}]}".into()) };
     let Some(all) = v["messages"].as_array().filter(|a| !a.is_empty() && a.len() <= MAX_PUT) else { return bad(format!("\"messages\": want a list of 1 to {MAX_PUT}")) };
     let mut rows = vec![];
@@ -191,15 +192,24 @@ pub fn put(db: &Db, body: &[u8], now: i64) -> Result<Put, String> {
             return bad(format!("messages[{i}]: {} KB: at most {} KB", text.len() >> 10, MAX_BODY >> 10));
         }
         let Some(delay) = delay(m) else { return bad(format!("messages[{i}].delay_ms: a whole number, up to {MAX_DELAY}")) };
-        rows.push((text, delay.unwrap_or(0)));
+        rows.push((text, delay));
     }
+    Ok(rows)
+}
+
+/// All of them, or none.
+pub fn put(db: &Db, body: &[u8], now: i64) -> Result<Put, String> {
+    let rows = match bodies(body) {
+        Ok(rows) => rows,
+        Err(why) => return Ok(Put::Bad(why)),
+    };
     let (n, bytes) = sums(db)?;
     if n + rows.len() as i64 > MAX_WAITING || bytes + rows.iter().map(|r| r.0.len() as i64).sum::<i64>() > MAX_BYTES {
         return Ok(Put::Full);
     }
     db.hosted_write(|c| {
         let mut st = c.prepare_cached("INSERT INTO _combd_queue (due, at, tries, batch, body) VALUES (?, ?, 0, 0, ?)")?;
-        rows.iter().map(|(text, delay)| st.insert(params![now + delay, now, text])).collect()
+        rows.iter().map(|(text, delay)| st.insert(params![now + delay.unwrap_or(0), now, text])).collect()
     })
     .map(Put::Ids)
     .map_err(sql)
@@ -307,7 +317,7 @@ pub fn beat(db: &Db, cfg: &Cfg, now: i64) -> Result<Option<i64>, String> {
         let messages: Vec<Value> = ready.iter().map(|(id, _, at, tries, body)| json!({ "id": id, "time": at, "attempts": tries + 1, "body": serde_json::from_str::<Value>(body).unwrap_or_default() })).collect();
         let body = json!({ "queue": cfg.name, "messages": messages }).to_string();
         // Its own retries, not the send's: each of its messages counts them.
-        let msg = json!({ "to": cfg.consumer, "method": "QUEUE", "path": "/", "body": body, "max_retries": 0 });
+        let msg = json!({ "to": cfg.consumer, "method": "QUEUE", "path": "/", "body": body, "max_retries": 0, "tell": true });
         let Some(job) = db.job_add(msg.to_string().as_bytes(), now).map_err(sql)? else { break };
         db.hosted_write(|c| {
             let mut st = c.prepare_cached("UPDATE _combd_queue SET batch = ?, tries = tries + 1 WHERE id = ?")?;

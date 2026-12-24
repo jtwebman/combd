@@ -101,6 +101,12 @@
   message if it's to be tried again. No other service needed.
 - Cron: `cron = ["0 3 * * *"]` on an http process runs it on a schedule, once
   in the whole fleet for each time, never over itself, and once after downtime.
+- Topics: `module = "combd:topic"` is pub/sub with no broker. Http processes,
+  queues, and objects that join a channel each get every message, in order,
+  at their own pace, and are told if they missed any. `keep = false` saves
+  nothing, for traffic that may be lost.
+- Fixed: a `call` refused for its target's sake (no `id` for an object) could
+  be answered a second time, with a timeout.
 
 ## 0.1.0 (2026-12-23)
 

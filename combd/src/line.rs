@@ -1107,6 +1107,7 @@ impl<'a> Rd<'a> {
             // Not sent: the node checks these, not the cells.
             fetch: vec![],
             builtin: None,
+            ids: true,
             name: self.str()?,
             retired: self.bool()?,
             tenant: self.usize()?,
@@ -1219,6 +1220,7 @@ mod tests {
             owns: vec!["main".into()],
             fetch: vec![],
             builtin: None,
+            ids: true,
         };
         ForCells {
             from: 0,

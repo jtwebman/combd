@@ -43,6 +43,7 @@ mod sim;
 mod store;
 mod stream;
 mod tls;
+mod topic;
 mod wire;
 mod ws;
 mod manifest;
@@ -2646,18 +2647,24 @@ mod tests {
     /// Ports for test servers, below the range the OS hands out for
     /// outgoing connections (32768 and up on Linux, 49152 on macOS): a port
     /// picked there could be taken, between picking and listening, as some
-    /// test client's local port. Each test binary starts at its own place,
-    /// far from its neighbor's: two started together have ids side by side.
+    /// test client's local port. They come from blocks of a hundred, and a
+    /// test binary holds the first port of each of its blocks for as long as
+    /// it runs: so two at once (a push's check, and someone's tests) never
+    /// share one.
     pub(crate) fn free_ports(n: usize) -> Vec<u16> {
-        static NEXT: std::sync::Mutex<u16> = std::sync::Mutex::new(0);
-        let mut next = NEXT.lock().unwrap();
-        if *next == 0 {
-            *next = 20_000 + (std::process::id() % 1000 * 379 % 1000) as u16 * 12;
-        }
+        const BLOCK: u16 = 100;
+        static MINE: std::sync::Mutex<(u16, Vec<std::net::TcpListener>)> = std::sync::Mutex::new((0, vec![]));
+        let mut mine = MINE.lock().unwrap();
         let mut out = vec![];
         while out.len() < n {
-            let p = *next;
-            *next = if *next >= 32_000 { 20_000 } else { *next + 1 };
+            if mine.0 % BLOCK == 0 {
+                let first = std::process::id() as u16 % 120;
+                let (at, hold) = (0..120).map(|i| 20_000 + (first + i) % 120 * BLOCK).find_map(|p| Some((p, std::net::TcpListener::bind(("127.0.0.1", p)).ok()?))).expect("no ports left for tests");
+                mine.0 = at + 1;
+                mine.1.push(hold);
+            }
+            let p = mine.0;
+            mine.0 += 1;
             if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
                 out.push(p);
             }
