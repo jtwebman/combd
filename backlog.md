@@ -6,10 +6,6 @@ file: its note goes to `CHANGELOG.md`, and its design to `plan.md`.
 
 ## 0.1.0, left over
 
-- Release `v0.2.0`: `v0.1.0` is skipped, and both drafts are deleted (their
-  Linux binaries needed glibc 2.39). Tag it only when it's
-  being released (set the date in CHANGELOG.md first). Publishing deploys to
-  prod.
 - The launch post (`launch/post.md`, JT): run the race against today's
   workerd first, and decide whether the X race goes in. Check its docs
   again then (2026-12-23: its cluster is experimental and runs one app, on
@@ -102,6 +98,16 @@ its own.
    - **Mac:** the lockdown is Linux's. Under `combd dev` on a Mac it runs without one, and says so.
    - **Before the code:** the list of ways out to try (as `combd-wall`'s escape tests), a fuzzer for its line, and a security review.
    - **Later:** each in a Firecracker VM, so apps that don't trust each other can have them too. It needs KVM on the node. And GPUs, which need a hole in the sandbox made on purpose.
+
+## 0.3.0
+
+- **A Windows version** (JT, 2026-12-24: for sure in 0.3.0, even if it isn't as locked down). Until then it's WSL2 (`docs/src/quickstart.md`).
+   - **The line:** the node and its cells talk over a pair of Unix sockets, handed to the cells' process as open files. Windows needs another pair (loopback TCP with a secret, or named pipes), behind `line.rs`'s `End`.
+   - **The listener:** `SO_REUSEPORT` lets a new combd start before the old one stops. Windows has nothing like it, so a restart there refuses connections for a moment.
+   - **The lockdown:** landlock and seccomp are Linux's. At first the cells' process runs without them and says so, as on a Mac. Then see what Windows gives for little: a restricted token, a job object, or an AppContainer.
+   - **Compiled cells:** a build is a `.dll` there, so `combd-load` and the builders need that target. Compiled code checks its bounds itself, so guard pages (mmap and signals, an option) can stay out.
+   - **Files:** key files are kept private by their mode (0600), which is an access list on Windows; and an open file can't be renamed over or deleted.
+   - **CI:** `x86_64-pc-windows-msvc` in `release.yml`, and the test suite run on Windows, which nothing does today.
 
 ## Later
 

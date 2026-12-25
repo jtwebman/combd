@@ -6,16 +6,18 @@ its own SQLite database. Each request to it is one transaction.
 
 ## 1. Install
 
+On Windows, do [this](#on-windows) first.
+
 You need Rust, from rustup.rs, with its WebAssembly target:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 ```
 
-And combd. Once a release is out, take one for your machine from
-https://github.com/jtwebman/combd/releases: Linux x86_64 and arm64, or
-macOS arm64 and x86_64. Unpack it and put `combd` on your PATH. Or build
-it, with Rust 1.99 or newer:
+And combd. Take the release for your machine from
+https://github.com/jtwebman/combd/releases: Linux x86_64 and arm64
+(Ubuntu 22.04, Debian 12, or newer), or macOS arm64 and x86_64. Unpack it
+and put `combd` on your PATH. Or build it, with Rust 1.99 or newer:
 
 ```sh
 cargo install --locked --git https://github.com/jtwebman/combd combd \
@@ -23,6 +25,39 @@ cargo install --locked --git https://github.com/jtwebman/combd combd \
 ```
 
 `combd help` lists what it does.
+
+### On Windows
+
+combd has no Windows version yet. It runs in WSL2, which is Linux inside
+Windows. In PowerShell, as an administrator:
+
+```powershell
+wsl --install -d Ubuntu
+```
+
+Restart if it asks you to, open Ubuntu from the Start menu, and do the rest
+there:
+
+```sh
+sudo apt update && sudo apt install -y build-essential curl
+curl -sSf https://sh.rustup.rs | sh -s -- -y
+. ~/.cargo/env
+rustup target add wasm32-unknown-unknown
+
+name=combd-v0.2.0-$(uname -m)-unknown-linux-gnu
+curl -LO https://github.com/jtwebman/combd/releases/download/v0.2.0/$name.tar.gz
+tar xzf $name.tar.gz
+sudo install -m 755 $name/combd /usr/local/bin/combd
+combd help
+```
+
+The rest of this page works as it is, in Ubuntu. Your browser in Windows
+opens http://hello.localhost:8080 as usual.
+
+- Keep your apps in Ubuntu's own folders (`~/hello`), not under `/mnt/c`.
+  Windows' folders are slow from Linux, and SQLite's locks may not work
+  there.
+- WSL2, not WSL1: `wsl -l -v` says which you have.
 
 ## 2. Make an app, and run it
 

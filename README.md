@@ -7,7 +7,8 @@ Tiny sealed cells, packed tight. Light, but very strong.
 **Docs: [docs.combd.dev](https://docs.combd.dev)**, both served by combd itself.
 **Try it:** [combd in ten minutes](https://docs.combd.dev/quickstart.html):
 `combd new hello`, `combd dev`, a page and a counter with its own SQLite,
-then on a server.
+then on a server. For Linux and macOS, and Windows with
+[WSL2](https://docs.combd.dev/quickstart.html#on-windows).
 
 ---
 

@@ -3267,14 +3267,14 @@ each version's two turns, before the fixes below:
 | `GET /`, 100 conns | 102,945 req/s | 97,315 (-5%) |
 | `GET /`, 1,000 conns | 95,129 req/s | 87,572 (-8%; turns differ by 10%) |
 | `GET /api/count`, 10 conns | 58,565 req/s | 54,881 (-6%) |
-| `GET /api/count`, 100 conns | 113,361 req/s | 111,438 (turns differ by 13%) |
+| `GET /api/count`, 100 conns | 113,361 req/s | 111,438 (turns differ by 14%) |
 | `GET /api/count`, 1,000 conns | 90,569 req/s | 89,988 |
 | 1,000 clicking pages: CPU, echo p99 | 9.5%, 161 ms | 10%, 162 ms |
 | X clone, 10 conns | 5,438 req/s | 5,515 |
 | X clone, 100 conns | 8,426 req/s | 8,248 |
 | X clone, 1,000 conns | 8,544 req/s | 8,374 |
 
-No errors, and no click lost, on either. Memory is the same.
+No errors, and no click lost, on either. Memory is about the same.
 
 **Where the 5% went** (perf, a request at a time):
 
