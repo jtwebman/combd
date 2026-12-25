@@ -73,6 +73,8 @@ pub struct Db {
     /// An alarm part-way (`alarm_part`): it has the table, and its handler
     /// is at work now.
     parted: std::cell::Cell<bool>,
+    /// False: it has no table of messages (`has_jobs`). True: ask.
+    pub(crate) maybe_jobs: std::cell::Cell<bool>,
     at_work: std::cell::Cell<bool>,
     /// What the statement at work has left (`allow`).
     steps: Arc<AtomicU32>,
@@ -228,7 +230,7 @@ impl Db {
         }))?;
         let mut wal_path = path.as_os_str().to_owned();
         wal_path.push("-wal");
-        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), parted: parted.into(), at_work: Default::default(), host, steps, until })
+        Ok(Db { conn, path: path.to_path_buf(), wal_path: wal_path.into(), wal: Default::default(), wrote: Default::default(), wal_pages: Default::default(), tail: std::cell::Cell::new((WAL_HEADER, 0)), parted: parted.into(), maybe_jobs: true.into(), at_work: Default::default(), host, steps, until })
     }
 
     fn host_sql(&self, sql: &str) -> rusqlite::Result<()> {

@@ -191,15 +191,27 @@ fn lease(app: &App, proc: usize, msg: &[u8]) -> i64 {
 /// and pay nothing.
 impl Db {
     fn has(&self, table: &str) -> bool {
-        self.hosted(|c| c.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")?.exists([table])).unwrap_or(false)
+        self.look(table).unwrap_or(false)
     }
 
+    fn look(&self, table: &str) -> rusqlite::Result<bool> {
+        self.hosted(|c| c.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")?.exists([table]))
+    }
+
+    /// Asked after every request, so a no is kept: only `job_add` makes the
+    /// table. (A yes isn't: that may be undone. Nor is an error.)
     pub fn has_jobs(&self) -> bool {
-        self.has("_combd_out")
+        if !self.maybe_jobs.get() {
+            return false;
+        }
+        let has = self.look("_combd_out");
+        self.maybe_jobs.set(!matches!(has, Ok(false)));
+        has.unwrap_or(false)
     }
 
     /// A new message, in the open transaction: its id. `None`: too many wait.
     pub fn job_add(&self, msg: &[u8], due: i64) -> rusqlite::Result<Option<u64>> {
+        self.maybe_jobs.set(true);
         self.hosted_write(|c| {
             // The next id is kept, not read off the rows left: those go.
             c.execute_batch(

@@ -201,28 +201,41 @@ const MAX_HEAD: usize = 32 << 10;
 
 /// Only the headers a cell may set, tidied, a line each.
 pub fn safe_head(head: &str) -> String {
-    let mut out = String::new();
-    for h in head.lines().filter_map(safe_header) {
-        if out.len() + h.len() + 1 > MAX_HEAD {
+    // (Every answer comes through here, twice: no string for each line.)
+    let mut out = String::with_capacity(head.len().min(MAX_HEAD) + 16);
+    for l in head.lines() {
+        let at = out.len();
+        if !safe_header(l, &mut out) {
+            out.truncate(at);
+        } else if out.len() > MAX_HEAD {
+            out.truncate(at);
             break;
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out += &h;
     }
     out
 }
 
-/// A header a cell may set, tidied, or `None`.
-fn safe_header(l: &str) -> Option<String> {
-    let (n, v) = l.split_once(':')?;
-    let (n, v) = (n.trim().to_ascii_lowercase(), v.trim());
+/// Adds a header a cell may set, tidied, on a line of its own. False: it may
+/// not, and what was added is to go.
+fn safe_header(l: &str, out: &mut String) -> bool {
+    let Some((n, v)) = l.split_once(':') else { return false };
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let at = out.len();
+    out.push_str(n.trim());
+    out[at..].make_ascii_lowercase();
+    let (n, v) = (&out[at..], v.trim());
     // How the message is framed, and the connection, are combd's; and
     // `alt-svc` would send a site's visitors to another server.
-    let ours = crate::edge::hop(&n) || matches!(n.as_str(), "content-length" | "alt-svc") || n.starts_with("combd-");
+    let ours = crate::edge::hop(n) || matches!(n, "content-length" | "alt-svc") || n.starts_with("combd-");
     let named = !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    (!ours && named && !v.contains(|c: char| c.is_control() && c != '\t')).then(|| format!("{n}: {v}"))
+    if ours || !named || v.contains(|c: char| c.is_control() && c != '\t') {
+        return false;
+    }
+    out.push_str(": ");
+    out.push_str(v);
+    true
 }
 
 /// Several requests (or answers) as one, for `handle_batch`: each is its

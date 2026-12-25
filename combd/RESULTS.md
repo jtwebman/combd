@@ -3252,3 +3252,44 @@ worker, on one CPU, one job at a time. The times include making the input
   processes, after 0.2.0 (`backlog.md`).
 - **The yield checks aren't why.** Without them FLAC takes 16% less time and
   the photo 18%. That's too little for code nothing can stop, so they stay.
+
+## 0.1.0 against 0.2.0 (2026-12-24)
+
+`A=../v0.1.0 SECS=30 REQ_SECS=10 bench/ab.sh`: the arena, `million`, and the
+X clone on Postgres, in turns (old, new, new, old), on the Mac. The mean of
+each version's two turns, before the fixes below:
+
+| Test | 0.1.0 | 0.2.0 |
+|---|---|---|
+| Arena, 8 bots: ping p50 | 0.76 ms | 0.78 ms |
+| Arena, 8 bots: ping p99 | 1.70 ms | 1.62 ms |
+| `GET /`, 10 conns | 76,550 req/s | 73,011 (-5%) |
+| `GET /`, 100 conns | 102,945 req/s | 97,315 (-5%) |
+| `GET /`, 1,000 conns | 95,129 req/s | 87,572 (-8%; turns differ by 10%) |
+| `GET /api/count`, 10 conns | 58,565 req/s | 54,881 (-6%) |
+| `GET /api/count`, 100 conns | 113,361 req/s | 111,438 (turns differ by 13%) |
+| `GET /api/count`, 1,000 conns | 90,569 req/s | 89,988 |
+| 1,000 clicking pages: CPU, echo p99 | 9.5%, 161 ms | 10%, 162 ms |
+| X clone, 10 conns | 5,438 req/s | 5,515 |
+| X clone, 100 conns | 8,426 req/s | 8,248 |
+| X clone, 1,000 conns | 8,544 req/s | 8,374 |
+
+No errors, and no click lost, on either. Memory is the same.
+
+**Where the 5% went** (perf, a request at a time):
+
+- An object looked in its database for durable messages after every request,
+  though most objects never have one. A "no" is kept now, until the object's
+  first message.
+- Every answer's headers are checked twice, by the cells and by the node, and
+  each line made two strings. It makes none now.
+
+Measured again with 10 connections, two turns each, 8 s a turn:
+
+| Test | 0.1.0 | 0.2.0 before | 0.2.0 after |
+|---|---|---|---|
+| `GET /` | 78,882 req/s | 76,170 (-4%) | 79,135 (level) |
+| `GET /api/count` | 58,912 req/s | 55,105 (-7%) | 56,134 (-5%) |
+
+What's left of `/api/count` is 0.8 us a request, in small parts all over the
+event loop.
