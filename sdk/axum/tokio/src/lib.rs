@@ -27,4 +27,51 @@ pub mod signal {
     pub async fn ctrl_c() -> std::io::Result<()> {
         std::future::pending().await
     }
+
+    /// Nor any other.
+    pub mod unix {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct SignalKind(i32);
+
+        impl SignalKind {
+            pub const fn from_raw(n: i32) -> Self {
+                SignalKind(n)
+            }
+            pub const fn as_raw_value(&self) -> i32 {
+                self.0
+            }
+            // Linux's numbers.
+            pub const fn hangup() -> Self {
+                SignalKind(1)
+            }
+            pub const fn interrupt() -> Self {
+                SignalKind(2)
+            }
+            pub const fn quit() -> Self {
+                SignalKind(3)
+            }
+            pub const fn user_defined1() -> Self {
+                SignalKind(10)
+            }
+            pub const fn user_defined2() -> Self {
+                SignalKind(12)
+            }
+            pub const fn terminate() -> Self {
+                SignalKind(15)
+            }
+        }
+
+        #[derive(Debug)]
+        pub struct Signal(());
+
+        pub fn signal(_: SignalKind) -> std::io::Result<Signal> {
+            Ok(Signal(()))
+        }
+
+        impl Signal {
+            pub async fn recv(&mut self) -> Option<()> {
+                std::future::pending().await
+            }
+        }
+    }
 }

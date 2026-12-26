@@ -134,27 +134,77 @@ pub fn new(parent: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Why a build of code that was written for a server failed, where cargo's own
+/// error doesn't name the cause. `tree`: what the app has under it for the
+/// cell's target, a line for each, `name v1.2.3 (from)|its,features`, with no
+/// `(from)` for crates.io's. `lock`: its Cargo.lock, which has the lines of
+/// `[patch.crates-io]` that came to nothing.
+fn cause(tree: &str, lock: &toml::Table) -> Option<String> {
+    let docs = "https://docs.combd.dev";
+    let all: Vec<(&str, &str, bool, Vec<&str>)> = tree
+        .lines()
+        .filter_map(|l| {
+            let (p, f) = l.split_once('|')?;
+            let mut w = p.split(' ');
+            let (name, v) = (w.next()?, w.next()?.strip_prefix('v')?);
+            Some((name, v, w.next().is_none(), f.trim_end_matches(" (*)").split(',').collect()))
+        })
+        .collect();
+    // The part of a version that cargo keeps the same.
+    let line = |v: &str| v.split('.').take(if v.starts_with("0.") { 2 } else { 1 }).collect::<Vec<_>>().join(".");
+    let unused = lock.get("patch").and_then(|p| p.get("unused")).and_then(|u| u.as_array()).into_iter().flatten().filter_map(|u| Some((u["name"].as_str()?, u["version"].as_str()?)));
+    let old: std::collections::BTreeSet<(&str, &str)> = unused.filter(|(n, v)| all.iter().any(|(name, has, theirs, _)| *theirs && *name == *n && line(has) == line(v))).collect();
+    if !old.is_empty() {
+        // (Without its number, cargo may stop at crates.io's newest.)
+        let names = old.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" and ");
+        let run: String = old.iter().map(|(n, v)| format!("\n  cargo update {n} --precise {v}")).collect();
+        return Some(format!("Cargo.lock holds on to crates.io's {names}, so the lines under [patch.crates-io] do nothing. Run this once:{run}"));
+    }
+    let sockets = ["fs", "io-std", "net", "process", "rt-multi-thread", "signal"];
+    if all.iter().any(|(n, _, theirs, f)| *n == "tokio" && *theirs && f.iter().any(|f| sockets.contains(f))) {
+        return Some(format!("the real tokio doesn't build for a cell. Add combd's to Cargo.toml ({docs}/axum.html):\n  [patch.crates-io]\n  tokio = {{ git = \"https://github.com/jtwebman/combd\" }}\nand if there's a Cargo.lock, run: cargo update tokio --precise 1.999.0"));
+    }
+    if all.iter().any(|(n, _, _, f)| *n == "sqlx-core" && f.iter().any(|f| f.starts_with("_rt-tokio") || (f.starts_with("_tls-") && *f != "_tls-none"))) {
+        return Some(format!("sqlx's runtime-tokio and tls features don't build for a cell. There it wants runtime-async-std, and your own machine can keep what it has: {docs}/sqlx.html#your-tests"));
+    }
+    None
+}
+
+/// Ask cargo what `cause` needs, once a build failed. (Not before: one that
+/// works by a way of its own is never refused.)
+fn trouble(dir: &Path, target: &str) -> Option<String> {
+    let out = cargo(dir).args(["tree", "-q", "-e", "normal", "--target", target, "--prefix", "none", "-f", "{p}|{f}"]).output().ok().filter(|o| o.status.success())?;
+    // (In a workspace, the lock is further up.)
+    let lock = dir.canonicalize().ok()?.ancestors().find_map(|d| std::fs::read_to_string(d.join("Cargo.lock")).ok()).unwrap_or_default();
+    cause(&String::from_utf8_lossy(&out.stdout), &toml::from_str(&lock).unwrap_or_default())
+}
+
+fn cargo(dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    c.current_dir(dir);
+    c
+}
+
 /// `combd build [dir]`: its crate, for wasm32 (`target`), into `modules/<package>.wasm`
 /// (where `module = "<package>"` in combd.toml finds it).
 pub fn build(dir: &Path) -> Result<(), String> {
-    let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{}: {e}", dir.join("Cargo.toml").display()))?;
-    let pkg: toml::Table = toml::from_str(&cargo).map_err(|e| format!("Cargo.toml: {e}"))?;
+    let text = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{}: {e}", dir.join("Cargo.toml").display()))?;
+    let pkg: toml::Table = toml::from_str(&text).map_err(|e| format!("Cargo.toml: {e}"))?;
     let name = pkg.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).ok_or("Cargo.toml: no package name")?.to_string();
     let said = target(&pkg)?;
     let target = said.unwrap_or(OLD);
     if missing(dir, target) {
         return Err(format!("this Rust can't build for {target} yet. Add it, once:\n  rustup target add {target}"));
     }
-    let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+    let status = cargo(dir)
         .args(["build", "--release", "--target", target])
         // A `main.rs` beside it is for this machine, and its .wasm would have
         // the same name.
         .args(pkg.contains_key("lib").then_some("--lib"))
-        .current_dir(dir)
         .status()
         .map_err(|e| format!("cargo: {e} (combd builds Rust apps with cargo: https://rustup.rs)"))?;
     if !status.success() {
-        return Err("cargo build failed".into());
+        return Err(trouble(dir, target).map_or("cargo build failed".into(), |why| format!("cargo build failed: {why}")));
     }
     let wasm = dir.join(format!("target/{target}/release/{}.wasm", name.replace('-', "_")));
     std::fs::create_dir_all(dir.join("modules")).map_err(|e| e.to_string())?;
@@ -169,6 +219,25 @@ pub fn build(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The errors of code that comes from a server.
+    /// The lines are cargo's own.
+    #[test]
+    fn a_build_that_failed_says_what_to_do() {
+        let lock = |unused: &str| toml::from_str(&format!("version = 4\n[[package]]\nname = \"tokio\"\nversion = \"1.48.0\"\n{unused}")).unwrap();
+        let say = |tree: &str, unused: &str| super::cause(tree, &lock(unused)).unwrap_or_default();
+        let real = "app v0.1.0 (/a b/app)|\ntokio v1.48.0|bytes,fs,full,net\nreqwest v0.12.28| (*)\n";
+        let unused = "[[patch.unused]]\nname = \"tokio\"\nversion = \"1.999.0\"\n[[patch.unused]]\nname = \"reqwest\"\nversion = \"0.12.999\"\n[[patch.unused]]\nname = \"home\"\nversion = \"0.5.999\"\n";
+        assert!(say(real, unused).ends_with("\n  cargo update reqwest --precise 0.12.999\n  cargo update tokio --precise 1.999.0"), "{}", say(real, unused));
+        // Another line of versions: an update wouldn't help.
+        assert_eq!(say("reqwest v0.11.4|json\nhome v0.6.0|", unused), "");
+        assert!(say(real, "").contains("[patch.crates-io]\n  tokio = "));
+        let ours = "tokio v1.999.0 (https://github.com/jtwebman/combd#5fb19a83)|fs,full,net\ntokio v1.55.0 (https://github.com/tokio-rs/tokio?tag=tokio-1.55.0#5fb19a83)|sync\ntokio v1.55.0|rt,sync";
+        assert_eq!(say(ours, ""), "");
+        for (f, bad) in [("_rt-tokio,crc", true), ("_rt-async-std,_tls-rustls (*)", true), ("_rt-async-std,_tls-none,any (*)", false)] {
+            assert_eq!(say(&format!("sqlx-core v0.8.6|{f}"), "").contains("runtime-async-std"), bad, "{f}");
+        }
+    }
+
     /// `combd new` makes an app whose manifest reads, and whose source is
     /// the template with its name in (the raw strings intact).
     #[test]

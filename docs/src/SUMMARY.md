@@ -18,6 +18,7 @@
 - [Storage and durability](storage.md)
 - [Shared SQL databases](sql.md)
 - [Postgres pools](postgres.md)
+- [Move a Rust backend](move-a-backend.md)
 - [axum](axum.md)
 - [sqlx](sqlx.md)
 - [Redis pools](redis.md)

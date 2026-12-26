@@ -24,7 +24,12 @@ tokio = { git = "https://github.com/jtwebman/combd" }
 target = "wasm32-wasip1"
 ```
 
-If your app has a `Cargo.lock` already, run `cargo update redis tokio` once.
+If your app has a `Cargo.lock` already, run these once:
+
+```sh
+cargo update redis --precise 1.999.0
+cargo update tokio --precise 1.999.0
+```
 
 The URL is `redis://` and the name of a pool in `combd.toml`:
 

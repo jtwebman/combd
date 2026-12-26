@@ -76,12 +76,13 @@ No handler changed, no query, and no middleware. `auth.rs`, `error.rs`,
 
 Before it builds:
 
-- **`Cargo.lock` keeps the old crates.** Run `cargo update tokio reqwest` once.
-  Until then the build stops with `Only features sync,macros,io-util,rt,time are
-  supported on wasm`, which doesn't say why.
+- **`Cargo.lock` keeps the old crates.** Run `cargo update tokio --precise
+  1.999.0` and `cargo update reqwest --precise 0.12.999` once. Until then the
+  build stops with `Only features sync,macros,io-util,rt,time are supported on
+  wasm`. `combd build` says what to run.
 - **sqlx's `runtime-tokio` doesn't build for a cell.** The error is about
-  `tokio::fs` in `tokio-stream`, and never names sqlx. The table above has the
-  fix.
+  `tokio::fs` in `tokio-stream`, and never names sqlx. `combd build` does. The
+  table above has the fix.
 - **`panic = "abort"` in the release profile** is in combd's other examples. Leave
   it out if you also run the app on a server, where one panic would end it.
 

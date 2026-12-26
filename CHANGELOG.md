@@ -23,6 +23,9 @@
   the running task's request.
 - `combd build` builds only the library of an app that has a `[lib]`, so a
   `main.rs` can sit beside it.
+- When a build fails because of the real tokio, an old `Cargo.lock`, or sqlx's
+  `runtime-tokio`, `combd build` says so, and what to do.
+- A guide to moving an axum and sqlx backend: `docs/src/move-a-backend.md`.
 - reqwest 0.12's async API runs in a cell, on combd's own fetch. An app, and
   the crates it uses, add one line to `Cargo.toml` and name the hosts in
   `combd.toml`. The `fetch` list, the address checks, private CAs, and limits
@@ -40,6 +43,10 @@
   than one write a second to one object, so combd speaks its own form of the
   API there. S3 and R2 work as before. It's tested on a server that follows
   Google's documents, and not yet on a real bucket.
+- On Google's machines a fleet's bucket needs no key: `COMBD_S3_KEY=host` uses
+  the machine's own service account, by tokens that last an hour. It's only for
+  a bucket on Google Cloud Storage, and never the default. It's tested on a
+  server that acts as Google's metadata server, and not yet on a real machine.
 - A listing of the bucket that says there's more, but not from where, is an
   error. It was taken for the whole list.
 - A cloud's metadata service can't be reached from an app, whatever

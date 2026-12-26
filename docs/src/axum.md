@@ -23,9 +23,10 @@ tokio = { git = "https://github.com/jtwebman/combd" }
 target = "wasm32-wasip1"
 ```
 
-If your app has a `Cargo.lock` already, run `cargo update tokio` once. Without
-it, the build stops at the real tokio with `Only features
-sync,macros,io-util,rt,time are supported on wasm`.
+If your app has a `Cargo.lock` already, run
+`cargo update tokio --precise 1.999.0` once. That's combd's number, which is
+over any real one. Without it, the build stops at the real tokio with `Only
+features sync,macros,io-util,rt,time are supported on wasm`.
 
 Then serve the router, in `src/lib.rs`:
 
@@ -70,6 +71,7 @@ the real one, version 1.55. In a cell it's this:
 | `spawn`, `JoinHandle`, `JoinSet`, `time` | combd's own, and they act the same. |
 | `spawn_blocking`, `block_in_place` | They run the work at once. Every request of the instance waits for it, so keep it short, or give it to a [CPU worker](processes.md#cpu-workers). |
 | `net` | The types are there. To open a socket is an error. |
+| `signal` | It's there, and no signal ever comes. |
 | `fs`, `process` | Not there. The app doesn't build. |
 | `runtime::Runtime` | An error. You don't need one. |
 
