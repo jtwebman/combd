@@ -92,7 +92,11 @@ impl Log {
         self.share.st.lock().unwrap().bytes -= l.len() as i64 + PER_LINE;
         l.push('\n');
         // One write, so another thread's line can't land in it.
-        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), l.as_bytes());
+        // (Not in combd's own tests, whose output it would bury: tests/child.rs
+        // reads a real node's.)
+        if !cfg!(test) {
+            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), l.as_bytes());
+        }
     }
 }
 
@@ -130,16 +134,26 @@ pub fn end(log: &Log, held: &mut Vec<u8>) {
 }
 
 /// `text`, with nothing in it that ends a line, moves a cursor, or changes
-/// the order it's read in: those are written out (`\u{1b}`).
+/// the order it's read in: those are written out (`\u{1b}`). Colors, which
+/// loggers add, are left out.
 pub fn clean(text: &[u8], out: &mut String) {
-    for c in String::from_utf8_lossy(text).trim_end_matches('\r').chars() {
+    let text = String::from_utf8_lossy(text);
+    let mut rest = text.trim_end_matches('\r').chars();
+    while let Some(c) = rest.next() {
         match c {
+            '\x1b' if color(rest.as_str()) > 0 => rest = rest.as_str()[color(rest.as_str())..].chars(),
             '\t' => out.push(c),
             '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => out.extend(c.escape_unicode()),
             c if c.is_control() => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
+}
+
+/// How long a color's code is (`[1;32m`), after its escape. 0: it isn't one.
+fn color(s: &str) -> usize {
+    let n = s.bytes().skip(1).take_while(|b| b.is_ascii_digit() || *b == b';').count() + 2;
+    if s.starts_with('[') && s.as_bytes().get(n - 1) == Some(&b'm') { n } else { 0 }
 }
 
 /// How many lines each app has lost since last said (every loop's sweep).
@@ -177,6 +191,8 @@ mod tests {
         assert_eq!(cleaned(b"plain \ttext \xc3\xa9\r"), "plain \ttext \u{e9}");
         assert_eq!(cleaned(b"a\rcombd     fake\x1b[2K\x00\n"), "a\\rcombd     fake\\u{1b}[2K\\u{0}\\n");
         assert_eq!(cleaned("a\u{85}b\u{2028}c\u{202e}d".as_bytes()), "a\\u{85}b\\u{2028}c\\u{202e}d");
+        assert_eq!(cleaned(b"\x1b[2m12:01\x1b[0m \x1b[1;32mINFO\x1b[m ok\x1b[31"), "12:01 INFO ok\\u{1b}[31");
+        assert_eq!(cleaned(b"\x1b[8;1H\x1bm\x1b\x1b[0m\x1b["), "\\u{1b}[8;1H\\u{1b}m\\u{1b}\\u{1b}[");
         assert_eq!(cleaned(b"\xff\xfe"), "\u{fffd}\u{fffd}");
     }
 

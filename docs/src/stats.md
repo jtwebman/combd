@@ -137,7 +137,8 @@ app       acme/shop/web: order 42 paid
 ```
 
 - Every line an app prints starts that way, so none can pass for one of
-  combd's. Control characters are written out, like `\u{1b}`.
+  combd's. Colors are left out, and other control characters are written
+  out, like `\u{1b}`.
 - A line over 16 KB goes in pieces, each marked the same way.
 - An app may print 256 KB a second on each node, and 2 MB at once after a
   quiet time. Past that its lines are dropped, and combd says how many:
