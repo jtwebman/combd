@@ -20,7 +20,7 @@ until (set -C; echo $$ >"$lock") 2>/dev/null; do
 done
 trap 's=$?; [ -z "$node" ] || kill "$node" 2>/dev/null || true; rm -rf "$out" "$lock" "$here/suite/combd.dev.toml"; [ $s = 0 ] || echo "redis: stopped (exit $s)"' EXIT
 # Each of its features alone, as an app may have it.
-for f in "" acl streams geospatial script num-bigint json bloom vector-sets search_unfinished connection-manager tokio-rustls-comp; do
+for f in "" acl streams geospatial script num-bigint json bloom vector-sets search_unfinished connection-manager tokio-rustls-comp uuid rust_decimal bigdecimal bytes ahash hashbrown; do
     cargo check -q --target wasm32-wasip1 --no-default-features --features "$f" || { echo "redis: it doesn't build with only: $f"; exit 1; }
 done
 (cd ../../examples/scores && cargo build -q --release --target wasm32-wasip1) || { echo "redis: examples/scores doesn't build"; exit 1; }
