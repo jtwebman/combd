@@ -246,6 +246,7 @@ async fn late(State(app): State<App>) -> &'static str {
 /// Everything said from now on, until "bye".
 async fn news(State(app): State<App>) -> Body {
     let mut news = app.news.subscribe();
+    app.note("someone listens");
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     tokio::spawn(async move {
         while let Ok(said) = news.recv().await {
@@ -276,6 +277,7 @@ async fn beat(State(app): State<App>) -> &'static str {
 async fn take(State(app): State<App>) -> String {
     let (tx, rx) = oneshot::channel();
     *app.desk.lock().unwrap() = Some(tx);
+    app.note("someone waits for a body");
     let (body, _done) = rx.await.unwrap();
     axum::body::to_bytes(body, 1000).await.map_or_else(|e| e.to_string(), |b| format!("{b:?}"))
 }

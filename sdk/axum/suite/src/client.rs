@@ -142,6 +142,15 @@ impl Site {
     fn log(&self) -> String {
         self.get("/log").text()
     }
+    /// The log, once `what` is in it, or if that doesn't come.
+    fn log_with(&self, what: &str) -> String {
+        let (t, mut all) = (Instant::now(), self.log());
+        while !all.contains(what) && t.elapsed() < Duration::from_secs(3) {
+            pause(20);
+            all += &self.log();
+        }
+        all
+    }
 }
 
 fn chunk(s: &mut TcpStream, b: &[u8]) -> std::io::Result<()> {
@@ -227,16 +236,14 @@ const CASES: &[(&str, Case)] = &[
         c.write_all(&pattern(0)).unwrap();
         pause(100);
         let _ = c.shutdown(Shutdown::Both);
-        pause(200);
-        s.log()
+        s.log_with("cut off")
     }),
     ("upload, cut off in a chunk", |s| {
         let mut c = s.send("PUT", "/upload", "transfer-encoding: chunked\r\n");
         c.write_all(b"5\r\nhello\r\n5\r\nhe").unwrap();
         pause(100);
         let _ = c.shutdown(Shutdown::Both);
-        pause(200);
-        s.log()
+        s.log_with("cut off")
     }),
     ("bytes, over axum's own 2 MB", |s| s.ask("POST", "/bytes", "", vec![b'x'; (2 << 20) + 1]).status().into()),
     ("bytes, no limit", |s| s.ask("POST", "/unlimited", "", vec![b'x'; (3 << 20) + 1]).all()),
@@ -290,8 +297,8 @@ const CASES: &[(&str, Case)] = &[
         let fast = t.elapsed() < Duration::from_secs(2);
         let before = s.log();
         drop(c);
-        pause(300);
-        format!("{other} {fast} [{before}] [{}]", s.log())
+        let after = if before.is_empty() { s.log_with("is over") } else { s.log() };
+        format!("{other} {fast} [{before}] [{after}]")
     }),
     ("big, read slowly", |s| {
         let mut c = s.send("GET", "/big/8192", "");
@@ -313,15 +320,13 @@ const CASES: &[(&str, Case)] = &[
         let some = c.read(&mut got).is_ok_and(|n| n > 0);
         pause(200);
         drop(c);
-        pause(500);
-        format!("{some} {}", s.log())
+        format!("{some} {}", s.log_with("dropped"))
     }),
     ("the client goes away before the answer", |s| {
         let c = s.send("GET", "/hang", "");
         pause(200);
         drop(c);
-        pause(1500);
-        s.log()
+        s.log_with("is over")
     }),
     ("a time limit", |s| format!("{}\n{}", s.get("/late").all(), s.log())),
     ("a panic", |s| {
@@ -330,7 +335,7 @@ const CASES: &[(&str, Case)] = &[
     }),
     ("news between two requests", |s| {
         let mut c = s.send("GET", "/news", "");
-        pause(200);
+        s.log_with("listens");
         let heard = [s.ask("POST", "/news", "", "hi").text(), s.ask("POST", "/news", "", "bye").text()];
         format!("{heard:?} {}", read(&mut c, false).all())
     }),
@@ -341,15 +346,14 @@ const CASES: &[(&str, Case)] = &[
     }),
     ("a body that another request reads", |s| {
         let mut c = s.send("GET", "/desk", "");
-        pause(200);
+        s.log_with("waits");
         let mut mine = s.send("POST", "/desk", "content-length: 6\r\n");
         mine.write_all(b"secret").unwrap();
         format!("{} {}", read(&mut c, false).text(), read(&mut mine, false).status())
     }),
     ("a task after the answer", |s| {
         let a = s.ask("POST", "/after", "", "").text();
-        pause(400);
-        format!("{a}, {}", s.log())
+        format!("{a}, {}", s.log_with("went on"))
     }),
     ("two on one connection", |s| {
         let mut c = s.send("GET", "/hello", "");
