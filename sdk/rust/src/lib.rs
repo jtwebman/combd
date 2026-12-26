@@ -239,6 +239,12 @@ mod host {
         pub fn tick_every(ms: u64);
         pub fn call(ptr: *const u8, len: u32) -> u32;
         pub fn fetch(ptr: *const u8, len: u32) -> u32;
+        pub fn fetch_open(ptr: *const u8, len: u32) -> u64;
+        pub fn fetch_write(h: u64, ptr: *const u8, len: u32) -> i32;
+        pub fn fetch_end(h: u64) -> i32;
+        pub fn fetch_answer(h: u64) -> i32;
+        pub fn fetch_read(h: u64, cap: u32) -> i32;
+        pub fn fetch_close(h: u64) -> i32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn send_durable(ptr: *const u8, len: u32) -> i64;
         pub fn unsend(id: u64) -> u32;

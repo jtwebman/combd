@@ -73,6 +73,7 @@ use crate::wire::{self, Wire};
 use crate::own::{self, Act, Core, Effect};
 use crate::app::{App, Hit, Router, Way};
 use crate::edge;
+use crate::fetch::Said;
 use crate::host::{now_ms, WsOut};
 use crate::alarm_keys::{self, AlarmKeys};
 use crate::cells;
@@ -643,6 +644,8 @@ enum Msg {
     /// A database call is done (the node's: a lease becomes a handle), for
     /// cells started as `inst`.
     DbDone { to: CallTo, done: DbDone, inst: u64 },
+    /// A streaming fetch of cells started as `inst` goes on.
+    FetchSaid { token: u64, said: Said, inst: u64 },
     /// The cells started again (start `inst`): this loop's new line to them.
     Cells { line: mio::net::UnixStream, inst: u64 },
     /// The answer to a `call` this loop made.
@@ -725,11 +728,10 @@ struct Conn {
     peer: Option<std::net::IpAddr>,
     /// How the request at work was asked (its answer goes out by it).
     asked: edge::Asked,
-    /// Its request is a CPU worker's, whose client hung up: it's not one
-    /// that's only done sending, as others are taken to be. A job for nobody
-    /// would hold a core.
-    cpu: bool,
-    left: bool,
+    /// Its request is a CPU worker's, or has fetches that stream: a client
+    /// that's done sending has hung up, where others are taken to still
+    /// listen. A job for nobody would hold a core, and a fetch a server.
+    hears: bool,
 }
 
 /// A request whose bodies are streams, at its connection.
@@ -1655,6 +1657,7 @@ pub(crate) fn serve_linked(live: &Live, port: u16, mut cfg: Config, link: Option
                     restores: VecDeque::new(),
                     pg_handles: HashMap::new(),
                     fetching: HashMap::new(),
+                    fetches: HashMap::new(),
                     next_handle: 0,
                     calls: HashMap::new(),
                     next_call: 0,
@@ -1769,6 +1772,8 @@ struct Loop<'a> {
     pg_handles: HashMap<u64, crate::pg::Lease>,
     /// The cells' fetches at work, by who waits for each.
     fetching: HashMap<CallTo, crate::fetch::Held>,
+    /// Those that stream, by their id.
+    fetches: HashMap<u64, crate::fetch::Held>,
     next_handle: u64,
     /// `call`s out: id -> who waits, when it gives up, and whether that
     /// stops the CPU worker's job it asked for (`stop_on_timeout`).
@@ -2111,7 +2116,6 @@ impl Loop<'_> {
                             // The peer is done sending (or past a limit): answer
                             // what's buffered, then close.
                             c.close_after = true;
-                            c.left = c.cpu && c.busy && c.peer_done;
                         }
                         touched.push(id);
                     }
@@ -2297,6 +2301,7 @@ impl Loop<'_> {
             lease.release();
         }
         self.fetching.clear();
+        self.fetches.clear();
         if std::mem::take(&mut self.cells_behind) {
             self.sh.behind.fetch_sub(1, Relaxed);
         }
@@ -2439,6 +2444,11 @@ impl Loop<'_> {
                 Msg::WsPush { name, sock, op, payload } => self.ws_local(&name, sock, op, &payload)?,
                 Msg::WsLost { name, sock } => self.down(Down::SockLost { name, sock }),
                 Msg::DbDone { to, done, inst } => self.db_back(to, done, inst),
+                Msg::FetchSaid { token, said, inst } => {
+                    if inst == self.inst && self.line.is_some() {
+                        self.fetch_said(token, said);
+                    }
+                }
                 Msg::Cells { line, inst } => self.cells_up(line, inst)?,
                 Msg::CallDone { id, reply } => self.call_done(id, reply),
                 Msg::Stop(all) => self.stop(&all),
@@ -2675,6 +2685,35 @@ impl Loop<'_> {
             },
         };
         self.db_failed(to, err)
+    }
+
+    /// A cell's fetch that streams: what it says comes back through the
+    /// inbox (`fetch_said`).
+    fn fetch_open(&mut self, token: u64, proc: usize, msg: Vec<u8>) {
+        let Some(p) = self.app.procs.get(proc).filter(|_| token & line::FETCH != 0) else {
+            self.fetch_said(token, Said::Head(json_err("no such process")));
+            return self.fetch_said(token, Said::End(stream::End::Cut));
+        };
+        let ((tx, waker), inst) = (self.sh.peers[self.me].clone(), self.inst);
+        let say = move |said| {
+            let _ = tx.send(Msg::FetchSaid { token, said, inst });
+            let _ = waker.wake();
+        };
+        let held = self.sh.cfg.fetch.stream(&self.app.tenants[p.tenant].key(), p.fetch.clone(), msg, p.timeout, say);
+        self.fetches.extend(held.map(|h| (token, h)));
+    }
+
+    fn fetch_said(&mut self, token: u64, said: Said) {
+        let down = match said {
+            Said::Head(head) => Down::Fetched { token, head },
+            Said::Bytes(bytes) => Down::Body { token, bytes },
+            Said::Room(n) => Down::AnswerMore { token, n },
+            Said::End(end) => {
+                self.fetches.remove(&token);
+                Down::BodyEnd { token, end }
+            }
+        };
+        self.down(down);
     }
 
     /// A database call refused here: a parked cell hears at once (0, and
@@ -2994,6 +3033,18 @@ impl Loop<'_> {
                 self.fetching.remove(&to);
                 Ok(())
             }
+            Up::FetchOpen { token, by, proc, msg } => {
+                self.fetch_open(token, proc, msg);
+                let Some(&Origin::Local((id, gen))) = by.and_then(|t| self.tokens.get(&t)) else { return Ok(()) };
+                if let Some(c) = self.conns.get_mut(id).and_then(Option::as_mut).filter(|c| c.gen == gen) {
+                    c.hears = true;
+                }
+                self.settle(id)
+            }
+            Up::FetchClose(token) => {
+                self.fetches.remove(&token);
+                Ok(())
+            }
             Up::DbClose(h) => {
                 if let Some(lease) = self.pg_handles.remove(&h) {
                     lease.release();
@@ -3124,7 +3175,7 @@ impl Loop<'_> {
         });
         self.poll.registry().register(&mut s, Token(id), Interest::READABLE)?;
         self.next_gen += 1;
-        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false, peer, asked: edge::Asked::default(), cpu: false, left: false });
+        self.conns[id] = Some(Conn { s, gen: self.next_gen, rbuf, wbuf: vec![], wpos: 0, writing: false, close_after: false, busy: false, ws: None, tls: None, redirect: false, at: Instant::now(), reading: None, served: false, peer_done: false, linger: None, unsent: false, token: None, flow: None, unread: false, deaf: false, peer, asked: edge::Asked::default(), hears: false });
         Ok(id)
     }
 
@@ -3491,6 +3542,17 @@ impl Loop<'_> {
     /// answer for (`Err`).
     fn flow_up(&mut self, m: Up) -> Result<std::io::Result<()>, &'static str> {
         let (Up::BodyMore { token, .. } | Up::AnswerStart { token, .. } | Up::AnswerBytes { token, .. } | Up::AnswerEnd { token, .. }) = m else { return Ok(Ok(())) };
+        if token & line::FETCH != 0 {
+            // (One that's over: they haven't heard yet.)
+            let Some(f) = self.fetches.get(&token) else { return Ok(Ok(())) };
+            let done = match m {
+                Up::BodyMore { n, .. } => f.more(n),
+                Up::AnswerBytes { bytes, .. } => f.came(&bytes),
+                Up::AnswerEnd { end, .. } => f.ended(end),
+                _ => return Err("an answer to a fetch"),
+            };
+            return done.map(Ok).map_err(|e| e.0);
+        }
         let who = match self.tokens.get(&token) {
             Some(Origin::Local(who)) => *who,
             Some(_) => return Err("a stream for a request that isn't one"),
@@ -3618,7 +3680,9 @@ impl Loop<'_> {
             c.rbuf.clear();
             return Ok(());
         }
-        let closed = failed || c.left || (done && (c.peer_done || c.linger.is_some_and(|t| t.elapsed() >= LINGER)));
+        // (Not before all of a stream's body is read: it may be waiting here.)
+        let left = c.hears && c.busy && c.peer_done && c.flow.as_ref().is_none_or(|f| f.ended);
+        let closed = failed || left || (done && (c.peer_done || c.linger.is_some_and(|t| t.elapsed() >= LINGER)));
         if closed {
             if c.ws.as_ref().is_some_and(|w| !w.gone) {
                 // Gone without a close frame (RFC 6455's 1006).
@@ -3692,7 +3756,7 @@ impl Loop<'_> {
             }
         };
         c.busy = true;
-        c.cpu = matches!(&req, Req::Cell(p, _) if self.app.procs[*p].cpu.is_some());
+        c.hears = matches!(&req, Req::Cell(p, _) if self.app.procs[*p].cpu.is_some());
         match req {
             // A new socket is new work: not while memory is short.
             Req::Upgrade(..) | Req::Session(..) if self.full() => {

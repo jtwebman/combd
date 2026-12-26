@@ -2181,7 +2181,7 @@ the same code, so every check is there once.
 
 **On the line** a streaming fetch is a stream like a client's, the other way
 round: the same windows (256 KB each way) and the same messages, with an
-id the cells pick, marked by its top bit. New are `FetchOpen`, `FetchStop`,
+id the cells pick, marked by its top bit. New are `FetchOpen`, `FetchClose`,
 and `Fetched` (the answer's head).
 
 **For cells:** `fetch_open` gives a handle, then `fetch_write`, `fetch_end`,

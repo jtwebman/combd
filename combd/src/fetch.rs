@@ -26,9 +26,14 @@
 //! `kind`: `bad` (the request makes no sense), `denied`, `busy` (a cap),
 //! `timeout`, or `failed`. `sent`: some of it went out, so the other end may
 //! have acted on it. Nothing here tries a request twice.
+//!
+//! A request can be a stream (`Fetcher::stream`): its answer is told as it
+//! comes, and with `"stream": true` (or its length, `"stream": 1000`) its body
+//! follows as it's written. `timeout_ms` is then for each wait on the server,
+//! not for all of it.
 
 use crate::pg::{v4, within};
-use crate::stream::Chunked;
+use crate::stream::{Broken, Chunked, End, Got, Rx, Tx, WINDOW};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use mio::net::TcpStream;
@@ -313,6 +318,8 @@ struct Ask {
     timeout: Duration,
     redirects: u64,
     body: Vec<u8>,
+    /// Its body is written as it goes: how long it will be, if that's known.
+    stream: Option<Option<u64>>,
 }
 
 /// Headers that say how the connection or the message is framed are ours.
@@ -374,7 +381,13 @@ impl Ask {
         }
         let number = |k: &str, or: u64| v.get(k).map_or(Ok(or), |n| n.as_u64().ok_or(format!("{k}: want a whole number")));
         let timeout = Duration::from_millis(number("timeout_ms", TIMEOUT.as_millis() as u64)?).min(MAX_TIMEOUT);
-        Ok(Ask { method: method.into(), sidecar, url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body })
+        let stream = match v.get("stream") {
+            None => None,
+            Some(_) if !body.is_empty() || matches!(method, "GET" | "HEAD") => return Err("stream: a body that's written has none here, and isn't a GET's or a HEAD's".into()),
+            Some(Value::Bool(true)) => Some(None),
+            Some(n) => Some(Some(n.as_u64().ok_or("stream: want true, or the body's length")?)),
+        };
+        Ok(Ask { method: method.into(), sidecar, url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body, stream })
     }
 
     /// What errors call the other end.
@@ -390,8 +403,11 @@ impl Ask {
         if !self.headers.iter().any(|(k, _)| k == "user-agent") {
             h += "user-agent: combd\r\n";
         }
-        if !self.body.is_empty() || matches!(self.method.as_str(), "POST" | "PUT" | "PATCH") {
-            h += &format!("content-length: {}\r\n", self.body.len());
+        match self.stream {
+            Some(None) => h += "transfer-encoding: chunked\r\n",
+            Some(Some(n)) => h += &format!("content-length: {n}\r\n"),
+            None if !self.body.is_empty() || matches!(self.method.as_str(), "POST" | "PUT" | "PATCH") => h += &format!("content-length: {}\r\n", self.body.len()),
+            None => {}
         }
         h + "connection: close\r\n\r\n"
     }
@@ -415,9 +431,14 @@ impl Ask {
         if self.url.tls && !to.tls {
             return Err(Failed::new("denied", format!("{} redirects from https to http", self.at())));
         }
+        // What was written is gone. (A 303 wants none of it. The rest do, or
+        // may: the web's own `fetch` says no to all of them.)
+        if self.stream.is_some() && a.status != 303 {
+            return Err(Failed::new("failed", format!("{} redirects ({}), and a body that was streamed can't be sent again", self.at(), a.status)));
+        }
         if a.status == 303 && self.method != "HEAD" || matches!(a.status, 301 | 302) && self.method == "POST" {
             self.method = "GET".into();
-            self.body = vec![];
+            (self.body, self.stream) = (vec![], None);
             self.headers.retain(|(k, _)| !k.starts_with("content-"));
         }
         if !self.url.same_origin(&to) {
@@ -647,45 +668,107 @@ impl Fetcher {
     // node needs more than `per_node` at once.
     #[must_use = "dropped, the request stops"]
     pub fn start(self: &Arc<Self>, app: &str, list: Arc<List>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) -> Option<Held> {
-        let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|mut ask| {
-            allowed(&list, &ask)?;
-            self.find(app, &mut ask)?;
-            let slot = self.slot(app)?;
-            slot.hold(ask.body.len())?;
-            let until = Instant::now() + ask.timeout.min(most);
-            let wire = Wire::new(until).map_err(|_| Failed::new("busy", "the node has no room for it: try again"))?;
-            Ok((ask, slot, wire))
-        });
-        let (ask, slot, mut wire) = match ready {
+        let (ask, slot, wire) = match self.ready(app, &list, msg, most, false) {
             Ok(r) => r,
             Err(e) => {
                 done(e.pack());
                 return None;
             }
         };
-        let held = Held(wire.door.clone());
-        // `done` is shared, for when there's no thread to be had.
-        let done = Arc::new(Mutex::new(Some(done)));
-        let theirs = done.clone();
-        let say = |d: &Mutex<Option<Box<dyn FnOnce(Vec<u8>) + Send>>>, a: Vec<u8>| {
-            let d = d.lock().unwrap().take();
-            if let Some(d) = d {
-                d(a);
+        // `done` is for one thread or the other: a lock's only for the types.
+        let done = Mutex::new(Some(done));
+        Some(work(wire, slot, list, ask, None, move |got| {
+            if let Some(done) = done.lock().unwrap().take() {
+                done(got.unwrap_or_else(Failed::pack));
             }
-        };
-        let work = move || {
-            let slot = Arc::new(slot);
-            let got = run(&mut wire, &slot, &list, ask);
-            // Its place is free by the time the answer's there.
-            drop(slot);
-            if !wire.door.gone.load(Relaxed) {
-                say(&theirs, got.unwrap_or_else(Failed::pack));
+        }))
+    }
+
+    /// The same, as a stream: `say` hears the answer's head, its bytes as
+    /// they come (no more than `Held::more` makes room for), and its end;
+    /// and of the request's body, when there's room for more. A request that
+    /// fails says so as its head, or, with that said, by its end.
+    #[must_use = "dropped, the request stops"]
+    pub fn stream(self: &Arc<Self>, app: &str, list: Arc<List>, msg: Vec<u8>, most: Duration, say: impl Fn(Said) + Send + Sync + 'static) -> Option<Held> {
+        match self.ready(app, &list, msg, most, true) {
+            Ok((ask, slot, wire)) => {
+                let live = Arc::new(Live { say: Box::new(say), began: AtomicBool::new(false) });
+                let theirs = live.clone();
+                Some(work(wire, slot, list, ask, Some(live), move |got| theirs.end(got.err())))
             }
-        };
-        if std::thread::Builder::new().name("fetch".into()).stack_size(512 << 10).spawn(work).is_err() {
-            say(&done, Failed::new("busy", "the node has no thread for it: try again").pack());
+            Err(e) => {
+                say(Said::Head(e.pack()));
+                say(Said::End(End::Cut));
+                None
+            }
         }
-        Some(held)
+    }
+
+    /// What `msg` asks for, if `app` may have it, with its place.
+    fn ready(self: &Arc<Self>, app: &str, list: &List, msg: Vec<u8>, most: Duration, live: bool) -> Result<(Ask, Slot, Wire), Failed> {
+        let mut ask = Ask::parse(msg).map_err(|e| Failed::new("bad", e))?;
+        if ask.stream.is_some() && !live {
+            return Err(Failed::new("bad", "stream: this one is sent whole"));
+        }
+        allowed(list, &ask)?;
+        self.find(app, &mut ask)?;
+        let slot = self.slot(app)?;
+        slot.hold(ask.body.len() + if live { 2 * WINDOW } else { 0 })?;
+        let limit = ask.timeout.min(most);
+        let wire = Wire::new(limit).map_err(|_| Failed::new("busy", "the node has no room for it: try again"))?;
+        Ok((ask, slot, wire))
+    }
+}
+
+/// A request on its thread, and what holds it. `done` hears how it went,
+/// unless it was stopped.
+fn work(mut wire: Wire, slot: Slot, list: Arc<List>, ask: Ask, live: Option<Arc<Live>>, done: impl Fn(Result<Vec<u8>, Failed>) + Send + Sync + 'static) -> Held {
+    let held = Held(wire.door.clone());
+    // Shared, for when there's no thread to be had.
+    let done = Arc::new(done);
+    let theirs = done.clone();
+    let run = move || {
+        let slot = Arc::new(slot);
+        let got = run(&mut wire, &slot, &list, ask, live.as_deref());
+        // Its place is free by the time the answer's there.
+        drop(slot);
+        if !wire.door.gone.load(Relaxed) {
+            theirs(got);
+        }
+    };
+    if std::thread::Builder::new().name("fetch".into()).stack_size(512 << 10).spawn(run).is_err() {
+        done(Err(Failed::new("busy", "the node has no thread for it: try again")));
+    }
+    held
+}
+
+/// What a stream's request says as it goes.
+#[derive(Debug, PartialEq)]
+pub enum Said {
+    /// The answer's status and headers, as a whole answer has them; or why
+    /// there's none, and its end follows.
+    Head(Vec<u8>),
+    Bytes(Vec<u8>),
+    /// Once, last of all.
+    End(End),
+    /// This much more of the request's body may come.
+    Room(usize),
+}
+
+/// Who hears it.
+struct Live {
+    say: Box<dyn Fn(Said) + Send + Sync>,
+    /// The head has been said.
+    began: AtomicBool,
+}
+
+impl Live {
+    fn end(&self, failed: Option<Failed>) {
+        let end = if failed.is_some() { End::Cut } else { End::Whole };
+        if let Some(f) = failed.filter(|_| !self.began.load(Relaxed)) {
+            (self.say)(Said::Head(f.pack()));
+        }
+        (self.say)(Said::End(end));
     }
 }
 
@@ -706,6 +789,10 @@ fn allowed(list: &List, ask: &Ask) -> Result<(), Failed> {
 struct Door {
     gone: AtomicBool,
     waker: mio::Waker,
+    /// A stream's: what has come of the request's body, and how much of the
+    /// answer's may go.
+    body: Mutex<Rx>,
+    room: Mutex<Tx>,
 }
 
 /// A request at work. Dropped, it stops: its connection closes, and its place
@@ -719,6 +806,28 @@ impl Drop for Held {
     }
 }
 
+impl Held {
+    /// More of the request's body.
+    pub fn came(&self, b: &[u8]) -> Result<(), Broken> {
+        self.tell(self.0.body.lock().unwrap().came(b))
+    }
+
+    /// The request's body is over.
+    pub fn ended(&self, end: End) -> Result<(), Broken> {
+        self.tell(self.0.body.lock().unwrap().ended(end))
+    }
+
+    /// `n` bytes of the answer were read.
+    pub fn more(&self, n: usize) -> Result<(), Broken> {
+        self.tell(self.0.room.lock().unwrap().more(n))
+    }
+
+    fn tell(&self, r: Result<(), Broken>) -> Result<(), Broken> {
+        let _ = self.0.waker.wake();
+        r
+    }
+}
+
 const SOCKET: mio::Token = mio::Token(0);
 const DOOR: mio::Token = mio::Token(1);
 
@@ -728,14 +837,17 @@ struct Wire {
     poll: mio::Poll,
     events: mio::Events,
     door: Arc<Door>,
+    /// How long it has: in all, or a stream for each wait on the server.
+    limit: Duration,
     until: Instant,
 }
 
 impl Wire {
-    fn new(until: Instant) -> std::io::Result<Wire> {
+    fn new(limit: Duration) -> std::io::Result<Wire> {
         let poll = mio::Poll::new()?;
         let waker = mio::Waker::new(poll.registry(), DOOR)?;
-        Ok(Wire { poll, events: mio::Events::with_capacity(4), door: Arc::new(Door { gone: AtomicBool::new(false), waker }), until })
+        let door = Arc::new(Door { gone: AtomicBool::new(false), waker, body: Mutex::default(), room: Mutex::default() });
+        Ok(Wire { poll, events: mio::Events::with_capacity(4), door, limit, until: Instant::now() + limit })
     }
 
     /// How long it still has.
@@ -750,7 +862,8 @@ impl Wire {
     /// Until something may have changed, for `most` at the longest. (What the
     /// socket has to say is said once: try both ways before the next wait.)
     fn wait(&mut self, most: Duration) -> std::io::Result<()> {
-        let left = self.left()?.min(most);
+        // (An hour: more milliseconds than an i32 has are none to epoll.)
+        let left = self.left()?.min(most).min(Duration::from_secs(3600));
         match self.poll.poll(&mut self.events, Some(left)) {
             Err(e) if e.kind() != ErrorKind::Interrupted => Err(e),
             _ => self.left().map(|_| ()),
@@ -778,10 +891,10 @@ impl Wire {
     }
 }
 
-fn run(w: &mut Wire, slot: &Arc<Slot>, list: &List, mut ask: Ask) -> Result<Vec<u8>, Failed> {
+fn run(w: &mut Wire, slot: &Arc<Slot>, list: &List, mut ask: Ask, live: Option<&Live>) -> Result<Vec<u8>, Failed> {
     let mut sent = false;
     for _ in 0..=ask.redirects {
-        let a = once(w, slot, list, &ask).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
+        let a = once(w, slot, list, &ask, live).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
         sent = true;
         if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
             return Ok(pack(&ask, a));
@@ -964,28 +1077,71 @@ fn open(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Conn, 
 
 /// One request and its answer, on a connection of its own. A redirect to
 /// follow is only its head.
-fn once(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Answer, Failed> {
+fn once(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask, live: Option<&Live>) -> Result<Answer, Failed> {
     let mut c = open(w, slot, list, ask)?;
-    exchange(w, slot, ask, &mut c).map_err(|e| Failed { sent: c.went, ..e })
+    exchange(w, slot, ask, live, &mut c).map_err(|e| Failed { sent: c.went, ..e })
 }
 
-fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, c: &mut Conn) -> Result<Answer, Failed> {
+/// The most of a streamed body in one piece, either way.
+const PIECE: usize = 64 << 10;
+
+fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut Conn) -> Result<Answer, Failed> {
     let at = ask.at();
     let fail = |what: &str, e: &std::io::Error| match e.kind() {
         ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
         _ => Failed::new("failed", format!("{at}: {what}: {e}")),
     };
-    let head = ask.head().into_bytes();
-    let (mut gone, all) = (0, head.len() + ask.body.len());
+    let said = |b: Bad| Failed::new("failed", format!("{at}: {}", b.0));
+    // Going out: `head`, then `body`, and how much of both has. `more`: the
+    // rest is still being written, and how much of it is due, if it said.
+    let (mut head, mut body, mut gone) = (ask.head().into_bytes(), &ask.body[..], 0);
+    let mut more = ask.stream;
     // Why the rest of the request can't go. A server may answer before it has
     // read it all (413), and hang up: hear it out before that's the failure.
     let mut stuck = None;
     let mut r = Reader::new(ask.method == "HEAD");
     let (mut answer, mut part) = (None, [0u8; 16 << 10]);
+    let (mut closed, mut ours) = (false, false);
     loop {
         let mut moved = false;
-        while gone < all && stuck.is_none() {
-            match c.write(head.get(gone..).filter(|h| !h.is_empty()).unwrap_or_else(|| &ask.body[gone - head.len()..])) {
+        if stuck.is_some() {
+            (head, body, gone, more) = (vec![], &[], 0, None);
+        }
+        // What's written for a body that isn't wanted goes nowhere: else who
+        // writes it waits, and never reads the answer.
+        while let (Some(live), None) = (live, more) {
+            let Got::Bytes(_, told) = w.door.body.lock().unwrap().read(PIECE) else { break };
+            (live.say)(Said::Room(told));
+        }
+        if let (Some(due), true) = (&mut more, gone == head.len() + body.len()) {
+            let got = w.door.body.lock().unwrap().read(PIECE);
+            let piece = match got {
+                Got::Wait => None,
+                Got::Bytes(b, told) => {
+                    if let (Some(live), true) = (live, told > 0) {
+                        (live.say)(Said::Room(told));
+                    }
+                    match due {
+                        None => Some([format!("{:x}\r\n", b.len()).as_bytes(), &b, b"\r\n"].concat()),
+                        // Past its length, it would be the next request.
+                        Some(n) => {
+                            *n = n.checked_sub(b.len() as u64).ok_or_else(|| Failed::new("bad", "more of a body than the length it was said to have"))?;
+                            Some(b)
+                        }
+                    }
+                }
+                // Never the last chunk after a body that was cut off: the
+                // connection breaks off instead.
+                Got::End(End::Cut) => return Err(Failed::new("failed", "the request's body was cut off, so it wasn't sent whole")),
+                Got::End(End::Whole) if due.is_some_and(|n| n > 0) => return Err(Failed::new("bad", "less of a body than the length it was said to have")),
+                Got::End(End::Whole) => more.take().map(|due| if due.is_none() { b"0\r\n\r\n".to_vec() } else { vec![] }),
+            };
+            if let Some(b) = piece {
+                (head, body, gone, moved) = (b, &[], 0, true);
+            }
+        }
+        while gone < head.len() + body.len() && stuck.is_none() {
+            match c.write(head.get(gone..).filter(|h| !h.is_empty()).unwrap_or_else(|| &body[gone - head.len()..])) {
                 Ok(n) => (gone, moved) = (gone + n, true),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -997,44 +1153,81 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, c: &mut Conn) -> Result<Answer
                 stuck.get_or_insert(e);
             }
         }
-        let said = |b: Bad| Failed::new("failed", format!("{at}: {}", b.0));
-        match c.read(&mut part) {
-            Ok(0) => {
-                r.eof().map_err(|b| stuck.as_ref().map_or_else(|| said(b), |e| fail("sending", e)))?;
-                moved = true;
+        // (A slow reader of a stream holds up the reading here, and TCP the
+        // server.)
+        if !closed && (live.is_none() || r.buf.len() < part.len() || answer.is_none()) {
+            match c.read(&mut part) {
+                Ok(0) => (closed, moved) = (true, true),
+                Ok(n) => {
+                    r.buf.extend_from_slice(&part[..n]);
+                    moved = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => moved = true,
+                Err(e) => return Err(stuck.map_or_else(|| fail("its answer", &e), |e| fail("sending", &e))),
             }
-            Ok(n) => {
-                r.buf.extend_from_slice(&part[..n]);
-                moved = true;
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == ErrorKind::Interrupted => moved = true,
-            Err(e) => return Err(stuck.map_or_else(|| fail("its answer", &e), |e| fail("sending", &e))),
         }
         if answer.is_none() {
             answer = r.head().map_err(said)?;
+            if let Some(a) = &answer {
+                if ask.leads(a).is_some() {
+                    return Ok(answer.unwrap());
+                }
+                if let Some(live) = live {
+                    live.began.store(true, Relaxed);
+                    (live.say)(Said::Head(pack(ask, Answer { status: a.status, headers: a.headers.clone(), body: vec![] })));
+                }
+            }
         }
-        if let Some(a) = &mut answer {
-            if ask.leads(a).is_some() {
-                return Ok(Answer { body: vec![], ..std::mem::take(a) });
+        let mut full = false;
+        match (&mut answer, live) {
+            (Some(_), Some(live)) => {
+                let mut b = vec![];
+                let mut room = w.door.room.lock().unwrap();
+                r.body(&mut b, room.room().min(PIECE)).map_err(said)?;
+                room.take(b.len());
+                full = room.room() == 0;
+                drop(room);
+                if !b.is_empty() {
+                    moved = true;
+                    (live.say)(Said::Bytes(b));
+                }
             }
-            let too_big = || Failed::new("failed", format!("{at}: its answer is over {} MB", MAX_BODY >> 20));
-            if r.length().is_some_and(|n| n > MAX_BODY as u64) {
-                return Err(too_big());
+            (Some(a), None) => {
+                let too_big = || Failed::new("failed", format!("{at}: its answer is over {} MB", MAX_BODY >> 20));
+                if r.length().is_some_and(|n| n > MAX_BODY as u64) {
+                    return Err(too_big());
+                }
+                let was = a.body.len();
+                // One byte of room past the most: enough to see it's too big.
+                r.body(&mut a.body, MAX_BODY + 1 - was).map_err(said)?;
+                slot.hold(a.body.len() - was)?;
+                if a.body.len() > MAX_BODY {
+                    return Err(too_big());
+                }
             }
-            let was = a.body.len();
-            // One byte of room past the most: enough to see it's too big.
-            r.body(&mut a.body, MAX_BODY + 1 - was).map_err(said)?;
-            slot.hold(a.body.len() - was)?;
-            if a.body.len() > MAX_BODY {
-                return Err(too_big());
-            }
-            if r.done() {
-                return Ok(std::mem::take(a));
+            (None, _) => {}
+        }
+        // (With no room left, some may wait in `buf` still.)
+        if closed && (answer.is_none() || r.buf.is_empty()) {
+            r.eof().map_err(|b| stuck.as_ref().map_or_else(|| said(b), |e| fail("sending", e)))?;
+        }
+        if r.done() {
+            return Ok(answer.unwrap());
+        }
+        if live.is_some() {
+            // Waiting for the cell, for more of the body or for room, isn't
+            // the server's time.
+            // (Unless it takes no more of the request either.)
+            let was = std::mem::replace(&mut ours, (full || more.is_some()) && stuck.is_none() && gone == head.len() + body.len());
+            if ours {
+                w.until = Instant::now() + Duration::from_secs(1 << 30);
+            } else if was || moved {
+                w.until = Instant::now() + w.limit;
             }
         }
         if !moved {
-            w.wait(Duration::MAX).map_err(|e| fail(if gone < all { "sending" } else { "its answer" }, &e))?;
+            w.wait(Duration::MAX).map_err(|e| fail(if gone < head.len() + body.len() { "sending" } else { "its answer" }, &e))?;
         } else {
             w.left().map_err(|e| fail("its answer", &e))?;
         }

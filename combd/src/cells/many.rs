@@ -266,7 +266,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 }
                 EvAction::Send(msg) => later.push(WsOut::Message(msg)),
-                EvAction::Start(..) | EvAction::Cut(_) => {}
+                EvAction::Start(..) | EvAction::Cut(_) | EvAction::Stream(..) => {}
                 EvAction::PgClose(req, h) => {
                     if let Some(p) = m.reqs.get_mut(&req).filter(|p| p.q.handles.contains(&h)) {
                         p.q.handles.retain(|&x| x != h);
@@ -307,7 +307,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     continue;
                 }
                 // An object's bodies are whole: there's no stream.
-                AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => {
+                AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) | AsyncOp::Stream(..) => {
                     s.refused.push((ticket, vec![GONE_EV]));
                     continue;
                 }

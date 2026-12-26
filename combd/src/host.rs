@@ -113,6 +113,9 @@ impl Stop {
 /// What an event cell's callback asked for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EvAction {
+    /// Request `req`'s streaming fetch (its handle) is to do one that doesn't
+    /// wait: `Open`, `End`, `Close`.
+    Stream(u64, u64, FetchOp),
     /// Answer request `req` (`"200 {...}"`, as a classic cell returns).
     Respond(u64, Vec<u8>),
     /// Start something for request `req`; `on_event(ticket, len)` comes back.
@@ -132,6 +135,8 @@ pub enum EvAction {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AsyncOp {
+    /// A streaming fetch's (its handle), that waits: `Write`, `Answer`, `Read`.
+    Stream(u64, FetchOp),
     PgOpen(Vec<u8>),
     PgQuery(u64, Vec<u8>),
     Timer(u64),
@@ -145,12 +150,35 @@ pub enum AsyncOp {
     AnswerWrite(Vec<u8>),
 }
 
+/// What a cell does with a fetch that streams (`fetch.rs`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FetchOp {
+    /// Begin it: a request's JSON, a newline, and its body.
+    Open(Vec<u8>),
+    /// More of its request's body, and that's all of it.
+    Write(Vec<u8>),
+    End,
+    /// Its answer's status and headers.
+    Answer,
+    /// The next of its answer's body, at most this many bytes.
+    Read(usize),
+    Close,
+}
+
+/// The id of a new streaming fetch. A cell has it without its top bit.
+pub fn fetch_id() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::line::FETCH | LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 /// What one callback may ask for, so a loop in a cell can't flood the host.
 const MAX_EV_OUT: usize = 10_000;
 
 /// A Postgres call. The cell waits (paused, no CPU) while the host does it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DbOp {
+    /// A streaming fetch's, on its handle (0: `Open`, which gives one).
+    Stream(u64, FetchOp),
     /// Call another process: `{"to", "id"?, "method"?, "path"?, "body"?,
     /// "timeout_ms"?}`. The result is the answer's length, for `pg_read`:
     /// `{"status", "body"}`, or `{"error"}` (denied, timeout).
@@ -477,6 +505,38 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             });
             0 // the real result comes when the host is done
         }
+        // A fetch that streams. `fetch_open(ptr, len)`: a handle, its
+        // request's as a database's is (0: it can't have one). `fetch_write(h,
+        // ptr, len)`: more of the request's body, and `fetch_end(h)`: all of
+        // it; `fetch_answer(h)`: the answer's head, for `pg_read`;
+        // `fetch_read(h, cap)`: as `body_read`; `fetch_close(h)`: done with.
+        // -1: it's over, or there's no such fetch.
+        ("combd", name @ ("fetch_open" | "fetch_write" | "fetch_end" | "fetch_answer" | "fetch_read" | "fetch_close")) => {
+            if !st.can_park {
+                return Err(format!("{name}: this engine can't wait on the host yet"));
+            }
+            let read = |p: u64, l: u64, max: usize| {
+                if l as u32 as usize > max {
+                    return Err(format!("{name}: too much at once"));
+                }
+                mem.read(p as u32, l as u32).ok_or_else(|| format!("{name}: bad pointer"))
+            };
+            // (As for a client's stream, above.)
+            if st.db.is_none() && matches!(name, "fetch_write" | "fetch_answer" | "fetch_read") {
+                st.host_time = Duration::ZERO;
+            }
+            st.pending = Some(match name {
+                "fetch_open" => DbOp::Stream(0, FetchOp::Open(read(arg(0)?, arg(1)?, crate::fetch::MAX_ASK)?)),
+                _ => DbOp::Stream(arg(0)? | crate::line::FETCH, match name {
+                    "fetch_write" => FetchOp::Write(read(arg(1)?, arg(2)?, 1 << 20)?),
+                    "fetch_end" => FetchOp::End,
+                    "fetch_answer" => FetchOp::Answer,
+                    "fetch_read" => FetchOp::Read(arg(1)? as u32 as usize),
+                    _ => FetchOp::Close,
+                }),
+            });
+            0 // the real result comes when the host is done
+        }
         // `pg_read(ptr, cap)`: at most `cap` bytes; returns how many.
         ("combd", "pg_read") => {
             let out = std::mem::take(&mut st.pg_out);
@@ -498,7 +558,12 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // 1, that was all of the body; 2, the client is gone.
         // `answer_start_async(req, ptr, len)` begins the answer, `respond`
         // ends it, and `answer_cut_async(req)` says it won't be whole.
-        ("combd", name @ ("body_read_async" | "answer_start_async" | "answer_write_async" | "answer_cut_async" | "respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async")) => {
+        // A fetch that streams: `fetch_open_async(req, ptr, len)` gives its
+        // handle at once, and `fetch_end_async(req, h)` and
+        // `fetch_close_async(req, h)` don't wait. `fetch_write_async(req, h,
+        // ptr, len)` and `fetch_read_async(req, h, cap)` are as the body's,
+        // and `fetch_answer_async(req, h)`'s data is as `fetch_async`'s.
+        ("combd", name @ ("body_read_async" | "answer_start_async" | "answer_write_async" | "answer_cut_async" | "respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async" | "fetch_open_async" | "fetch_write_async" | "fetch_end_async" | "fetch_answer_async" | "fetch_read_async" | "fetch_close_async")) => {
             let req = arg(0)?;
             if !st.ev_reqs.contains(&req) {
                 0
@@ -506,8 +571,8 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 return Err(format!("{name}: too many at once"));
             } else {
                 let len = match name {
-                    "pg_query_async" => arg(3)?,
-                    "respond" | "pg_open_async" | "call_async" | "send_async" | "fetch_async" | "answer_start_async" | "answer_write_async" => arg(2)?,
+                    "pg_query_async" | "fetch_write_async" => arg(3)?,
+                    "respond" | "pg_open_async" | "call_async" | "send_async" | "fetch_async" | "fetch_open_async" | "answer_start_async" | "answer_write_async" => arg(2)?,
                     _ => 0,
                 };
                 if st.ev_bytes.saturating_add(len as usize) > MAX_WS_OUT {
@@ -551,6 +616,25 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                     }
                     "send_async" => {
                         st.ev_out.push(EvAction::Send(read(arg(1)?, arg(2)?, 1 << 20)?));
+                        1
+                    }
+                    // (An object's bodies are whole, both ways.)
+                    "fetch_open_async" if st.db.is_some() => 0,
+                    "fetch_open_async" => {
+                        let (msg, h) = (read(arg(1)?, arg(2)?, crate::fetch::MAX_ASK)?, fetch_id());
+                        st.ev_out.push(EvAction::Stream(req, h, FetchOp::Open(msg)));
+                        h ^ crate::line::FETCH
+                    }
+                    "fetch_write_async" | "fetch_answer_async" | "fetch_read_async" => {
+                        let op = match name {
+                            "fetch_write_async" => FetchOp::Write(read(arg(2)?, arg(3)?, 1 << 20)?),
+                            "fetch_read_async" => FetchOp::Read(arg(2)? as u32 as usize),
+                            _ => FetchOp::Answer,
+                        };
+                        ticket(AsyncOp::Stream(arg(1)? | crate::line::FETCH, op), st)
+                    }
+                    "fetch_end_async" | "fetch_close_async" => {
+                        st.ev_out.push(EvAction::Stream(req, arg(1)? | crate::line::FETCH, if name == "fetch_end_async" { FetchOp::End } else { FetchOp::Close }));
                         1
                     }
                     "pg_close_async" => {

@@ -214,6 +214,14 @@ fn a_fetch_thats_dropped_closes() {
     assert!(eventually(2000, || open.load(std::sync::atomic::Ordering::Relaxed) == 0) && t.elapsed() < Duration::from_secs(10));
 }
 
+/// An object's can't stream: it's told, and nothing goes out.
+#[test]
+fn an_object_opens_no_stream() {
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let (code, r) = http(port, "GET", "/o/a/open", "");
+    assert!(code == 200 && r.contains("it's an object's"), "{code} {r}");
+}
+
 /// Redis through a pool: from an async worker, from an object, and on a
 /// session of its own.
 #[test]

@@ -278,7 +278,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
     let req = |r: &mut Rng| pick(r, &seen.reqs, num);
     let act = |r: &mut Rng| pick(r, &seen.acts, num);
     let image = |r: &mut Rng| r.chance(0.3).then(|| (format!("{STRAY}{}", r.next()), bytes(r)));
-    match r.below(20) {
+    match r.below(24) {
         0..=3 => Up::Answer { token: pick(r, &seen.tokens, num), reply: reply(r) },
         4 => Up::Call { to: r.chance(0.5).then(|| pick(r, &seen.calls, call_to)), from: proc(r), msg: text(r).into_bytes() },
         5 => Up::Ws { name: name(r), out: ws_out(r, seen) },
@@ -308,6 +308,11 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
         }
         15 => Up::DbClose(num(r)),
         19 => Up::FetchStop(pick(r, &seen.calls, call_to)),
+        // Streaming fetches, a few ids of them, so some are there.
+        20 => Up::FetchOpen { token: crate::line::FETCH | r.below(4), by: r.chance(0.5).then(|| r.below(20)), proc: proc(r), msg: if r.chance(0.5) { b"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:1/\",\"stream\":true}".to_vec() } else { text(r).into_bytes() } },
+        21 => Up::FetchClose(crate::line::FETCH | r.below(4)),
+        22 => Up::AnswerBytes { token: crate::line::FETCH | r.below(4), bytes: bytes(r) },
+        23 => if r.chance(0.5) { Up::BodyMore { token: crate::line::FETCH | r.below(4), n: num(r) as usize } } else { Up::AnswerEnd { token: crate::line::FETCH | r.below(4), end: if r.chance(0.5) { crate::stream::End::Whole } else { crate::stream::End::Cut } } },
         16 => Up::Stats(Counts { objects_live: num(r), procs: (0..r.below(3)).map(|_| (text(r), num(r), num(r), Kind::Compiled)).collect(), ..Default::default() }),
         // One that's let through, to a worker or an object: nobody may ever
         // answer it, and it gives up soon, with a stop or without.

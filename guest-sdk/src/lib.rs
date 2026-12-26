@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
 
+mod relay;
 mod streams;
 
 thread_local! {
@@ -240,7 +241,10 @@ async fn worker(req: Request<'_>) -> Response {
         // The body's statements in one transaction; before the last, `n`
         // of these meet. A failure drops the session, which rolls it back.
         ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
-        _ => streams::worker(&req, path[0]).await,
+        _ => match relay::worker(&req, path[0]).await {
+            Some(r) => r,
+            None => streams::worker(&req, path[0]).await,
+        },
     }
 }
 
@@ -371,6 +375,8 @@ fn object(req: Request) -> Response {
             assert!(req.query("crash").is_none(), "as asked");
             Response::json(200, &json!(ids))
         }
+        // (An object holds its storage while it waits, so it may not.)
+        ("GET", "/open") => Response::text(200, &combd_sdk::fetch::Fetch::get("http://127.0.0.1:1/").open().answer().unwrap_err().message),
         ("GET", "/id") => Response::json(200, &json!(combd_sdk::object_id())),
         ("POST", "/unsend") => Response::json(200, &json!(combd_sdk::unsend(req.query("id").unwrap().parse().unwrap()))),
         // `/take?as=<k>&fail=<n>`: count it, failing the first n times.

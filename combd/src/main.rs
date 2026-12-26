@@ -1516,6 +1516,7 @@ mod tests {
     mod sources;
     mod env;
     mod streams;
+    mod relay;
     mod stops;
     use super::*;
     use std::collections::HashMap;

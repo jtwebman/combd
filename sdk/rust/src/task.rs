@@ -87,6 +87,8 @@ struct Streams {
     used: bool,
     read: Option<u64>,
     write: Option<u64>,
+    /// How many of its fetches wait on their servers.
+    fetches: usize,
     /// Its answer has begun, and isn't `done` yet.
     open: bool,
 }
@@ -213,7 +215,7 @@ impl Core {
     fn lapsed(&self, now: u64, lasts: u64) -> Option<(u64, bool)> {
         let old = |r: &Req| now.saturating_sub(r.started) > lasts;
         let (&id, r) = self.reqs.iter().take_while(|(_, r)| r.stream.used || old(r)).find(|(_, r)| old(r))?;
-        Some((id, r.stream.read.or(r.stream.write).is_some()))
+        Some((id, r.stream.read.or(r.stream.write).is_some() || r.stream.fetches > 0))
     }
 }
 
@@ -811,6 +813,184 @@ pub mod stream {
     }
 }
 
+/// A [`Fetch`](crate::fetch::Fetch) that streams, as [`crate::fetch::Open`],
+/// letting other requests run while its server is slow
+/// ([`Fetch::open_async`](crate::fetch::Fetch::open_async)).
+pub mod fetch {
+    use super::{core, current, host, sleep, spend, Ticket};
+    use crate::fetch::{refused, unpack, Answer, Error, Kind, MAX_ASK};
+    use crate::stream::Gone;
+    use std::cell::Cell;
+    use std::task::{Context, Poll, Waker};
+
+    /// The most one `read` gives, and the most the host is handed at once.
+    const READ: u32 = 64 << 10;
+    const WRITE: usize = 256 << 10;
+
+    /// A fetch at work. Dropped, it stops, and its connection closes. A
+    /// client that hangs up stops its request's, too. One task may write
+    /// while another reads.
+    #[must_use = "dropped, it stops"]
+    pub struct Open {
+        req: u64,
+        /// 0: it was refused, and there's none.
+        h: u64,
+        /// What a read and a write wait for: here, not in their futures, so
+        /// one that's dropped halfway loses nothing.
+        read: Cell<Option<u64>>,
+        write: Cell<Option<u64>>,
+        /// A write was dropped with some of it not handed over.
+        hole: Cell<bool>,
+        over: Cell<bool>,
+    }
+
+    pub(crate) async fn open(msg: Vec<u8>) -> Open {
+        let req = current();
+        let fits = msg.len() <= MAX_ASK;
+        while fits && !spend(msg.len()) {
+            sleep(0).await; // the next callback may hand over more
+        }
+        let h = if fits { host::fetch_open(req, &msg) } else { 0 };
+        core(|c| {
+            if let Some(r) = c.reqs.get_mut(&req) {
+                r.stream.used = true;
+            }
+        });
+        Open { req, h, read: Cell::new(None), write: Cell::new(None), hole: Cell::new(false), over: Cell::new(false) }
+    }
+
+    impl Open {
+        /// More of the request's body. It waits while the server is behind.
+        /// `Gone`: the server takes no more of it, and `answer` says how it
+        /// went. If this is dropped before it's done, some of its bytes may
+        /// never go: the request then fails, as it can't be whole.
+        pub async fn write(&self, bytes: &[u8]) -> Result<(), Gone> {
+            let hole = self.hole.replace(true);
+            self.written().await?;
+            let mut left = bytes.len();
+            for piece in bytes.chunks(WRITE) {
+                while !spend(piece.len()) {
+                    sleep(0).await;
+                }
+                self.ask(&self.write, host::fetch_write(self.req, self.h, piece), Waker::noop());
+                left -= piece.len();
+                self.hole.set(hole || left > 0);
+                self.written().await?;
+            }
+            self.hole.set(hole);
+            Ok(())
+        }
+
+        /// The last piece has gone, if one was on its way.
+        async fn written(&self) -> Result<(), Gone> {
+            if self.write.get().is_some() {
+                let b = std::future::poll_fn(|cx| self.back(&self.write, cx)).await;
+                self.over.set(self.over.get() || b.first() != Some(&0));
+            }
+            if self.over.get() || self.h == 0 { Err(Gone) } else { Ok(()) }
+        }
+
+        /// That was all of the request's body. The answer's status and
+        /// headers, once they're here; `read` gives its body
+        /// ([`Answer::body`] is empty).
+        pub async fn answer(&self) -> Result<Answer, Error> {
+            if self.h == 0 {
+                return Err(refused());
+            }
+            // (One that's over takes no more, hole or not: it says how it went.)
+            if self.hole.get() && !self.over.get() {
+                host::fetch_close(self.req, self.h);
+                return Err(Error { kind: Kind::Failed, message: "a write of its body was dropped halfway, so it can't be whole".into(), sent: true });
+            }
+            let _ = self.written().await;
+            host::fetch_end(self.req, self.h);
+            let (req, h) = (self.req, self.h);
+            waiting(req, 1);
+            // (A wait that's dropped is counted until its request is over,
+            // which only has the host asked about it now and then.)
+            let out = super::Wait::new(move |_| host::fetch_answer(req, h)).await;
+            waiting(req, -1);
+            unpack(out)
+        }
+
+        /// The next bytes of the answer's body, up to 64 KB. `None`: that was
+        /// all of it. `Gone`: it was cut off, and what came isn't all. A read
+        /// that's dropped before it's done loses nothing: the next one gets
+        /// its bytes.
+        pub async fn read(&self) -> Result<Option<Vec<u8>>, Gone> {
+            if self.h == 0 {
+                return Err(Gone);
+            }
+            let mut b = std::future::poll_fn(|cx| {
+                if self.read.get().is_none() && !self.ask(&self.read, host::fetch_read(self.req, self.h, READ), cx.waker()) {
+                    return Poll::Pending;
+                }
+                self.back(&self.read, cx)
+            })
+            .await;
+            match b.first() {
+                Some(0) => Ok(Some(b.split_off(1))),
+                Some(1) => Ok(None),
+                _ => Err(Gone),
+            }
+        }
+
+        /// `slot` waits for `ticket`. False: the host doesn't know the
+        /// request, so it's over, and so is its work.
+        fn ask(&self, slot: &Cell<Option<u64>>, ticket: u64, waker: &Waker) -> bool {
+            if ticket == 0 {
+                core(|c| c.over = true);
+                self.over.set(true);
+                return false;
+            }
+            slot.set(Some(ticket));
+            waiting(self.req, 1);
+            core(|c| c.tickets.insert(ticket, Ticket::For(waker.clone())));
+            true
+        }
+
+        fn back(&self, slot: &Cell<Option<u64>>, cx: &Context<'_>) -> Poll<Vec<u8>> {
+            let Some(ticket) = slot.get() else { return Poll::Ready(vec![]) };
+            let got = core(|c| {
+                if let Some(Ticket::For(waker)) = c.tickets.get_mut(&ticket) {
+                    waker.clone_from(cx.waker());
+                    return None;
+                }
+                Some(c.tickets.remove(&ticket))
+            });
+            let Some(got) = got else { return Poll::Pending };
+            slot.set(None);
+            waiting(self.req, -1);
+            Poll::Ready(if let Some(Ticket::Back(data)) = got { data } else { vec![] })
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            for ticket in [self.read.take(), self.write.take()].into_iter().flatten() {
+                let was = core(|c| c.tickets.remove(&ticket));
+                waiting(self.req, -1);
+                drop(was); // (a waker may be anyone's: not in there)
+            }
+            if self.h != 0 {
+                host::fetch_close(self.req, self.h);
+            }
+        }
+    }
+
+    /// `req` waits on one server more, or one less, and its time starts over
+    /// as a stream's does.
+    fn waiting(req: u64, more: isize) {
+        let now = host::monotonic_ms();
+        core(|c| {
+            if let Some(r) = c.reqs.get_mut(&req) {
+                r.started = now;
+                r.stream.fetches = r.stream.fetches.saturating_add_signed(more);
+            }
+        });
+    }
+}
+
 /// Generates the exports the host calls for an event cell (`alloc`,
 /// `on_request`, `on_event`) around your function, `async fn(Request<'_>)
 /// -> Response`. With a second function, `fn(Request) -> Response` as
@@ -893,6 +1073,12 @@ mod host {
         fn answer_start_async(req: u64, ptr: *const u8, len: u32) -> u32;
         fn answer_write_async(req: u64, ptr: *const u8, len: u32) -> u64;
         fn answer_cut_async(req: u64) -> u32;
+        fn fetch_open_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn fetch_write_async(req: u64, h: u64, ptr: *const u8, len: u32) -> u64;
+        fn fetch_end_async(req: u64, h: u64) -> u32;
+        fn fetch_answer_async(req: u64, h: u64) -> u64;
+        fn fetch_read_async(req: u64, h: u64, cap: u32) -> u64;
+        fn fetch_close_async(req: u64, h: u64) -> u32;
         #[link_name = "ev_read"]
         fn ev_read_(ptr: *mut u8, cap: u32) -> u32;
     }
@@ -946,6 +1132,24 @@ mod host {
     }
     pub fn answer_cut(req: u64) {
         unsafe { answer_cut_async(req) };
+    }
+    pub fn fetch_open(req: u64, msg: &[u8]) -> u64 {
+        unsafe { fetch_open_async(req, msg.as_ptr(), msg.len() as u32) }
+    }
+    pub fn fetch_write(req: u64, h: u64, b: &[u8]) -> u64 {
+        unsafe { fetch_write_async(req, h, b.as_ptr(), b.len() as u32) }
+    }
+    pub fn fetch_end(req: u64, h: u64) {
+        unsafe { fetch_end_async(req, h) };
+    }
+    pub fn fetch_answer(req: u64, h: u64) -> u64 {
+        unsafe { fetch_answer_async(req, h) }
+    }
+    pub fn fetch_read(req: u64, h: u64, cap: u32) -> u64 {
+        unsafe { fetch_read_async(req, h, cap) }
+    }
+    pub fn fetch_close(req: u64, h: u64) {
+        unsafe { fetch_close_async(req, h) };
     }
     /// The data that came with this event, `len` bytes.
     pub fn ev_read(len: u32) -> Vec<u8> {
@@ -1010,6 +1214,24 @@ mod host {
         none()
     }
     pub fn answer_cut(_: u64) {
+        none()
+    }
+    pub fn fetch_open(_: u64, _: &[u8]) -> u64 {
+        none()
+    }
+    pub fn fetch_write(_: u64, _: u64, _: &[u8]) -> u64 {
+        none()
+    }
+    pub fn fetch_end(_: u64, _: u64) {
+        none()
+    }
+    pub fn fetch_answer(_: u64, _: u64) -> u64 {
+        none()
+    }
+    pub fn fetch_read(_: u64, _: u64, _: u32) -> u64 {
+        none()
+    }
+    pub fn fetch_close(_: u64, _: u64) {
         none()
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
@@ -1104,6 +1326,24 @@ mod host {
     }
     pub fn answer_cut(req: u64) {
         note(req, "cut".into());
+    }
+    pub fn fetch_open(req: u64, msg: &[u8]) -> u64 {
+        if note(req, format!("open {}", String::from_utf8_lossy(msg))) { 7 } else { 0 }
+    }
+    pub fn fetch_write(req: u64, h: u64, b: &[u8]) -> u64 {
+        ticket(req, format!("put {h} {}", String::from_utf8_lossy(b)))
+    }
+    pub fn fetch_end(req: u64, h: u64) {
+        note(req, format!("end {h}"));
+    }
+    pub fn fetch_answer(req: u64, h: u64) -> u64 {
+        ticket(req, format!("answer {h}"))
+    }
+    pub fn fetch_read(req: u64, h: u64, _: u32) -> u64 {
+        ticket(req, format!("get {h}"))
+    }
+    pub fn fetch_close(req: u64, h: u64) {
+        note(req, format!("close {h}"));
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
         FAKE.with(|f| f.borrow().data.clone())
@@ -1461,6 +1701,63 @@ mod tests {
         done(1, "\0x");
         assert_eq!(at(660_000), 1);
         assert_eq!(at(660_001), 0, "it did nothing for as long as a request may");
+    }
+
+    /// A streaming fetch, start to end; reads and writes that are dropped
+    /// lose nothing, and a write that never got there leaves no whole body.
+    #[test]
+    fn a_fetch_streams() {
+        use crate::fetch::Fetch;
+        on_request(1, async {
+            let up = Fetch::post("https://a.com/").streamed(None).open_async().await;
+            poll_once(up.write(b"one")).await;
+            up.write(b"two").await.unwrap();
+            let a = up.answer().await.unwrap();
+            poll_once(up.read()).await;
+            let mut all = a.status.to_string();
+            while let Some(b) = up.read().await.unwrap() {
+                all += std::str::from_utf8(&b).unwrap();
+            }
+            drop(up);
+            format!("200 {all}")
+        });
+        assert_eq!(said()[1..], ["1 put 7 one"]);
+        done(1, "\0");
+        done(2, "\0");
+        assert_eq!(said(), ["1 put 7 two", "1 end 7", "1 answer 7"]);
+        done(3, "{\"status\":201,\"headers\":[],\"url\":\"\"}\n");
+        done(4, "\0abc");
+        done(5, "\x01");
+        assert_eq!(said(), ["1 get 7", "1 get 7", "1 close 7", "1 respond 200 201abc"]);
+        assert_eq!(held(), (0, 0, 0));
+        // Dropped with a read out; and with a hole in its body.
+        on_request(2, async {
+            let up = Fetch::get("https://a.com/").open_async().await;
+            poll_once(up.read()).await;
+            drop(up);
+            let up = Fetch::post("https://a.com/").streamed(None).open_async().await;
+            poll_once(up.write(b"a")).await;
+            poll_once(up.write(b"b")).await;
+            let e = up.answer().await.unwrap_err();
+            format!("200 {}", e.message)
+        });
+        assert_eq!(said().iter().filter(|s| !s.contains("open")).collect::<Vec<_>>(), ["2 get 7", "2 close 7", "2 put 7 a", "2 close 7", "2 close 7", "2 respond 200 a write of its body was dropped halfway, so it can't be whole"]);
+        done(6, "\x02");
+        done(7, "\x02");
+        assert_eq!(held(), (0, 0, 0));
+        // One that's cut off, and one that's over before all of it went.
+        on_request(3, async {
+            let up = Fetch::post("https://a.com/").streamed(None).open_async().await;
+            let w = up.write(b"a").await;
+            let w2 = up.write(b"b").await;
+            let e = up.answer().await.unwrap_err();
+            format!("200 {w:?} {w2:?} {:?} {:?}", e.kind, up.read().await)
+        });
+        done(8, "\x02");
+        done(9, "{\"error\":\"no\",\"kind\":\"timeout\",\"sent\":true}");
+        done(10, "\x02");
+        assert!(said().contains(&"3 respond 200 Err(Gone) Err(Gone) Timeout Err(Gone)".to_string()));
+        assert_eq!(held(), (0, 0, 0));
     }
 
     #[test]

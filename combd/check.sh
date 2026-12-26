@@ -45,7 +45,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../guest-many ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/ledger ../examples/live ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../guest-many ../guest-relay ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/ledger ../examples/live ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 # And as `combd new` apps are built, where Rust prints and has clocks.
 (cd ../guest-sdk && cargo build --release --target wasm32-wasip1 -q)
 (cd ../examples/aws && cargo test -q >/dev/null) || { echo "check: examples/aws's tests failed"; exit 1; }
