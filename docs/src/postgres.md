@@ -292,6 +292,9 @@ combd secret put acme/shop pg-ca https://node:8443 < ca.pem
 - The value can have more than one certificate, one after the other, up to
   16 KB. While you change CAs, put both. For RDS, use your region's bundle,
   since the one for all regions is too big.
+- Update every node to 0.2.1 first. A node on 0.2.0 goes on with the app's
+  version from before, without the `ca`. Nodes lend each other connections, so
+  the others may get one of its connections, which no CA was checked for.
 - With an optional secret (`"PG_CA?"`) that isn't set, the pool goes by the
   URL and the public roots. That's handy for `combd dev`.
 

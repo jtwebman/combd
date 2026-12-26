@@ -12,7 +12,13 @@ combd=${COMBD:-$PWD/../../combd/target/release/combd}
 [ -n "$COMBD_PG_TEST" ] || { echo "sqlx: skipped: set COMBD_PG_TEST"; exit 0; }
 [ -d "$(rustc --print target-libdir --target wasm32-wasip1 2>/dev/null)" ] || { echo "sqlx: skipped: rustup target add wasm32-wasip1"; exit 0; }
 out=$(mktemp -d)
-trap 's=$?; [ -z "$node" ] || kill "$node" 2>/dev/null || true; rm -rf "$out" "$here/suite/combd.dev.toml"; [ $s = 0 ] || echo "sqlx: stopped (exit $s)"' EXIT
+# One at a time on this machine: they'd have each other's rows.
+lock=${TMPDIR:-/tmp}/combd-sqlx-suite
+until (set -C; echo $$ >"$lock") 2>/dev/null; do
+    kill -0 "$(cat "$lock" 2>/dev/null)" 2>/dev/null || rm -f "$lock"
+    sleep 1
+done
+trap 's=$?; [ -z "$node" ] || kill "$node" 2>/dev/null || true; rm -rf "$out" "$lock" "$here/suite/combd.dev.toml"; [ $s = 0 ] || echo "sqlx: stopped (exit $s)"' EXIT
 (cd async-io && cargo test -q >/dev/null) || { echo "sqlx: async-io's tests failed"; exit 1; }
 (cd ../../examples/bookings && cargo build -q --release --target wasm32-wasip1) || { echo "sqlx: examples/bookings doesn't build"; exit 1; }
 cd suite

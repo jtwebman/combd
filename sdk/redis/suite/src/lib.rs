@@ -47,7 +47,10 @@ macro_rules! cases {
             let mut out = Out::default();
             let done = async {
                 let client = redis::Client::open(url)?;
-                let mut con = client.get_multiplexed_async_connection().await?;
+                // (A busy machine is no difference. The times have a case of their own.)
+                let long = Some(std::time::Duration::from_secs(20));
+                let patient = redis::AsyncConnectionConfig::new().set_connection_timeout(long).set_response_timeout(long);
+                let mut con = client.get_multiplexed_async_connection_with_config(&patient).await?;
                 cases::clean(&mut con).await?;
                 match name {
                     $(stringify!($f) => { out.1 = stringify!($f); cases::$f(&client, con.clone(), &mut out).await?; })*
@@ -114,6 +117,22 @@ mod cell {
             "leave" => {
                 redis::cmd("WATCH").arg(&n).exec_async(&mut db).await?;
                 0
+            }
+            // How many it holds: its own, and none of a request that's over.
+            "leases" => {
+                redis::cmd("WATCH").arg(&n).exec_async(&mut db).await?;
+                format!("{db:?}").split("leases: ").nth(1).and_then(|s| s.split(' ').next()?.parse().ok()).unwrap_or(-1)
+            }
+            // The watching connection is lost. A second try has another.
+            "lost" => {
+                let mut db = redis::Client::open("redis://short")?.get_multiplexed_async_connection().await?;
+                db.set_response_timeout(std::time::Duration::from_secs(10));
+                redis::cmd("WATCH").arg(&n).exec_async(&mut db).await?;
+                let lost = db.blpop::<_, redis::Value>(k("none"), 2.0).await.is_err();
+                let gone = redis::cmd("WATCH").arg(&n).exec_async(&mut db).await.is_err();
+                redis::cmd("WATCH").arg(&n).exec_async(&mut db).await?;
+                let done: Option<(i64,)> = redis::pipe().atomic().exists(&n).query_async(&mut db).await?;
+                (lost && gone && done.is_some()) as i64
             }
             "crash" => {
                 redis::cmd("WATCH").arg(&n).exec_async(&mut db).await?;

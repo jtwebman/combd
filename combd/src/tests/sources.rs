@@ -230,8 +230,8 @@ fn a_broker_thats_down_is_waited_for() {
     let (port, _keep) = app("guest-sdk", "guest", Some(&m));
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(4) {
-        let (got, took) = timed(|| http(port, "GET", "/hits", "").0);
-        assert!(got == 200 && took < Duration::from_secs(2), "{got} in {took:?}");
+        let (at, (got, took)) = (t.elapsed(), timed(|| http(port, "GET", "/hits", "").0));
+        assert!(got == 200 && took < Duration::from_secs(2), "{got} in {took:?}, asked at {at:?}");
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(heard(port, "feed", "a"), 0);

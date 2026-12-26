@@ -3946,7 +3946,8 @@ mod tests {
         a.send(9, b"are you there");
         assert_eq!(a.recv(), (10, b"are you there".to_vec()));
         // Hibernation: the object leaves memory, the sockets stay open.
-        assert!(eventually(5000, || stat(port, "evictions") >= 1), "the idle object should leave memory");
+        // (On a slow machine it may have left before, and be back.)
+        assert!(eventually(5000, || stat(port, "evictions") >= stat(port, "objects_opened")), "the idle object should leave memory");
         assert_eq!(stat(port, "sockets_open"), 2);
         let opened = stat(port, "objects_opened");
         b.text("after a nap");
