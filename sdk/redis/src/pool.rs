@@ -160,7 +160,7 @@ pub struct MultiplexedConnection {
 
 impl std::fmt::Debug for MultiplexedConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MultiplexedConnection").field("pool", &self.pool).field("response_timeout", &self.timeout).finish()
+        f.debug_struct("MultiplexedConnection").field("pool", &self.pool).field("response_timeout", &self.timeout).field("leases", &self.leases.lock().unwrap().len()).finish()
     }
 }
 

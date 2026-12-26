@@ -405,6 +405,16 @@ bucket through every update. The other way round, nodes still on an old
 combd refuse a bundle it can't read. So a new format ships in two steps,
 a combd that reads it, then one that writes it.
 
+**Update every node before an app uses something new.** While a fleet has
+nodes on two versions, apps that use only what both have go on as before, and
+so do objects that move between them. An app that uses more works on the new
+nodes only. An old one refuses to load it, and its log says why, or the call it
+doesn't know gives an error. If it ran an earlier version of the app, it goes
+on with that one until it restarts.
+
+A node can go back from 0.2.1 to 0.2.0 on the same data. First take down the
+apps that use something new, or put back their earlier versions.
+
 ## Settings
 
 Every setting is an environment variable. Times are in ms unless they say

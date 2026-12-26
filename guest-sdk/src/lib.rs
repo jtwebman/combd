@@ -133,6 +133,10 @@ async fn worker(req: Request<'_>) -> Response {
         }
         // Commands, as lists of words, together.
         ("POST", "redis") => said(batch(&req.json()).wait("cache").await),
+        ("POST", "resp") => match redis::resp("cache", &req.bytes, false).await {
+            Ok(b) => Response::bytes(200, "x/y", b),
+            Err(e) => Response::json(599, &json!({ "error": e.message, "sent": e.sent })),
+        },
         // Watch a key, let `n` others in, then set it if nobody else has.
         ("GET", "claim") => {
             let (key, n) = (path[1].to_string(), num(2));

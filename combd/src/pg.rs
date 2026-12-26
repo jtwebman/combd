@@ -775,6 +775,10 @@ struct Agent {
     /// Epochs this process claimed (and so may manage).
     claimed: std::collections::HashSet<u32>,
     claiming: bool,
+    /// Asks that came to this node as the manager of an epoch it isn't
+    /// managing yet: another node saw its claim first, or it's this node's
+    /// from before a restart. Nobody sends an ask twice.
+    early: Vec<Env>,
     retiring: bool,
     /// This node's asks, oldest first: (reply, deadline, sent to the manager).
     asks: std::collections::BTreeMap<u64, (LeaseReply, Instant, bool)>,
@@ -813,6 +817,7 @@ impl Agent {
             managing: None,
             claimed: Default::default(),
             claiming: false,
+            early: vec![],
             retiring: false,
             asks: Default::default(),
             unsent: 0,
@@ -986,12 +991,19 @@ impl Agent {
     }
 
     fn net(&mut self, env: Env) {
-        let Env { epoch, from, m, .. } = env;
+        let Env { pool, epoch, from, m } = env;
         let cur = self.mgr.map_or(0, |g| g.1);
         match m {
             Net::Ask { .. } | Net::Started { .. } | Net::Resetting { .. } | Net::Free { .. } | Net::Gone { .. } | Net::Held { .. } | Net::Cancel { .. } | Net::Report { .. } => {
                 let now = self.now();
-                let Some(g) = self.managing.as_mut().filter(|g| g.epoch == epoch) else { return };
+                let Some(g) = self.managing.as_mut().filter(|g| g.epoch == epoch) else {
+                    match m {
+                        Net::Ask { .. } if epoch >= cur && !self.retiring => self.early.push(Env { pool, epoch, from, m }),
+                        Net::Cancel { ask } => self.early.retain(|e| e.from != from || !matches!(e.m, Net::Ask { ask: a, .. } if a == ask)),
+                        _ => {}
+                    }
+                    return;
+                };
                 let sends = g.on(now, from, m);
                 for (node, m) in sends {
                     self.send(node, epoch, m);
@@ -1325,9 +1337,12 @@ impl Agent {
                 if self.managing.as_ref().map(|g| g.epoch) != Some(e) {
                     self.managing = Some(Manager::new(e, &self.cfg));
                 }
+                self.local.extend(std::mem::take(&mut self.early));
             }
             _ => self.managing = None,
         }
+        // Those of an older manager's: their nodes ask the new one.
+        self.early.retain(|a| cur.is_none_or(|g| a.epoch >= g.1));
         self.give_up(f);
         // Take over: none yet, ours from an earlier process, or one not
         // heard from for a lease. Only with something to do.
@@ -1337,7 +1352,7 @@ impl Agent {
             Some((n, e)) if n == self.me => !self.claimed.contains(&e),
             Some((n, _)) => quiet(n) >= Duration::from_millis(f.lease_ms),
         };
-        let busy = !self.asks.is_empty() || !self.members.is_empty() || self.work.look().0 > 0;
+        let busy = !self.asks.is_empty() || !self.early.is_empty() || !self.members.is_empty() || self.work.look().0 > 0;
         if dead && busy && !self.claiming && !self.retiring {
             self.claiming = true;
             let e = cur.map_or(1, |g| g.1 + 1);
@@ -1885,5 +1900,101 @@ mod tls_tests {
         let cfg = |ca: &Ca| PoolCfg { ca: Some(ca.pem()), ..PoolCfg::new("main", "postgres://u@h/x") };
         assert!(cfg(&ours) == cfg(&ours) && cfg(&ours) != cfg(&other));
         assert!(target(&PoolCfg { ca: Some("ca.pem".into()), ..PoolCfg::new("main", "postgres://u@h/x") }).is_err());
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+    use crate::msg::{CellReq, Reply as Answer};
+    use crate::own::{PeerCall, PeerRes};
+
+    /// A bucket in memory, and a wire with nobody on it.
+    #[derive(Default)]
+    struct Mem(Mutex<(HashMap<String, (Vec<u8>, String)>, u64)>);
+
+    impl crate::kv::Store for Mem {
+        fn get(&self, key: &str) -> Result<Option<(Vec<u8>, String)>, String> {
+            Ok(self.0.lock().unwrap().0.get(key).cloned())
+        }
+        fn put(&self, key: &str, v: &[u8], cond: &crate::s3::Cond) -> Result<Result<String, ()>, String> {
+            use crate::s3::Cond::*;
+            let mut m = self.0.lock().unwrap();
+            let now = m.0.get(key).map(|x| x.1.clone());
+            if matches!(cond, IfAbsent if now.is_some()) || matches!(cond, IfMatch(e) if now.as_ref() != Some(e)) {
+                return Ok(Err(()));
+            }
+            m.1 += 1;
+            let tag = m.1.to_string();
+            m.0.insert(key.into(), (v.into(), tag.clone()));
+            Ok(Ok(tag))
+        }
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.0.lock().unwrap().0.remove(key);
+            Ok(())
+        }
+    }
+
+    struct Nobody;
+
+    impl crate::wire::Sink for Nobody {
+        fn forward(&self, _: usize, _: u64, _: String, _: CellReq, _: Option<u32>) {}
+        fn reply(&self, _: usize, _: u64, _: Answer) {}
+        fn peer(&self, _: usize, _: u64, _: PeerCall) {}
+        fn peer_reply(&self, _: usize, _: u64, _: Option<PeerRes>) {}
+        fn ws_push(&self, _: String, _: u64, _: u8, _: Vec<u8>) {}
+        fn ws_lost(&self, _: String, _: u64) {}
+        fn catalog(&self, _: u64, _: Vec<u8>) {}
+        fn heartbeat(&self, _: u32, _: u64) {}
+        fn pool(&self, _: Vec<u8>) {}
+    }
+
+    /// Another node's ask comes before this one knows it manages the pool:
+    /// two nodes claimed it at once and the other heard first, or this one
+    /// has just restarted, with nothing to ask for itself. The ask is never
+    /// sent again under that epoch, so dropping it failed it after `wait_ms`
+    /// (and all after it, until the restarted node asked for something).
+    #[test]
+    fn an_ask_that_comes_early_is_kept() {
+        let dir = crate::store::tempdir::Dir::new();
+        let cat = crate::catnode::CatNode::start(Arc::new(Mem::default()), dir.0.join("c.snap"), vec![]);
+        assert!(cat.ready(Duration::from_secs(20)));
+        let wire = crate::wire::start(0, HashMap::new(), None, Nobody).unwrap();
+        let fleet = Arc::new(PoolFleet { me: 0, wire, cat: cat.clone(), heard: Default::default(), lease_ms: 60_000, egress: Egress::default() });
+        let agent = || {
+            let (tx, rx) = channel();
+            let cfg = PoolCfg::new("acme/shop/main", "postgres://u@127.0.0.1:1/x");
+            let to = target(&cfg).unwrap();
+            (Agent::new(cfg, to, Some(fleet.clone()), tx, Arc::default(), Arc::default(), Arc::new(Work::default())), rx)
+        };
+        let ask = |a: &mut Agent, epoch, ask| a.net(Env { pool: "acme/shop/main".into(), epoch, from: 1, m: Net::Ask { ask, near: vec![] } });
+        // As `run` does, until the pool is this node's.
+        let turn = |a: &mut Agent, rx: &Receiver<Msg>, epoch| {
+            let t = Instant::now();
+            while a.managing.as_ref().map(|g| g.epoch) != Some(epoch) {
+                assert!(t.elapsed() < Duration::from_secs(20), "epoch {epoch} was never claimed");
+                if let Ok(m) = rx.recv_timeout(Duration::from_millis(5)) {
+                    a.on(m);
+                }
+                a.tick();
+            }
+            while let Some(e) = a.local.pop_front() {
+                a.net(e);
+            }
+            a.managing.as_ref().unwrap().asks.values().copied().collect::<Vec<_>>()
+        };
+        let (mut a, rx) = agent();
+        ask(&mut a, 1, 7);
+        ask(&mut a, 1, 8);
+        a.net(Env { pool: "acme/shop/main".into(), epoch: 1, from: 1, m: Net::Cancel { ask: 8 } });
+        assert_eq!(turn(&mut a, &rx, 1), [(1, 7)], "the one still waiting is served");
+        // Restarted: the catalog still names it, for an epoch it didn't claim.
+        let (mut a, rx) = agent();
+        a.tick();
+        assert_eq!(a.mgr, Some((0, 1)));
+        ask(&mut a, 1, 9);
+        // (Its node asks the new epoch's manager itself.)
+        assert_eq!(turn(&mut a, &rx, 2), []);
+        assert!(a.early.is_empty());
     }
 }

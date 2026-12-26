@@ -538,6 +538,10 @@ to 100 (each costs it 5 to 10 MB). So a pool is one manager per database
   epochs; no heartbeat needed. Per pool, `on_manager_loss`: `finish` (the
   default: finish the current lease, then stop) or `stop` (die now, like a
   linked process in an Elixir supervisor tree).
+- **An ask before its manager is ready.** Another node can see a claim before
+  the node that made it does, and a manager that restarts is named for an
+  epoch it no longer has books for. Nobody sends an ask twice, so the node
+  keeps it, and claims the pool if it has to.
 - **General:** the manager is `pool.rs`, with no I/O and nothing Postgres in
   it. Postgres is the first member kind (in Rust); users' own kinds (Redis,
   a rate-limited API client) come later on the same core.
@@ -2317,6 +2321,12 @@ and secret, so one that can't be read is refused before it's kept.
 - A private key pasted in with the certificate. It's refused.
 - The CA changes while the pool is up. The pool starts again with it.
 
+**Known, not closed:** nodes lend each other connections by the pool's name
+and epoch, not by its settings. So a node that still runs the app's version
+from before can lend one made without the `ca`. That's a moment on each
+deploy, but as long as a node stays on 0.2.0, which can't load the new
+version. Closing it means the settings' hash in the messages between nodes.
+
 ## sqlx on combd's pools (0.2.1, piece 5; designed 2026-12-25)
 
 Code written for sqlx should run in a cell with as few changed lines as
@@ -2570,6 +2580,7 @@ unread.
   is right.
 - A `MULTI` runs without a command the pool refused. Redis never saw that one,
   so its `EXEC` is failed here.
+- A `WATCH` on a connection that died. It starts over on a new one.
 - Two `WATCH`es at once in one request, and one is lost. The first makes the
   lease, and the other joins it.
 - A request ends, or its cell dies, while it watches. The pool has its

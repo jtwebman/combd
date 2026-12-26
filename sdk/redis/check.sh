@@ -55,5 +55,10 @@ many shared/incr 100
 many shared/add 30
 [ "$(sort -u "$out/shared/add" "$out/shared/incr" "$out/shared/leave")" = 0 ] || { sort "$out"/shared/* | uniq -c; echo "redis: some requests failed"; exit 1; }
 [ "$(get shared/count) $(get shared/count-incr)" = "30 100" ] || { echo "redis: want 30 and 100, got $(get shared/count) and $(get shared/count-incr)"; exit 1; }
+# What a request held goes when it's over (more requests than instances), and
+# a connection that's lost as it watches isn't the request's for good.
+for i in $(seq 60); do get shared/leases; done >"$out/leases"
+[ "$(sort -u "$out/leases")" = 1 ] || { sort "$out/leases" | uniq -c; echo "redis: leases of requests that are over were kept"; exit 1; }
+[ "$(get shared/lost)" = 1 ] || { echo "redis: a WATCH on a lost connection: $(get shared/lost)"; exit 1; }
 get shared/clean >/dev/null
 echo "redis: ok"
