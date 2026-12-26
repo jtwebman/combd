@@ -156,7 +156,15 @@ a process it runs never gets them. On Linux it makes itself non-dumpable,
 so another process of the same user can't read its memory or its
 environment.
 
-In a fleet, a Postgres or Redis pool can't reach the node's own ports ([Postgres](postgres.md#where-a-pool-may-connect)).
+With `COMBD_S3_KEY=host`, on Google's machines, there's no key. The node's own
+process, which runs no app's code, asks the machine's metadata server for a
+token that lasts about an hour. It keeps it in memory and sends it only to the
+bucket, over TLS. It's never in an environment, a log, or an error, and the
+cells' process doesn't get it. That process can't open a socket on Linux, so it
+can't ask for one either.
+
+In a fleet, a Postgres or Redis pool can't reach the node's own ports
+([Postgres](postgres.md#where-a-pool-may-connect)).
 
 ## The cells' own process
 

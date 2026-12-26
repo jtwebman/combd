@@ -224,8 +224,44 @@ COMBD_S3_SECRET=<secret>
   within a second or two of its start can take a few seconds more. The first
   start takes longer too, as the bucket's test writes to one object many times.
 
-This is new in 0.2.1. It's tested on a server that follows Google's documents,
-and not yet on a real bucket.
+#### Without a key, on Google's machines
+
+A node on Compute Engine can use the machine's own service account, so there's
+no key to keep or to replace. Leave out the HMAC key above, and give the
+machine the fleet's account:
+
+```sh
+gcloud compute instances create <node> \
+  --service-account=combd-fleet@<project>.iam.gserviceaccount.com \
+  --scopes=cloud-platform
+```
+
+Then tell the node, with no `COMBD_S3_SECRET`:
+
+```sh
+COMBD_S3=https://storage.googleapis.com
+COMBD_S3_BUCKET=<bucket>
+COMBD_S3_KEY=host
+```
+
+The node asks Google's metadata server for a token, which lasts about an hour,
+and gets the next one in time. If the metadata server is down, the node goes on
+with the token it has until that one ends.
+
+- **Use an account made for the fleet,** with only `roles/storage.objectUser` on
+  this one bucket. The machine's default account can often do far more.
+- It's never the default. Without `COMBD_S3_KEY=host`, a missing key is an error.
+- It's for Google's buckets only. With another one, the node says so and
+  doesn't start.
+- No app can reach the metadata server, whatever a list allows
+  ([Private networks](fetch.md#private-networks)). Other programs on the
+  machine can, so don't run ones you don't trust beside the node.
+- On GKE, a pod with Workload Identity Federation has the same server at the
+  same address, so this should work there. We haven't tried it. Every container
+  in the pod has the pod's rights, a sidecar too.
+
+All of this is new in 0.2.1. It's tested on servers that follow Google's
+documents, and not yet on Google itself.
 
 ## Starting a node
 
@@ -495,7 +531,7 @@ otherwise.
 |---|---|---|
 | `COMBD_S3` | none | The bucket's endpoint, `https://...`, or `http://` for a local one. `https://storage.googleapis.com` is [Google's](#google-cloud-storage). Setting it makes a fleet node. |
 | `COMBD_S3_BUCKET` | `combd` | The bucket. |
-| `COMBD_S3_KEY`, `COMBD_S3_SECRET` | none | Its credentials. On Google, an HMAC key. |
+| `COMBD_S3_KEY`, `COMBD_S3_SECRET` | none | Its credentials. On Google, an HMAC key, or `COMBD_S3_KEY=host` alone for [the machine's own](#without-a-key-on-googles-machines). |
 | `COMBD_S3_REGION` | `us-east-1` | Its region. R2 uses `auto`. Google takes any. |
 | `COMBD_POOL_ALLOW` | none | Addresses a Postgres or Redis pool may reach that it otherwise can't, like a Postgres on the node itself: `127.0.0.1/32` ([Postgres](postgres.md#where-a-pool-may-connect)). `COMBD_PG_ALLOW`, its old name, works too. |
 | `COMBD_FETCH_ALLOW` | none | Private networks that apps may reach over HTTP if their manifest names them too: `10.0.0.0/8` ([HTTP requests](fetch.md#private-networks)). |

@@ -2756,7 +2756,7 @@ key at the same time (then the alarm waits until its object is next used).
 Google could close it with a generation on the delete, but we don't keep one
 for those.
 
-### Credentials from the host (design only, not built)
+### Credentials from the host (built 2026-12-26)
 
 An HMAC key is a secret that lasts until someone deletes it. On Google's
 machines the node can ask the metadata server for a token that lasts an hour,
@@ -2766,54 +2766,112 @@ and the XML API takes it as `Authorization: Bearer`
 
 - **Turned on by name**, never by default: `COMBD_S3_KEY=host`, with no
   secret. A forgotten key is then still an error, and not another identity.
-- **The node asks**, in the process that has the bucket's keys today, which
-  runs no app code. One fixed URL,
+  With a bucket that isn't Google's, with a secret beside it, or without TLS,
+  the node says so and doesn't start. (A user named `host` on another server,
+  with a password, works as it did.)
+- **The node asks** (`Lent` in `s3.rs`), in the process that has the bucket's
+  keys otherwise, the one that `combd serve-fleet` starts. It runs no app code.
+  The cells' process starts with an empty environment and has no way to ask:
+  on Linux it can't open a socket. One fixed URL,
   `http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token`,
-  with `Metadata-Flavor: Google`, by a small client of its own. It follows no
-  redirect, and nothing an app sends is in it. The answer must have the same
-  header.
-- **The token is kept in memory** and asked for again when under 5 minutes are
-  left. Google's servers hand out the same one until about 4
+  with `Metadata-Flavor: Google`. It follows no redirect, and nothing an app
+  sends is in it. The answer must have the same header. No setting changes the
+  address: only a test build reads one.
+- **The token is kept in memory** and asked for again when under 3 minutes 45
+  are left. Compute Engine hands out the same one until 5 minutes before its
+  end, and GKE until 3:45
   ([lifetime](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity)).
+  One caller asks, and the others go on with the old one.
 - The conditions, tags, and tries are as above. Only the `Authorization` line
-  is another.
+  is another, and the two headers that only a signature needs are left out.
 
 **How an app is kept from the metadata server.** Whoever reaches it has the
 node's rights on the bucket, which is every app's data. Today:
-- `fetch` refuses it. It opens only public addresses, and checks the address
-  that it connects to, after DNS and on each redirect. That holds for
-  `169.254.169.254` and for Google's IPv6 one, `fd20:ce::254`.
-- The metadata addresses of every cloud we know are refused by `fetch`,
-  sidecars, and pools, whatever a list or a manifest says. One list and one
-  function, `fetch::metadata` (done 2026-12-26).
+- `fetch`, sidecars, and pools refuse the metadata addresses of every cloud we
+  know, whatever a list or a manifest says. They check the address that they
+  connect to, after DNS and on each redirect. One list and one function,
+  `fetch::metadata`.
 - Native processes (planned next) have sockets of their own, so no check of
   ours is in their way. They must have no route to that address, from a network
   namespace or a firewall rule. Until that's there, a node with credentials
-  from the host must refuse to run them.
-- A sidecar in the same Kubernetes pod has the pod's identity. The docs must
-  say it.
+  from the host must refuse to run them (backlog.md).
+- A sidecar in the same Kubernetes pod has the pod's identity. The docs say it.
 
-**What can go wrong, each with a test to write:**
+**What can go wrong, each with a test** (`gcs_test.rs`, `s3.rs`, and for the
+first one `tests/fetch.rs` and `pg.rs`):
 - An app gets a token through `fetch`, a redirect, a name that resolves there,
-  the address dressed as IPv6, a pool, or a list that's too wide.
+  the address dressed as IPv6, a pool, a sidecar, or a list that's too wide.
 - Something else answers at that address, on a machine that isn't Google's.
-  Without the header, it's refused.
-- The metadata server is slow or down. The old token works until its end. Past
-  that, every call is lost, as with a bucket out of reach.
-- The token ends in the middle of a call. A 401 is answered by one new token
-  and one more try. A conditional write that got a 401 wasn't done, but it's
-  still treated as "may have landed".
-- The clock is wrong. The life of a token is counted from when it came, by the
-  steady clock.
-- The token ends up in a log, an error, or the environment of a child.
-- The machine's account can do much more than read one bucket. The default one
-  often can. The docs ask for an account of its own, with
-  `roles/storage.objectUser` on this bucket only.
+  Without the header, it's refused. So is an answer that isn't whole, or a
+  token that would break out of its header.
+- The metadata server is slow or down. The old token works until its end, and
+  nobody waits more than 3 seconds for it. It's asked again at most every 10
+  seconds. Past the token's end every call is lost, as with a bucket out of
+  reach, until it's back.
+- The token ends in the middle of a call. Google's pages have that as a 401, or
+  as a 400 with `ExpiredToken`, `InvalidToken`, or `TokenRefreshRequired`. It's
+  answered by one new token and one more try. A write with a condition wasn't
+  done then, but it's still treated as "may have landed".
+- The clock is wrong. The life of a token is counted from before it was asked
+  for, by the steady clock. Nothing reads the other one.
+- The token ends up in a log, an error, or the environment of a child. The
+  bucket's own words are in errors, so the token is taken out of those.
+- The machine's account can do much more than read one bucket. The docs ask for
+  an account of its own, with `roles/storage.objectUser` on this bucket only.
 
-**To ask JT:** Is it only Google, or AWS's instance roles too (another
-protocol, with a session token in the signature)? Is a node with credentials
-from the host allowed to run native processes at all? Is it machines only, or
-GKE too?
+Google only, for now. AWS's roles are in backlog.md. IPv4 only too: a machine
+with nothing but IPv6 has the server at `fd20:ce::254`.
+
+**What only a real machine can show.** That Google's servers answer as the
+pages say, that a token's end is really passed in time, and that an app on such
+a machine is refused. It takes one machine for an hour and a half, about 10
+cents. The machine has a public address, for ssh. First build for its kind of
+CPU, here with Docker on an ARM Mac, in the repository's folder:
+
+```sh
+docker run --rm -v "$PWD:/src" -v combd-gce-target:/target -w /src/combd \
+  -e CARGO_TARGET_DIR=/target rust:1-bookworm sh -c '
+  cargo build --release && cargo test --release --bin combd --no-run &&
+  mkdir -p /src/gce && cp /target/release/combd /src/gce/ &&
+  cp $(ls -t /target/release/deps/combd-* | grep -v "\.d$" | head -1) /src/gce/combd-test'
+
+P=<project> B=<bucket> Z=us-east1-b SA=combd-test@$P.iam.gserviceaccount.com
+# The bucket and the account are those of the test above, with no HMAC key.
+gcloud compute instances create combd-test --project=$P --zone=$Z \
+  --machine-type=c4a-standard-1 --image-family=debian-12-arm64 --image-project=debian-cloud \
+  --service-account=$SA --scopes=cloud-platform
+gcloud compute scp gce/combd gce/combd-test combd-test: --project=$P --zone=$Z
+gcloud compute ssh combd-test --project=$P --zone=$Z
+
+# On the machine. Nothing secret is typed here.
+export COMBD_S3=https://storage.googleapis.com COMBD_S3_BUCKET=<bucket> COMBD_S3_KEY=host
+# 1. The start test, by a real binary.
+./combd bucket-check
+# 2. All that the bucket's test above checks, with the machine's credentials.
+./combd-test --ignored googles_own --nocapture
+# 3. An app's fetch and pool are refused, by address and by Google's names. Then
+#    a call every 5 seconds for 70 minutes, past the first token's end: none fails.
+COMBD_MINUTES=70 ./combd-test --ignored on_googles_machine --nocapture
+# 4. The mistakes are said: another bucket, a secret beside it, and no TLS.
+COMBD_S3=https://s3.amazonaws.com ./combd bucket-check
+COMBD_S3_SECRET=x ./combd bucket-check
+COMBD_S3=http://storage.googleapis.com ./combd bucket-check
+exit
+
+# 5. An account that may not use the bucket: a 403 that says who was refused.
+gcloud storage buckets remove-iam-policy-binding gs://$B \
+  --member=serviceAccount:$SA --role=roles/storage.objectUser
+# (After two minutes, run 1 again, and see that no token is in what it prints.)
+
+# Afterwards
+gcloud compute instances delete combd-test --project=$P --zone=$Z --quiet
+gcloud storage rm --recursive gs://$B
+gcloud iam service-accounts delete $SA --project=$P
+docker volume rm combd-gce-target
+rm -r gce
+```
+
+GKE is the same address and protocol, and isn't tried.
 
 ### Google Pub/Sub as a source (design only, not built)
 

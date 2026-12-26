@@ -723,7 +723,7 @@ mod tests {
         let dir = crate::store::tempdir::Dir::new();
         let public = unhex(&new_key(&dir.0.join("k")).unwrap()).unwrap();
         let k = load_key(&dir.0.join("k")).unwrap();
-        let s3 = S3 { pool: Default::default(), host: "unused".into(), tls: false, bucket: "unused".into(), key: String::new(), secret: String::new(), region: "us-east-1".into(), google: false };
+        let s3 = S3 { pool: Default::default(), host: "unused".into(), tls: false, bucket: "unused".into(), key: String::new(), secret: String::new(), region: "us-east-1".into(), google: false, lent: None };
         let b = Builds { s3, dir: dir.0.join("builds"), keys: vec![public], pin: "p".into(), cpu: "generic".into() };
         std::fs::create_dir_all(&b.dir).unwrap();
         let put = |so: &[u8], sig: Option<String>| {

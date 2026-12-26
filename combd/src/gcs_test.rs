@@ -8,7 +8,7 @@
 //! authentication/canonical-requests, quotas, and xml-api/reference-status,
 //! under <https://docs.cloud.google.com/storage/docs/>.
 
-use crate::s3::{enc, Cond, S3};
+use crate::s3::{enc, Cond, Lent, S3};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -70,6 +70,120 @@ pub struct Google {
     wrong: Wrong,
     /// An object takes one write in this long.
     every: Duration,
+    /// Whose tokens it takes.
+    meta: std::sync::OnceLock<Arc<Meta>>,
+}
+
+/// What the metadata server does when it's asked.
+#[derive(Clone, PartialEq)]
+enum Says {
+    /// A new token each time.
+    Token,
+    /// The last one again.
+    Same,
+    /// This, and then it closes.
+    Text(String),
+    /// Nothing, and it stays.
+    Nothing,
+    /// A little at a time, for as long as anyone listens.
+    Drip,
+}
+
+/// A server that does what Google's pages say the metadata server does:
+/// `docs.cloud.google.com/compute/docs/metadata/querying-metadata` and
+/// `.../compute/docs/access/authenticate-workloads`.
+pub struct Meta {
+    pub at: std::net::SocketAddr,
+    state: Mutex<MetaState>,
+}
+
+struct MetaState {
+    says: Says,
+    /// How long a token lasts, in seconds.
+    life: u64,
+    asked: usize,
+    /// The tokens that are good, and until when.
+    good: Vec<(String, Instant)>,
+    /// How the bucket says no to another one.
+    no: (u16, &'static str),
+}
+
+impl Meta {
+    fn start(port: u16, life: u64) -> Arc<Meta> {
+        let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let m = Arc::new(Meta { at: l.local_addr().unwrap(), state: Mutex::new(MetaState { says: Says::Token, life, asked: 0, good: vec![], no: (401, "InvalidAuthentication") }) });
+        let me = m.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let m = me.clone();
+                std::thread::spawn(move || m.serve(s));
+            }
+        });
+        m
+    }
+
+    fn serve(&self, s: TcpStream) {
+        let mut r = BufReader::new(s);
+        let mut asked = String::new();
+        while !asked.ends_with("\r\n\r\n") {
+            if r.read_line(&mut asked).unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let mut w = r.into_inner();
+        let mut st = self.state.lock().unwrap();
+        st.asked += 1;
+        let ok = asked.starts_with("GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.1\r\n") && asked.contains("\r\nmetadata-flavor: Google\r\n") && asked.contains("\r\nhost: metadata.google.internal\r\n");
+        let text = match st.says.clone() {
+            _ if !ok => "HTTP/1.1 403 Forbidden\r\nMetadata-Flavor: Google\r\n\r\n".into(),
+            Says::Text(t) => t,
+            Says::Nothing | Says::Drip => {
+                let drip = st.says == Says::Drip;
+                drop(st);
+                while !drip || w.write_all(b"HTTP").is_ok() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return;
+            }
+            says => {
+                if says == Says::Token || st.good.is_empty() {
+                    let t = format!("ya29.secret-{}", st.asked);
+                    let ends = Instant::now() + Duration::from_secs(st.life);
+                    st.good.push((t, ends));
+                }
+                let (t, ends) = st.good.last().unwrap();
+                let left = ends.saturating_duration_since(Instant::now()).as_secs_f64().round();
+                let body = format!("{{\"access_token\":\"{t}\",\"expires_in\":{left:.0},\"token_type\":\"Bearer\"}}");
+                format!("HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            }
+        };
+        let _ = w.write_all(text.as_bytes());
+    }
+
+    fn says(&self, s: Says) {
+        self.state.lock().unwrap().says = s;
+    }
+
+    fn asked(&self) -> usize {
+        self.state.lock().unwrap().asked
+    }
+
+    /// Every token there is ends now, for the bucket.
+    fn end(&self, no: (u16, &'static str)) {
+        let mut st = self.state.lock().unwrap();
+        st.good.clear();
+        st.no = no;
+    }
+
+    /// Is this a good token? The answer to one that isn't has it in it, as a
+    /// careless server's might.
+    fn takes(&self, auth: &str) -> Result<(), (u16, String)> {
+        let st = self.state.lock().unwrap();
+        match auth.strip_prefix("Bearer ") {
+            Some(t) if st.good.iter().any(|(g, ends)| g == t && *ends > Instant::now()) => Ok(()),
+            t => Err((st.no.0, format!("{}</Code><Details>{t:?}</Details><Code>", st.no.1))),
+        }
+    }
 }
 
 type Heads = Vec<(String, String)>;
@@ -87,7 +201,7 @@ fn hmac(k: &[u8], m: &str) -> Vec<u8> {
 impl Google {
     fn start(port: u16, wrong: Wrong, every: Duration) -> Arc<Google> {
         let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        let g = Arc::new(Google { port: l.local_addr().unwrap().port(), state: Mutex::new(State { generation: 1_766_700_000_000_000, ..Default::default() }), wrong, every });
+        let g = Arc::new(Google { port: l.local_addr().unwrap().port(), state: Mutex::new(State { generation: 1_766_700_000_000_000, ..Default::default() }), wrong, every, meta: Default::default() });
         let me = g.clone();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -99,7 +213,13 @@ impl Google {
     }
 
     fn client(&self) -> S3 {
-        S3 { host: format!("127.0.0.1:{}", self.port), tls: false, pool: Default::default(), bucket: "b".into(), key: KEY.into(), secret: SECRET.into(), region: "us-east-1".into(), google: true }
+        S3 { host: format!("127.0.0.1:{}", self.port), tls: false, pool: Default::default(), bucket: "b".into(), key: KEY.into(), secret: SECRET.into(), region: "us-east-1".into(), google: true, lent: None }
+    }
+
+    /// The same, with the machine's credentials in place of a key.
+    fn lent(&self, meta: &Arc<Meta>) -> S3 {
+        let _ = self.meta.set(meta.clone());
+        S3 { key: "host".into(), secret: String::new(), lent: Some(Lent::from(meta.at)), ..self.client() }
     }
 
     fn next(&self, key: &str, faults: &[Fault]) {
@@ -148,8 +268,17 @@ impl Google {
     /// `None`: the connection closes.
     fn answer(&self, method: &str, target: &str, hs: &Heads, body: Vec<u8>) -> Option<(u16, Heads, Vec<u8>)> {
         let no = |status: u16, code: &str| Some((status, vec![], format!("<?xml version='1.0'?><Error><Code>{code}</Code></Error>").into_bytes()));
-        if let Err(why) = signed(method, target, hs, &body) {
-            return no(403, &why);
+        match (self.meta.get(), head(hs, "authorization")) {
+            (Some(m), Some(a)) if a.starts_with("Bearer ") => {
+                if let Err((status, code)) = m.takes(a) {
+                    return no(status, &code);
+                }
+            }
+            _ => {
+                if let Err(why) = signed(method, target, hs, &body) {
+                    return no(403, &why);
+                }
+            }
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let path = unenc(path);
@@ -474,6 +603,155 @@ fn the_catalog_keeps_every_change_on_a_google_bucket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With the machine's credentials it's the same bucket, and one token does for
+/// all the calls until it's near its end.
+#[test]
+fn a_google_bucket_takes_the_machines_credentials() {
+    let (g, m) = (Google::start(0, Wrong::Nothing, FAST), Meta::start(0, 3600));
+    let b = g.lent(&m);
+    b.check().unwrap();
+    std::thread::scope(|sc| {
+        for i in 0..16 {
+            let b = &b;
+            sc.spawn(move || b.put(&format!("a/{i:02} é"), b"x", &Cond::IfAbsent).unwrap().unwrap());
+        }
+    });
+    let keys = b.list("a/").unwrap();
+    assert_eq!((keys.len(), keys[3].as_str()), (16, "a/03 é"));
+    b.delete(&keys[0]).unwrap();
+    assert!(b.get(&keys[0]).unwrap().is_none() && b.get(&keys[1]).unwrap().is_some());
+    assert_eq!((m.asked(), g.said(401), g.said(403)), (1, 0, 0));
+    // The node's many, at its start, ask once too.
+    let b = g.lent(&m);
+    std::thread::scope(|sc| (0..16).for_each(|_| drop(sc.spawn(|| b.get("a/01 é").unwrap()))));
+    assert_eq!(m.asked(), 2);
+}
+
+/// The metadata server is slow, down, or something else: the token there is
+/// works to its end, nobody waits long, and it isn't asked by every call.
+/// After that every call is an error, until it's back.
+#[test]
+fn a_metadata_server_thats_down() {
+    let (g, m) = (Google::start(0, Wrong::Nothing, Duration::ZERO), Meta::start(0, 9));
+    let b = g.lent(&m);
+    let t = Instant::now();
+    b.put("k", b"x", &Cond::Any).unwrap().unwrap();
+    // It has under 225 s left, so another is asked for, and doesn't come.
+    m.says(Says::Drip);
+    let waited = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| (0..8).for_each(|_| drop(sc.spawn(|| {
+        let mut most = Duration::ZERO;
+        while t.elapsed() < Duration::from_secs(6) {
+            let one = Instant::now();
+            assert!(b.get("k").unwrap().is_some());
+            most = most.max(one.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(most < Duration::from_secs(8), "{most:?}");
+        waited.fetch_add((most > Duration::from_secs(2)) as usize, std::sync::atomic::Ordering::Relaxed);
+    }))));
+    // Only who asks waits for the answer. The others go on with the old one.
+    assert!(waited.into_inner() < 8, "all of them waited");
+    assert!((2..=3).contains(&m.asked()), "{}", m.asked());
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(t.elapsed()));
+    let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let to = format!("http://{}/", elsewhere.local_addr().unwrap());
+    let (good, flavor) = ("{\"access_token\":\"ya29.secret-x\",\"expires_in\":3600}", "Metadata-Flavor: Google\r\n");
+    let whole = |status: &str, more: &str| Says::Text(format!("HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\n\r\n{good}", good.len()));
+    for (says, why) in [
+        (Says::Drip, "didn't answer"),
+        (Says::Nothing, "didn't answer"),
+        (Says::Text(String::new()), "didn't answer"),
+        (whole("503 Service Unavailable", flavor), "HTTP 503"),
+        (whole("302 Found", &format!("{flavor}Location: {to}\r\n")), "HTTP 302"),
+        (whole("200 OK", ""), "isn't Google's"),
+    ] {
+        m.says(says);
+        // (Past the second in which it isn't asked again.)
+        std::thread::sleep(Duration::from_millis(1100));
+        let (one, asked) = (Instant::now(), m.asked());
+        std::thread::scope(|sc| (0..8).for_each(|_| drop(sc.spawn(|| {
+            let e = b.put("k", b"y", &Cond::Any).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains(&m.at.to_string()) && !e.contains("ya29"), "{e}, want {why}");
+        }))));
+        assert!(one.elapsed() < Duration::from_secs(8), "{why}: {:?}", one.elapsed());
+        assert_eq!(m.asked(), asked + 1, "{why}");
+    }
+    assert!(elsewhere.accept().is_err(), "a redirect isn't followed");
+    let e = S3 { lent: Some(Lent::from(elsewhere.local_addr().unwrap())), ..b.clone() };
+    drop(elsewhere);
+    assert!(e.get("k").unwrap_err().to_string().contains("no credentials"));
+    m.says(Says::Token);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(b.get("k").unwrap().unwrap().0, b"x", "back");
+}
+
+/// The metadata server gives the same token out until near its end: it isn't
+/// asked by every call until then.
+#[test]
+fn the_same_token_again() {
+    let (g, m) = (Google::start(0, Wrong::Nothing, Duration::ZERO), Meta::start(0, 100));
+    let b = g.lent(&m);
+    m.says(Says::Same);
+    let t = Instant::now();
+    for _ in 0..50 {
+        assert!(b.get("k").unwrap().is_none());
+    }
+    let most = 1 + t.elapsed().as_secs() as usize / 2;
+    assert!(m.asked() <= most, "{} in {:?}", m.asked(), t.elapsed());
+    std::thread::sleep(Duration::from_millis(2100));
+    let asked = m.asked();
+    assert!(b.get("k").unwrap().is_none());
+    assert_eq!(m.asked(), asked + 1, "and then it is");
+}
+
+/// The bucket says that the token ended: one new token, and one more try. A
+/// write with a condition is then never told that it lost for certain. And no
+/// error has a token in it, whatever the bucket answers.
+#[test]
+fn a_token_that_ends_in_the_middle() {
+    let (g, m) = (Google::start(0, Wrong::Nothing, Duration::ZERO), Meta::start(0, 3600));
+    let b = g.lent(&m);
+    let mut tag = b.put("k", b"0", &Cond::IfAbsent).unwrap().unwrap();
+    for no in [(401, "InvalidAuthentication"), (400, "ExpiredToken"), (400, "InvalidToken"), (400, "TokenRefreshRequired")] {
+        let asked = m.asked();
+        m.end(no);
+        assert!(b.get("k").unwrap().is_some(), "{no:?}");
+        m.end(no);
+        tag = b.put("k", b"1", &Cond::IfMatch(tag)).unwrap().unwrap();
+        m.end(no);
+        let e = b.put("k", b"2", &Cond::IfAbsent).unwrap_err().to_string();
+        assert!(e.contains("may have landed"), "{no:?}: {e}");
+        assert_eq!(m.asked(), asked + 3, "{no:?}");
+    }
+    assert_eq!(b.put("k", b"2", &Cond::IfAbsent).unwrap(), Err(()), "the first try: certain");
+    // Many calls at once, and one asks.
+    let asked = m.asked();
+    m.end((401, "InvalidAuthentication"));
+    std::thread::scope(|sc| (0..16).for_each(|_| drop(sc.spawn(|| b.get("k").unwrap().unwrap()))));
+    assert_eq!(m.asked(), asked + 1);
+    // Any other 400 or 403 isn't about the token. (The bucket's words are in
+    // the error, and the token that this one puts in them isn't.)
+    let (asked, said) = (m.asked(), (g.said(400), g.said(403)));
+    m.end((400, "InvalidArgument"));
+    let e = b.get("k").unwrap_err().to_string();
+    assert!(e.contains("InvalidArgument") && e.contains("(the token)") && !e.contains("ya29"), "{e}");
+    m.end((403, "AccessDenied"));
+    assert!(b.get("k").is_err());
+    assert_eq!((m.asked(), g.said(400) - said.0, g.said(403) - said.1), (asked, 1, 1));
+    // Never good: two tries, and then an error.
+    m.says(Says::Text("HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\n\r\n{\"access_token\":\"ya29.secret-bad\",\"expires_in\":3600}".into()));
+    m.end((401, "InvalidAuthentication"));
+    let said = g.said(401);
+    let e = b.get("k").unwrap_err().to_string();
+    assert!(e.contains("HTTP 401") && !e.contains("ya29"), "{e}");
+    assert_eq!(g.said(401) - said, 2);
+    // A process that's started now has none of it.
+    let env = std::process::Command::new("env").output().unwrap();
+    assert!(!String::from_utf8_lossy(&env.stdout).contains("ya29.secret"));
+}
+
 /// The server alone, to run other tests on: the ones that take a bucket from
 /// the environment (`COMBD_S3`), with `COMBD_TEST_GOOGLE=1` to speak to it
 /// as Google. An object takes one write a second, as Google's limit says.
@@ -483,10 +761,14 @@ fn the_catalog_keeps_every_change_on_a_google_bucket() {
 fn serve_google() {
     let port = std::env::var("COMBD_GCS_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(29100);
     let g = Google::start(port, Wrong::Nothing, Duration::from_secs(1));
+    // Its tokens last 5 minutes, so the ones that use them ask often.
+    let m = Meta::start(port + 1, 300);
+    let _ = g.meta.set(m.clone());
+    eprintln!("COMBD_S3=http://127.0.0.1:{} COMBD_S3_KEY=host COMBD_TEST_METADATA={} COMBD_TEST_GOOGLE=1", g.port, m.at);
     eprintln!("COMBD_S3=http://127.0.0.1:{} COMBD_S3_KEY={KEY} COMBD_S3_SECRET=\"{SECRET}\" COMBD_TEST_GOOGLE=1", g.port);
     loop {
         std::thread::sleep(Duration::from_secs(60));
-        eprintln!("{:?}", g.state.lock().unwrap().said);
+        eprintln!("{:?}, tokens asked for: {}", g.state.lock().unwrap().said, m.asked());
     }
 }
 

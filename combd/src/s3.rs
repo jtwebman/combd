@@ -9,7 +9,8 @@
 //! and the tag we keep is that number. It also slows down writes to one
 //! object that come more than about once a second (429), so those are sent
 //! again, and a condition that failed after such a try is never read as
-//! "someone else won": our own first try may have landed.
+//! "someone else won": our own first try may have landed. On a machine of
+//! Google's it can use the machine's own credentials (`Lent`).
 //!
 //! Connections are kept between calls (a few, idle up to 10 s).
 //!
@@ -22,7 +23,7 @@ use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct S3 {
@@ -38,6 +39,178 @@ pub struct S3 {
     pub region: String,
     /// It's Google Cloud Storage (by its host's name).
     pub google: bool,
+    /// The machine's own credentials, in place of a key.
+    pub lent: Option<std::sync::Arc<Lent>>,
+}
+
+/// The credentials of the machine that the node is on, `COMBD_S3_KEY=host`:
+/// a token for its service account, from Google's metadata server, which
+/// lasts about an hour. It's kept here, in the memory of the process that has
+/// the bucket's keys otherwise, and goes nowhere but to the bucket, over TLS.
+///
+/// ponytail: Google's IPv4 address only. A machine with only IPv6 has
+/// fd20:ce::254.
+pub struct Lent {
+    /// Always `METADATA`, but in the tests.
+    at: std::net::SocketAddr,
+    /// The token, and when it ends, by the steady clock.
+    token: std::sync::Mutex<Option<(String, Instant)>>,
+    /// Held by whoever asks for the next one. When that last was, and what
+    /// went wrong, if it did.
+    asked: std::sync::Mutex<Option<(Instant, Option<String>)>>,
+}
+
+const METADATA: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)), 80);
+/// Ask for the next token when the one we have has less than this left. The
+/// metadata server gives the same one out until 5 minutes before its end, and
+/// GKE's until 3:45, so asking sooner brings nothing.
+const TOKEN_LEFT: Duration = Duration::from_secs(225);
+/// All the time that asking may take. Calls wait for it if there's no token.
+const TOKEN_ASK: Duration = Duration::from_secs(3);
+/// Not asked for again sooner than this while the old one is good.
+const TOKEN_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+impl Lent {
+    fn new(at: std::net::SocketAddr) -> std::sync::Arc<Lent> {
+        std::sync::Arc::new(Lent { at, token: Default::default(), asked: Default::default() })
+    }
+
+    #[cfg(test)]
+    pub fn from(at: std::net::SocketAddr) -> std::sync::Arc<Lent> {
+        Lent::new(at)
+    }
+
+    /// The token, unless it has no more than `left`.
+    fn have(&self, left: Duration) -> Option<String> {
+        let t = self.token.lock().unwrap();
+        t.as_ref().filter(|(_, ends)| *ends > Instant::now() + left).map(|(t, _)| t.clone())
+    }
+
+    /// A token to use now. One caller asks for the next, and the others go on
+    /// with the old one until its end.
+    fn token(&self) -> Io<String> {
+        if let Some(t) = self.have(TOKEN_LEFT) {
+            return Ok(t);
+        }
+        let mut asked = match (self.asked.try_lock(), self.have(Duration::ZERO)) {
+            (Ok(a), _) => a,
+            (Err(_), Some(t)) => return Ok(t),
+            (Err(_), None) => self.asked.lock().unwrap(),
+        };
+        // Someone else may have got it while we waited.
+        if let Some(t) = self.have(TOKEN_LEFT) {
+            return Ok(t);
+        }
+        // Not again at once: a metadata server that's down would hold up
+        // every call, one after another.
+        let old = self.have(Duration::ZERO);
+        match (&old, &*asked) {
+            (Some(t), Some((at, _))) if at.elapsed() < TOKEN_AGAIN => return Ok(t.clone()),
+            (None, Some((at, Some(why)))) if at.elapsed() < Duration::from_secs(1) => return Err(std::io::Error::other(why.clone())),
+            _ => {}
+        }
+        // Its life counts from before we asked.
+        let now = Instant::now();
+        let got = self.ask().map_err(|e| format!("no credentials from this machine's metadata server, {}: {e}", self.at));
+        *asked = Some((Instant::now(), got.as_ref().err().cloned()));
+        match got {
+            Ok((t, life)) => {
+                *self.token.lock().unwrap() = Some((t.clone(), now + life));
+                Ok(t)
+            }
+            Err(e) => old.ok_or_else(|| std::io::Error::other(e)),
+        }
+    }
+
+    /// The bucket didn't take `t`: another one.
+    fn instead_of(&self, t: &str) -> Io<String> {
+        let mut have = self.token.lock().unwrap();
+        if have.as_ref().is_some_and(|(h, _)| h == t) {
+            *have = None;
+        }
+        drop(have);
+        self.token()
+    }
+
+    fn ask(&self) -> Result<(String, Duration), String> {
+        let until = Instant::now() + TOKEN_ASK;
+        let e = |e: std::io::Error| e.to_string();
+        let mut s = TcpStream::connect_timeout(&self.at, TOKEN_ASK).map_err(e)?;
+        s.set_write_timeout(Some(TOKEN_ASK)).map_err(e)?;
+        s.write_all(b"GET /computeMetadata/v1/instance/service-accounts/default/token HTTP/1.1\r\nhost: metadata.google.internal\r\nmetadata-flavor: Google\r\nconnection: close\r\n\r\n").map_err(e)?;
+        // All of it, or what came in time.
+        let (mut all, mut buf) = (vec![], [0; 4096]);
+        while all.len() < 64 << 10 {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            s.set_read_timeout(Some(left)).map_err(e)?;
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        lent_token(&all)
+    }
+}
+
+/// The token in the metadata server's answer, and how long it lasts. An error
+/// never says what was in it.
+fn lent_token(answer: &[u8]) -> Result<(String, Duration), String> {
+    let text = std::str::from_utf8(answer).unwrap_or_default();
+    let (head, mut body) = text.split_once("\r\n\r\n").ok_or("it didn't answer")?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next().and_then(|l| l.split(' ').nth(1)).unwrap_or_default();
+    let heads: Vec<(String, &str)> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_ascii_lowercase(), v.trim())).collect();
+    let is = |k: &str, v: &str| heads.iter().any(|(h, x)| h == k && x.eq_ignore_ascii_case(v));
+    if !is("metadata-flavor", "Google") {
+        return Err("what answers there isn't Google's, so this isn't a machine of Google's".into());
+    }
+    match status {
+        "200" => {}
+        "404" => return Err("HTTP 404: this machine has no service account".into()),
+        // (Its number only: what came may be anything.)
+        s => return Err(format!("HTTP {}", s.parse::<u16>().unwrap_or(0))),
+    }
+    let mut whole = String::new();
+    if is("transfer-encoding", "chunked") {
+        while let Some((n, rest)) = body.split_once("\r\n") {
+            let n = usize::from_str_radix(n.split(';').next().unwrap_or_default().trim(), 16).unwrap_or(0);
+            let Some(part) = rest.get(..n).filter(|p| !p.is_empty()) else { break };
+            whole.push_str(part);
+            body = rest[n..].strip_prefix("\r\n").unwrap_or_default();
+        }
+        body = &whole;
+    }
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "its answer isn't whole, or isn't JSON")?;
+    let t = v["access_token"].as_str().unwrap_or_default();
+    // It goes in a header as it is.
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_graphic()) || !v["token_type"].as_str().unwrap_or("Bearer").eq_ignore_ascii_case("Bearer") {
+        return Err("its answer has no token that can be used".into());
+    }
+    let life = v["expires_in"].as_u64().ok_or("it doesn't say how long its token lasts")?;
+    Ok((t.into(), Duration::from_secs(life.min(24 * 3600))))
+}
+
+/// Does the node take the machine's credentials for this bucket? Only if
+/// it's told to by name, so a forgotten key is never another identity.
+/// `plain`: without TLS too, for the tests.
+fn lends(url: &str, google: bool, key: &str, secret: &str, plain: bool) -> Result<bool, String> {
+    if key != "host" {
+        return Ok(false);
+    }
+    match (google, secret.is_empty()) {
+        // Some other server's user, by that name.
+        (false, false) => Ok(false),
+        (false, true) => Err(format!("COMBD_S3_KEY=host takes the machine's own credentials. That's for a bucket on Google Cloud Storage, and {url} isn't. Set COMBD_S3_KEY and COMBD_S3_SECRET.")),
+        (true, false) => Err("COMBD_S3_KEY=host takes the machine's own credentials, so there's no COMBD_S3_SECRET. Unset one of the two.".into()),
+        // Whoever has the token has the bucket.
+        (true, true) if !url.starts_with("https://") && !plain => Err(format!("COMBD_S3_KEY=host sends a token that must not be read on the way: COMBD_S3 is {url}, and has to be https://")),
+        (true, true) => Ok(true),
+    }
 }
 
 trait ReadWrite: Read + Write {}
@@ -181,16 +354,34 @@ fn about(d: Duration) -> Duration {
     d.mul_f64(0.5 + (r % 1000) as f64 / 1000.0)
 }
 
+/// Google didn't take the token: it ended, or was taken back. (Its pages have
+/// this as a 401, and as a 400 with one of three names.)
+fn refused(r: &Resp) -> bool {
+    r.status == 401 || r.status == 400 && ["ExpiredToken", "InvalidToken", "TokenRefreshRequired"].iter().any(|c| String::from_utf8_lossy(&r.body).contains(&format!("<Code>{c}</Code>")))
+}
+
 impl S3 {
     pub fn from_env() -> Option<S3> {
         let url = std::env::var("COMBD_S3").ok()?;
         let (key, secret) = KEYS.get().cloned().unwrap_or_else(|| (std::env::var("COMBD_S3_KEY").unwrap_or_default(), std::env::var("COMBD_S3_SECRET").unwrap_or_default()));
         let host = url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string();
+        // (The tests can say that a server here is Google's: gcs_test.rs.)
+        let google = is_google(&host) || cfg!(test) && std::env::var("COMBD_TEST_GOOGLE").is_ok();
+        let lent = lends(&url, google, &key, &secret, cfg!(test)).unwrap_or_else(|e| {
+            eprintln!("combd     {e}");
+            std::process::exit(1);
+        });
+        // (And where a metadata server of their own is. Nothing in a release
+        // reads this.)
+        #[cfg(test)]
+        let at = std::env::var("COMBD_TEST_METADATA").map_or(METADATA, |a| a.parse().unwrap());
+        #[cfg(not(test))]
+        let at = METADATA;
         Some(S3 {
             pool: Default::default(),
             tls: url.starts_with("https://"),
-            // (The tests can say that a server here is Google's: gcs_test.rs.)
-            google: is_google(&host) || cfg!(test) && std::env::var("COMBD_TEST_GOOGLE").is_ok(),
+            google,
+            lent: lent.then(|| Lent::new(at)),
             host,
             bucket: std::env::var("COMBD_S3_BUCKET").unwrap_or_else(|_| "combd".into()),
             key,
@@ -210,21 +401,36 @@ impl S3 {
     }
 
     /// One request, sent again a few times if Google says to slow down (429,
-    /// or a 503, which may have landed all the same).
+    /// or a 503, which may have landed all the same), and once with another
+    /// token if it doesn't take the machine's.
     fn send(&self, method: &str, path: &str, query: &[(&str, &str)], extra: &[(&str, String)], body: &[u8]) -> Io<Resp> {
-        let mut r = self.send_once(method, path, query, extra, body)?;
-        for n in 0..SLOW_TRIES {
-            if !self.google || !matches!(r.status, 429 | 503) {
-                break;
+        let mut token = self.lent.as_ref().map(|l| l.token()).transpose()?;
+        let mut r = self.send_once(method, path, query, extra, body, token.as_deref())?;
+        let (mut slowed, mut renewed) = (0, false);
+        loop {
+            match (&self.lent, &token) {
+                (Some(l), Some(t)) if !renewed && refused(&r) => {
+                    renewed = true;
+                    token = Some(l.instead_of(t)?);
+                }
+                _ if self.google && matches!(r.status, 429 | 503) && slowed < SLOW_TRIES => {
+                    std::thread::sleep(about(self.slow() * (1 << slowed)));
+                    slowed += 1;
+                }
+                _ => break,
             }
-            std::thread::sleep(about(self.slow() * (1 << n)));
-            r = Resp { again: true, ..self.send_once(method, path, query, extra, body)? };
+            r = Resp { again: true, ..self.send_once(method, path, query, extra, body, token.as_deref())? };
+        }
+        // An error's words go to the log.
+        if let Some(t) = token.filter(|_| r.status >= 400) {
+            r.body = String::from_utf8_lossy(&r.body).replace(&t, "(the token)").into_bytes();
         }
         Ok(r)
     }
 
-    /// One signed request. `path` is the object key (empty for the bucket).
-    fn send_once(&self, method: &str, path: &str, query: &[(&str, &str)], extra: &[(&str, String)], body: &[u8]) -> Io<Resp> {
+    /// One request, signed, or with the machine's `token`. `path` is the
+    /// object key (empty for the bucket).
+    fn send_once(&self, method: &str, path: &str, query: &[(&str, &str)], extra: &[(&str, String)], body: &[u8], token: Option<&str>) -> Io<Resp> {
         // Google's signature is the same as SigV4 but for these names, and
         // the two kinds of header don't mix in one request.
         let (x, alg, prefix, service, kind) = if self.google {
@@ -256,7 +462,12 @@ impl S3 {
             k = hmac(&k, part);
         }
         let sig = hex(&hmac(&k, &to_sign));
-        let auth = format!("{alg} Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}", self.key);
+        let mut auth = format!("{alg} Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}", self.key);
+        if let Some(t) = token {
+            // Nothing's signed, so what only a signature needs stays out.
+            auth = format!("Bearer {t}");
+            hs.retain(|(k, _)| !k.starts_with(x) || k == IF_GENERATION);
+        }
 
         let target = if qs.is_empty() { uri } else { format!("{uri}?{qs}") };
         let mut req = format!("{method} {target} HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {}\r\nconnection: keep-alive\r\n", body.len());
@@ -725,12 +936,56 @@ mod tests {
     fn a_bucket_that_passed_isnt_tested_at_the_next_start() {
         let dir = std::env::temp_dir().join(format!("combd-bucket-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let b = S3 { pool: Default::default(), host: "127.0.0.1:1".into(), tls: false, bucket: "passed".into(), key: "k".into(), secret: "s".into(), region: "auto".into(), google: false };
+        let b = S3 { pool: Default::default(), host: "127.0.0.1:1".into(), tls: false, bucket: "passed".into(), key: "k".into(), secret: "s".into(), region: "auto".into(), google: false, lent: None };
         assert!(b.check_once(&dir).is_err(), "no note: it tests");
         std::fs::write(dir.join("bucket-ok"), "1 127.0.0.1:1 passed\n").unwrap();
         assert_eq!(b.check_once(&dir), Ok(()));
         assert!(S3 { bucket: "other".into(), ..b.clone() }.check_once(&dir).is_err(), "another bucket: it tests");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The machine's credentials are taken only by name, for Google's bucket,
+    /// over TLS, and with no secret beside them.
+    #[test]
+    fn the_machines_credentials_are_asked_for_by_name() {
+        let google = "https://storage.googleapis.com";
+        for key in ["", "GOOG1E", "HOST", "host "] {
+            assert_eq!(lends(google, true, key, "", false), Ok(false), "{key:?}");
+        }
+        assert_eq!(lends(google, true, "host", "", false), Ok(true));
+        assert!(lends(google, true, "host", "s", false).unwrap_err().contains("Unset one"));
+        assert!(lends("http://storage.googleapis.com", true, "host", "", false).unwrap_err().contains("https://"));
+        assert!(lends("https://s3.amazonaws.com", false, "host", "", false).unwrap_err().contains("https://s3.amazonaws.com isn't"));
+        assert_eq!(lends("http://minio:9000", false, "host", "its password", false), Ok(false), "another server's user");
+    }
+
+    /// What the metadata server may answer, whole or not. No error has the
+    /// token in it.
+    #[test]
+    fn the_metadata_servers_answer() {
+        let ok = "{\"access_token\":\"ya29.t\",\"expires_in\":3599,\"token_type\":\"Bearer\"}";
+        let say = |status: &str, more: &str, body: &str| lent_token(format!("HTTP/1.1 {status}\r\nMetadata-Flavor: Google\r\n{more}\r\n{body}").as_bytes());
+        let good = Ok(("ya29.t".to_string(), Duration::from_secs(3599)));
+        assert_eq!(say("200 OK", "", ok), good);
+        let (a, b) = ok.split_at(20);
+        assert_eq!(say("200 OK", "Transfer-Encoding: chunked\r\n", &format!("{:x}\r\n{a}\r\n{:X};x=y\r\n{b}\r\n0\r\n\r\n", a.len(), b.len())), good);
+        for (bad, why) in [
+            (say("404 Not Found", "", ok), "no service account"),
+            (say("302 Found", "location: http://127.0.0.1/\r\n", ok), "HTTP 302"),
+            (say("ya29.t", "", ok), "HTTP 0"),
+            (say("200 OK", "", a), "isn't whole"),
+            (say("200 OK", "Transfer-Encoding: chunked\r\n", &format!("ffffffffffffffff\r\n{ok}")), "isn't whole"),
+            (say("200 OK", "", &ok.replace("ya29.t", "ya29.t\\r\\nx: y")), "no token"),
+            (say("200 OK", "", &ok.replace("Bearer", "Other")), "no token"),
+            (say("200 OK", "", &ok.replace("expires_in", "ends")), "how long"),
+            (lent_token(format!("HTTP/1.1 200 OK\r\n\r\n{ok}").as_bytes()), "isn't Google's"),
+            (lent_token(b""), "didn't answer"),
+            (lent_token(b"\xff\xfe"), "didn't answer"),
+        ] {
+            let e = bad.unwrap_err();
+            assert!(e.contains(why) && !e.contains("ya29"), "{e}, want {why}");
+        }
+        assert_eq!(say("200 OK", "", &ok.replace("3599", "18446744073709551615")).unwrap().1, Duration::from_secs(86400));
     }
 
     #[test]
@@ -767,7 +1022,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_bucket_over_https() {
-        let b = S3 { pool: Default::default(), host: "s3.amazonaws.com".into(), tls: true, bucket: "combd-tls-check-does-not-exist".into(), key: "AKIAEXAMPLE".into(), secret: "nope".into(), region: "us-east-1".into(), google: false };
+        let b = S3 { pool: Default::default(), host: "s3.amazonaws.com".into(), tls: true, bucket: "combd-tls-check-does-not-exist".into(), key: "AKIAEXAMPLE".into(), secret: "nope".into(), region: "us-east-1".into(), google: false, lent: None };
         let e = b.get("k").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("HTTP 403") || e.contains("HTTP 404") || e.contains("HTTP 301"), "a refusal over TLS, not a TLS failure: {e}");
     }
