@@ -41,7 +41,7 @@ fn starts(says: &[Option<(&'static str, Duration)>]) -> (Result<(), String>, Dur
         assert!(peer.wire.set(w).is_ok());
         peers.insert(i as own::Node + 1, format!("127.0.0.1:{port}"));
     }
-    let s3 = s3::S3 { host: String::new(), tls: false, pool: Arc::default(), bucket: String::new(), key: String::new(), secret: String::new(), region: String::new() };
+    let s3 = s3::S3 { host: String::new(), tls: false, pool: Arc::default(), bucket: String::new(), key: String::new(), secret: String::new(), region: String::new(), google: false };
     let fc = fleet::FleetCfg { node: 0, lease_ms: LEASE, replicas: 0, s3, peers, wire_port: 0, wire_certs: None, insecure: true, upload_ms: 0, upload_bytes: 1 << 20, read_lease: true, regions: HashMap::new(), place_ms: 0, areas: HashMap::new() };
     let t = Instant::now();
     (http::node_id_free(&fc, 12345), t.elapsed())

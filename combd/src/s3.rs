@@ -3,6 +3,14 @@
 //! with SigV4, over HTTP/1.1, or HTTPS for a bucket like S3 or R2
 //! (`COMBD_S3=https://...`, checked against Mozilla's root certificates).
 //!
+//! Google Cloud Storage takes the same calls, with its own signature and
+//! headers (`S3::google`). It documents `If-Match` and `If-None-Match` for
+//! reads only, so a write's condition is on the object's generation there,
+//! and the tag we keep is that number. It also slows down writes to one
+//! object that come more than about once a second (429), so those are sent
+//! again, and a condition that failed after such a try is never read as
+//! "someone else won": our own first try may have landed.
+//!
 //! Connections are kept between calls (a few, idle up to 10 s).
 //!
 //! `check` is the startup storage test: before a node serves, it proves the
@@ -28,6 +36,8 @@ pub struct S3 {
     pub key: String,
     pub secret: String,
     pub region: String,
+    /// It's Google Cloud Storage (by its host's name).
+    pub google: bool,
 }
 
 trait ReadWrite: Read + Write {}
@@ -51,6 +61,15 @@ const MAX_POOLED: usize = 16;
 const CONNECT: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 2 });
 const IO: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 5 });
 
+/// How long to wait before a request that Google slowed down is sent again
+/// (each time twice as long, give or take half), and how many times. A
+/// bucket thread waits meanwhile, so not for long.
+const SLOW: Duration = Duration::from_secs(1);
+const SLOW_TRIES: u32 = 3;
+
+/// Google's condition on a write: the object's generation, or 0 for none.
+const IF_GENERATION: &str = "x-goog-if-generation-match";
+
 /// HTTPS: Mozilla's root certificates, made once.
 pub fn tls_config() -> std::sync::Arc<rustls::ClientConfig> {
     static C: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
@@ -70,12 +89,16 @@ pub fn roots() -> rustls::RootCertStore {
 pub enum Cond {
     Any,
     IfAbsent,
+    /// The tag that a `get` or a `put` gave: an etag, or Google's generation.
     IfMatch(String),
 }
 
 pub struct Resp {
     pub status: u16,
+    /// The etag, or on Google the generation.
     pub etag: Option<String>,
+    /// It was sent before, and the answer then didn't say if it landed.
+    again: bool,
     /// `Last-Modified`, in Unix seconds: the bucket's own clock.
     pub modified: Option<u64>,
     pub body: Vec<u8>,
@@ -143,14 +166,32 @@ pub fn take_keys() {
     let _ = KEYS.set((take("COMBD_S3_KEY"), take("COMBD_S3_SECRET")));
 }
 
+/// Google's own hosts: `storage.googleapis.com`, and its regional ones. A
+/// wrong guess either way isn't unsafe: a bucket whose conditions mean
+/// nothing, asked that way, is refused by the storage test.
+fn is_google(host: &str) -> bool {
+    host.split(':').next().unwrap_or_default().to_ascii_lowercase().ends_with(".googleapis.com")
+}
+
+/// `d`, give or take half, so that writers slowed down together don't all
+/// come back together.
+fn about(d: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let r = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    d.mul_f64(0.5 + (r % 1000) as f64 / 1000.0)
+}
+
 impl S3 {
     pub fn from_env() -> Option<S3> {
         let url = std::env::var("COMBD_S3").ok()?;
         let (key, secret) = KEYS.get().cloned().unwrap_or_else(|| (std::env::var("COMBD_S3_KEY").unwrap_or_default(), std::env::var("COMBD_S3_SECRET").unwrap_or_default()));
+        let host = url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string();
         Some(S3 {
             pool: Default::default(),
             tls: url.starts_with("https://"),
-            host: url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string(),
+            // (The tests can say that a server here is Google's: gcs_test.rs.)
+            google: is_google(&host) || cfg!(test) && std::env::var("COMBD_TEST_GOOGLE").is_ok(),
+            host,
             bucket: std::env::var("COMBD_S3_BUCKET").unwrap_or_else(|_| "combd".into()),
             key,
             secret,
@@ -158,8 +199,39 @@ impl S3 {
         })
     }
 
-    /// One signed request. `path` is the object key (empty for the bucket).
+    /// `SLOW`, and less for the tests' own server, unless it's as slow as
+    /// Google (`serve_google`).
+    fn slow(&self) -> Duration {
+        if cfg!(test) && !is_google(&self.host) && std::env::var("COMBD_TEST_GOOGLE").is_err() {
+            Duration::from_millis(50)
+        } else {
+            SLOW
+        }
+    }
+
+    /// One request, sent again a few times if Google says to slow down (429,
+    /// or a 503, which may have landed all the same).
     fn send(&self, method: &str, path: &str, query: &[(&str, &str)], extra: &[(&str, String)], body: &[u8]) -> Io<Resp> {
+        let mut r = self.send_once(method, path, query, extra, body)?;
+        for n in 0..SLOW_TRIES {
+            if !self.google || !matches!(r.status, 429 | 503) {
+                break;
+            }
+            std::thread::sleep(about(self.slow() * (1 << n)));
+            r = Resp { again: true, ..self.send_once(method, path, query, extra, body)? };
+        }
+        Ok(r)
+    }
+
+    /// One signed request. `path` is the object key (empty for the bucket).
+    fn send_once(&self, method: &str, path: &str, query: &[(&str, &str)], extra: &[(&str, String)], body: &[u8]) -> Io<Resp> {
+        // Google's signature is the same as SigV4 but for these names, and
+        // the two kinds of header don't mix in one request.
+        let (x, alg, prefix, service, kind) = if self.google {
+            ("x-goog", "GOOG4-HMAC-SHA256", "GOOG4", "storage", "goog4_request")
+        } else {
+            ("x-amz", "AWS4-HMAC-SHA256", "AWS4", "s3", "aws4_request")
+        };
         let date = amz_date();
         let day = &date[..8];
         let uri = if path.is_empty() { format!("/{}", self.bucket) } else { format!("/{}/{}", self.bucket, enc(path, true)) };
@@ -169,22 +241,22 @@ impl S3 {
         let payload = sha(body);
         let mut hs: Vec<(String, String)> = vec![
             ("host".into(), self.host.clone()),
-            ("x-amz-content-sha256".into(), payload.clone()),
-            ("x-amz-date".into(), date.clone()),
+            (format!("{x}-content-sha256"), payload.clone()),
+            (format!("{x}-date"), date.clone()),
         ];
         hs.extend(extra.iter().map(|(k, v)| (k.to_lowercase(), v.clone())));
         hs.sort();
         let canon_h: String = hs.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
         let signed: String = hs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(";");
         let canon = format!("{method}\n{uri}\n{qs}\n{canon_h}\n{signed}\n{payload}");
-        let scope = format!("{day}/{}/s3/aws4_request", self.region);
-        let to_sign = format!("AWS4-HMAC-SHA256\n{date}\n{scope}\n{}", sha(canon.as_bytes()));
-        let mut k = hmac(format!("AWS4{}", self.secret).as_bytes(), day);
-        for part in [self.region.as_str(), "s3", "aws4_request"] {
+        let scope = format!("{day}/{}/{service}/{kind}", self.region);
+        let to_sign = format!("{alg}\n{date}\n{scope}\n{}", sha(canon.as_bytes()));
+        let mut k = hmac(format!("{prefix}{}", self.secret).as_bytes(), day);
+        for part in [self.region.as_str(), service, kind] {
             k = hmac(&k, part);
         }
         let sig = hex(&hmac(&k, &to_sign));
-        let auth = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}", self.key);
+        let auth = format!("{alg} Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}", self.key);
 
         let target = if qs.is_empty() { uri } else { format!("{uri}?{qs}") };
         let mut req = format!("{method} {target} HTTP/1.1\r\nauthorization: {auth}\r\ncontent-length: {}\r\nconnection: keep-alive\r\n", body.len());
@@ -196,7 +268,7 @@ impl S3 {
         // answer: try a fresh one, unless this is a conditional write (it
         // may have landed: then it's lost, as the cores expect, never
         // "the condition failed" for our own write).
-        let conditional = extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-match") || k.eq_ignore_ascii_case("if-none-match"));
+        let conditional = extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-match") || k.eq_ignore_ascii_case("if-none-match") || *k == IF_GENERATION);
         if let Some(c) = self.pooled() {
             match self.exchange(c, &req, body, method == "HEAD") {
                 Ok(r) => return Ok(r),
@@ -274,7 +346,8 @@ impl S3 {
             }
             let Some((k, v)) = l.split_once(':') else { continue };
             match k.trim().to_ascii_lowercase().as_str() {
-                "etag" => etag = Some(v.trim().to_string()),
+                "etag" if !self.google => etag = Some(v.trim().to_string()),
+                "x-goog-generation" if self.google => etag = Some(v.trim().to_string()),
                 "last-modified" => modified = http_date(v.trim()),
                 "content-length" => len = v.trim().parse().ok(),
                 "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
@@ -324,14 +397,32 @@ impl S3 {
                 pool.push(Conn { s: r.into_inner(), idle: std::time::Instant::now() });
             }
         }
-        Ok(Resp { status, etag, modified, body })
+        Ok(Resp { status, etag, again: false, modified, body })
     }
 
     fn fail(what: &str, r: &Resp) -> std::io::Error {
         std::io::Error::other(format!("{what}: HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body[..r.body.len().min(300)])))
     }
 
+    /// The tag of an object just read or written. On Google, an answer
+    /// without a generation is an error: a tag that says nothing would turn
+    /// the next write's condition into no condition.
+    fn tag(&self, r: &Resp) -> Io<String> {
+        let tag = r.etag.clone().unwrap_or_default();
+        if self.google {
+            generation(&tag)?;
+        }
+        Ok(tag)
+    }
+
+    /// Google's buckets are never made here: their names are shared by all
+    /// of Google, a new one keeps all that's deleted for a week (billed),
+    /// and its place can't be changed later. It has to be there.
     pub fn make_bucket(&self) -> Io<()> {
+        if self.google {
+            let r = self.send("GET", "", &[("list-type", "2"), ("max-keys", "1")], &[], b"")?;
+            return if r.status == 200 { Ok(()) } else { Err(Self::fail("combd doesn't make a bucket on Google Cloud Storage, and can't list this one", &r)) };
+        }
         let r = self.send("PUT", "", &[], &[], b"")?;
         // 409: it's already there. 403: this key may not make buckets (an R2
         // key scoped to one), fine if the bucket's there and it can read it.
@@ -348,7 +439,10 @@ impl S3 {
     pub fn get(&self, key: &str) -> Io<Option<(Vec<u8>, String)>> {
         let r = self.send("GET", key, &[], &[], b"")?;
         match r.status {
-            200 => Ok(Some((r.body, r.etag.unwrap_or_default()))),
+            200 => {
+                let tag = self.tag(&r)?;
+                Ok(Some((r.body, tag)))
+            }
             404 => Ok(None),
             _ => Err(Self::fail("get", &r)),
         }
@@ -365,17 +459,29 @@ impl S3 {
         }
     }
 
-    /// The new etag, or `Err(())` if the condition failed.
+    /// The new etag, or `Err(())` if the condition failed. An error means it
+    /// may or may not have landed: a caller that must know reads it back.
     pub fn put(&self, key: &str, body: &[u8], cond: &Cond) -> Io<Result<String, ()>> {
+        match self.put_seen(key, body, cond)? {
+            // What's there may be our own first try.
+            (Err(()), true) => Err(std::io::Error::other("put: slowed down, and then its condition failed: it may have landed")),
+            (r, _) => Ok(r),
+        }
+    }
+
+    /// As `put`, and whether an earlier try of it may have landed.
+    fn put_seen(&self, key: &str, body: &[u8], cond: &Cond) -> Io<(Result<String, ()>, bool)> {
         let extra: Vec<(&str, String)> = match cond {
             Cond::Any => vec![],
+            Cond::IfAbsent if self.google => vec![(IF_GENERATION, "0".into())],
+            Cond::IfMatch(g) if self.google => vec![(IF_GENERATION, generation(g)?.to_string())],
             Cond::IfAbsent => vec![("if-none-match", "*".into())],
             Cond::IfMatch(e) => vec![("if-match", e.clone())],
         };
         let r = self.send("PUT", key, &[], &extra, body)?;
         match r.status {
-            200 => Ok(Ok(r.etag.unwrap_or_default())),
-            412 => Ok(Err(())),
+            200 => Ok((Ok(self.tag(&r)?), r.again)),
+            412 => Ok((Err(()), r.again)),
             _ => Err(Self::fail("put", &r)),
         }
     }
@@ -407,6 +513,8 @@ impl S3 {
             keys.extend(tags(&x, "Key").into_iter().map(|k| unxml(&k)));
             match tags(&x, "NextContinuationToken").pop() {
                 Some(t) if x.contains("<IsTruncated>true</IsTruncated>") => token = unxml(&t),
+                // Half a listing would pass for all of an object's history.
+                None if x.contains("<IsTruncated>true</IsTruncated>") => return Err(std::io::Error::other("list: there's more, but it doesn't say from where")),
                 _ => return Ok(keys),
             }
         }
@@ -432,7 +540,8 @@ impl S3 {
     /// start ran it every 5 seconds for 11 days (2026-11).
     pub fn check_once(&self, data: &std::path::Path) -> Result<(), String> {
         // The 1 is the test's version: a changed test runs again.
-        let (note, me) = (data.join("bucket-ok"), format!("1 {} {}\n", self.host, self.bucket));
+        // (Google's has its own, for the conditions it's tested with.)
+        let (note, me) = (data.join("bucket-ok"), format!("1 {}{} {}\n", if self.google { "google " } else { "" }, self.host, self.bucket));
         if std::fs::read_to_string(&note).is_ok_and(|s| s == me) {
             return Ok(());
         }
@@ -451,10 +560,12 @@ impl S3 {
         let nonce = hex(&nonce);
         let k = format!("_combd/check/{nonce}");
         let first = self.put(&k, b"one", &Cond::IfAbsent).map_err(e)?.map_err(|_| "a create-if-absent of a new key failed")?;
-        if self.put(&k, b"two", &Cond::IfAbsent).map_err(e)?.is_ok() {
+        if self.put_seen(&k, b"two", &Cond::IfAbsent).map_err(e)?.0.is_ok() {
             return Err("If-None-Match: * overwrote an existing object".into());
         }
-        if self.put(&k, b"three", &Cond::IfMatch("\"nope\"".into())).map_err(e)?.is_ok() {
+        // (Google's are numbers of 16 digits, from the time.)
+        let wrong = if self.google { "1" } else { "\"nope\"" };
+        if self.put_seen(&k, b"three", &Cond::IfMatch(wrong.into())).map_err(e)?.0.is_ok() {
             return Err("If-Match with a wrong etag succeeded".into());
         }
         let second = self.put(&k, b"four", &Cond::IfMatch(first.clone())).map_err(e)?.map_err(|_| "If-Match with the right etag failed")?;
@@ -463,6 +574,9 @@ impl S3 {
         }
         // The race: exactly one of 16 writers may win, for each kind.
         let race = |cond: Cond, key: String| -> Result<usize, String> {
+            if self.google {
+                return self.google_race(&cond, &key).map_err(e);
+            }
             let puts: Vec<_> = std::thread::scope(|sc| {
                 let hs: Vec<_> = (0..16)
                     .map(|i| {
@@ -487,6 +601,48 @@ impl S3 {
         let _ = self.delete(&format!("{k}-fresh"));
         Ok(())
     }
+}
+
+impl S3 {
+    /// The storage test's race on Google: 16 writers at once, where those it
+    /// slows down go on until they have an answer. So it's never passed by a
+    /// bucket that only refused them for coming too fast. How many won: those
+    /// told so, and the one whose write is there, if it couldn't be told.
+    fn google_race(&self, cond: &Cond, key: &str) -> Io<usize> {
+        // The writes just before count against this object's one a second:
+        // let the 16 meet, and not be turned away.
+        std::thread::sleep(self.slow() * 2);
+        let until = std::time::Instant::now() + self.slow() * 60;
+        let name = |i: usize| format!("racer {i}").into_bytes();
+        let racer = |i: usize| -> Io<(bool, bool)> {
+            let mut again = false;
+            loop {
+                match self.put_seen(key, &name(i), cond) {
+                    Ok((r, a)) => return Ok((r.is_ok(), again || a)),
+                    Err(e) if std::time::Instant::now() > until => return Err(e),
+                    Err(_) => std::thread::sleep(about(self.slow() * 4)),
+                }
+                again = true;
+            }
+        };
+        let got: Vec<(bool, bool)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..16).map(|i| sc.spawn(move || racer(i))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Io<_>>()
+        })?;
+        let there = self.get(key)?.map(|(b, _)| b);
+        let Some(there) = (0..16).find(|&i| there == Some(name(i))) else { return Ok(0) };
+        // Told for certain that it lost, and yet its write is there.
+        if got[there] == (false, false) {
+            return Err(std::io::Error::other("a write whose condition failed is there all the same"));
+        }
+        Ok((0..16).filter(|&i| got[i].0 || there == i).count())
+    }
+}
+
+/// A generation, as Google gives it: a number, and never 0 (which would ask
+/// that the object isn't there).
+fn generation(tag: &str) -> Io<u64> {
+    tag.parse().ok().filter(|&g| g > 0).ok_or_else(|| std::io::Error::other(format!("not an object's generation: {tag:?}")))
 }
 
 /// How many of the storage test's racing writes won. None, with some of them
@@ -569,7 +725,7 @@ mod tests {
     fn a_bucket_that_passed_isnt_tested_at_the_next_start() {
         let dir = std::env::temp_dir().join(format!("combd-bucket-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let b = S3 { pool: Default::default(), host: "127.0.0.1:1".into(), tls: false, bucket: "passed".into(), key: "k".into(), secret: "s".into(), region: "auto".into() };
+        let b = S3 { pool: Default::default(), host: "127.0.0.1:1".into(), tls: false, bucket: "passed".into(), key: "k".into(), secret: "s".into(), region: "auto".into(), google: false };
         assert!(b.check_once(&dir).is_err(), "no note: it tests");
         std::fs::write(dir.join("bucket-ok"), "1 127.0.0.1:1 passed\n").unwrap();
         assert_eq!(b.check_once(&dir), Ok(()));
@@ -611,7 +767,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_bucket_over_https() {
-        let b = S3 { pool: Default::default(), host: "s3.amazonaws.com".into(), tls: true, bucket: "combd-tls-check-does-not-exist".into(), key: "AKIAEXAMPLE".into(), secret: "nope".into(), region: "us-east-1".into() };
+        let b = S3 { pool: Default::default(), host: "s3.amazonaws.com".into(), tls: true, bucket: "combd-tls-check-does-not-exist".into(), key: "AKIAEXAMPLE".into(), secret: "nope".into(), region: "us-east-1".into(), google: false };
         let e = b.get("k").err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("HTTP 403") || e.contains("HTTP 404") || e.contains("HTTP 301"), "a refusal over TLS, not a TLS failure: {e}");
     }
