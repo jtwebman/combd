@@ -116,8 +116,8 @@ the short version:
 - **Static files** beside the code, served from memory: a page and its
   assets, or a whole site (these docs).
   ([Static files](https://docs.combd.dev/static-files.html))
-- **A fleet over your bucket:** several nodes share one S3 or R2 bucket,
-  which decides who owns each object. Writes are confirmed by peer nodes,
+- **A fleet over your bucket:** several nodes share one bucket on S3, R2, or
+  Google Cloud Storage, which decides who owns each object. Writes are confirmed by peer nodes,
   and a node that dies, freezes, or is cut off is taken over with every
   acknowledged write intact. Each part is checked four ways: a TLA+ spec, a
   deterministic simulator, kill tests on a real cluster, and known-bad

@@ -8,13 +8,14 @@ URL.
 
 ## Set it up
 
-Add two lines to `Cargo.toml` under `[patch.crates-io]`. The dependency itself
-stays as it is, with its features:
+Add two lines to `Cargo.toml` under `[patch.crates-io]`. The `redis` dependency
+stays as it is, with its features. `tokio` is there for the `OnceCell` below:
 
 ```toml
 [dependencies]
 combd-sdk = { git = "https://github.com/jtwebman/combd" }
 redis = { version = "1.8", features = ["tokio-comp"] }
+tokio = { version = "1", features = ["sync"] }
 
 [patch.crates-io]
 redis = { git = "https://github.com/jtwebman/combd" }

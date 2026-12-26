@@ -44,8 +44,8 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y
 . ~/.cargo/env
 rustup target add wasm32-wasip1
 
-name=combd-v0.2.0-$(uname -m)-unknown-linux-gnu
-curl -LO https://github.com/jtwebman/combd/releases/download/v0.2.0/$name.tar.gz
+name=combd-v0.2.1-$(uname -m)-unknown-linux-gnu
+curl -LO https://github.com/jtwebman/combd/releases/download/v0.2.1/$name.tar.gz
 tar xzf $name.tar.gz
 sudo install -m 755 $name/combd /usr/local/bin/combd
 combd help
@@ -185,8 +185,8 @@ work through a fleet. On one node, keep them interpreted. See
 
 ## 6. More than one machine
 
-A fleet keeps objects in a bucket you own on S3 or R2, moves them to
-where their users are, and survives losing a node. Apps reach it with
+A fleet keeps objects in a bucket you own on S3, R2, or Google Cloud
+Storage, moves them to where their users are, and survives losing a node. Apps reach it with
 `combd deploy`, over a node's admin API. See [Deploying](deploying.md) and
 [Running a fleet](fleet.md). `examples/arena/cloud/` sets up three nodes
 on DigitalOcean with Terraform, with builders for compiled modules and

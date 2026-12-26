@@ -110,8 +110,8 @@ It needs Redis 6.2 or newer.
 ## Google Pub/Sub
 
 combd reads a **pull** subscription, over HTTPS. The messages come at least
-once, as a Redis stream's do: combd acknowledges one only after a 2xx, and one
-that isn't done comes again with the same `id`.
+once, as a Redis stream's do. combd acknowledges one only after a 2xx. One that
+isn't done comes again with the same `id`.
 
 ```toml
 [secrets]
@@ -136,8 +136,8 @@ says. Neither the key nor a token is in a log or an error.
 | `attempts` | How often it came, as Google counts. Google counts only for a subscription with a dead-letter topic. For the others the field isn't there. |
 
 - **A slow consumer is fine.** The subscription's acknowledgment deadline
-  doesn't have to fit your work: combd moves it for as long as a message is
-  here.
+  doesn't have to fit your work. combd moves it for as long as it holds the
+  message.
 - **One that failed comes again** after 10 seconds, or later if the
   subscription has a retry policy. If the node dies, its messages come again
   after 30 seconds at most.
@@ -149,9 +149,9 @@ says. Neither the key nor a token is in a log or an error.
   turn on message ordering in the subscription. When one fails, those after it
   with its key wait, and come again with it. So with a dead-letter topic, their
   `attempts` go up too. Messages without a key go at once.
-- **A message can still come twice**, also from a subscription that delivers
-  exactly once: when the consumer did its work and its answer got lost, say.
-  Keep the `id` of what's done. [`examples/sales`](https://github.com/jtwebman/combd/tree/main/examples/sales)
+- **A message can still come twice**, even from a subscription that delivers
+  exactly once. That happens when the consumer did its work but its answer got
+  lost. Keep the `id` of what's done. [`examples/sales`](https://github.com/jtwebman/combd/tree/main/examples/sales)
   does.
 - combd takes no more messages than it has free calls for
   (`max_concurrency`). The rest waits at Google. While the consumer fails, it
@@ -162,9 +162,9 @@ says. Neither the key nor a token is in a log or an error.
   rid of it.
 - Two sources on one subscription share its messages. So give each app, and
   each environment, a subscription of its own.
-- One pull at a time is asked for. That's simple, and not the fastest: Google
-  recommends its streaming pull for the most messages, and combd doesn't have
-  it yet.
+- combd asks for one pull at a time. That's simple, but not the fastest. For the
+  most messages Google recommends its streaming pull, which combd doesn't have
+  yet.
 
 A wrong key, a missing role, or a subscription that isn't there looks like a
 quiet topic to the app. The node's log says what Google said, and

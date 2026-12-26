@@ -119,14 +119,18 @@ Move the crates that only your tests use to `[dev-dependencies]`, like a
 `hyper-util` with all its features. Everything under `[dependencies]` is built
 for the cell.
 
-`Cargo.lock` keeps the crates it has, so run these once. The numbers are
-combd's own, over any real one:
+`Cargo.lock` keeps the crates it has, so run these once, for the ones you use.
+The numbers are those of combd's own crates:
 
 ```sh
 cargo update tokio --precise 1.999.0
 cargo update reqwest --precise 0.12.999
 cargo update redis --precise 1.999.0
+cargo update home --precise 0.5.12       # for sqlx
 ```
+
+An app that used sqlx's `runtime-async-std` before needs
+[two more](sqlx.md#set-it-up).
 
 ### `combd.toml`
 
@@ -230,7 +234,8 @@ Each crate's page has a table of what acts in another way:
 
 ## When the build fails
 
-The last line of `combd build` says what to do for the first two of these:
+The end of what `combd build` prints says what to do for the first two of these.
+It may run over several lines.
 
 | The error | What to do |
 |---|---|

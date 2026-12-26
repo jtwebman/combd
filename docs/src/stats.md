@@ -91,8 +91,8 @@ curl -s https://n0.arena.combd.dev/_combd/stats
 Watch these first: `pressure`, `tcp_refusing`, `sessions_ready`,
 `mailbox_refused`, `conns_refused`, and `disk_low`. Any of them above 0
 means the node is turning work away. `cells_restarts` above 0 means the
-cells' process died: the node's log says why. `sources_down` that stays above 0
-means an app gets no messages: its broker is down, or refuses it.
+cells' process died. The node's log says why. If `sources_down` stays above 0,
+an app gets no messages, because its broker is down or refuses it.
 
 ## `/v1/nodes`
 
