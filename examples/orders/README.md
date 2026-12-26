@@ -104,8 +104,7 @@ Once it runs:
   once, as a cell has one thread. Here that's the password's hash. It takes
   about a second interpreted, where a server takes tens of milliseconds, and
   the instance's other requests wait. On a fleet, set `engine = "compiled"`.
-  `combd dev` runs only interpreted modules, and refuses an app that asks for
-  the other. If you get many logins, hash in a
+  `combd dev` interprets either. If you get many logins, hash in a
   [CPU worker](https://docs.combd.dev/processes.html#cpu-workers).
 - **There are many instances**, on every node. `max_connections` is each one's
   own, and the pool's `max` is the limit for all of them. A

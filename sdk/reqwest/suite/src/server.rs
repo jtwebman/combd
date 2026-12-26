@@ -14,7 +14,7 @@ const BROTLI: &[u8] = include_bytes!("hello.br");
 
 pub fn serve(ports: [u16; 2]) {
     // One that takes connections, and never says a word.
-    let _silent = TcpListener::bind("127.0.0.1:28475").expect("its port");
+    let _silent = TcpListener::bind("127.0.0.1:19475").expect("its port");
     let all: Vec<_> = ports.iter().map(|p| TcpListener::bind(("127.0.0.1", *p)).expect("its port")).collect();
     println!("serving");
     let run = |l: TcpListener| for c in l.incoming().flatten() { std::thread::spawn(|| talk(c)); };

@@ -29,7 +29,8 @@ cargo build -q
 native=target/debug/redis-suite
 $native >"$out/native"
 (umask 077 && printf '[secrets]\nredis-url = "%s"\n' "$COMBD_REDIS_TEST" >combd.dev.toml)
-port=$((20000 + $$ % 8000))
+# (Below what combd's tests take, and what the system gives to clients.)
+port=$((10000 + $$ % 9000))
 COMBD_DATA="$out/data" "$combd" dev . $port >"$out/log" 2>&1 &
 node=$!
 until grep -q "listening on" "$out/log"; do

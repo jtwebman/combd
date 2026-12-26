@@ -13,8 +13,9 @@ engine = "compiled"      # or "interpreted" (the default)
   for the node's CPU. The generated code has no `unsafe`, so the Rust
   compiler checks the sandbox holds.
 
-A module runs only the way it asks, never switching. The same bytes,
-compiled and interpreted, are two programs.
+On a node, a module runs only the way it asks, never switching. The same
+bytes, compiled and interpreted, are two programs. `combd dev` on your own
+machine is the exception. It interprets every module.
 
 ## Builds come from builders
 

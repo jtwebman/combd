@@ -47,6 +47,8 @@
   1 MB. An app can have 64 MB of requests over 1 MB on their way from one
   node. On a node from before, a larger one ends the instance, so update
   every node first.
+- `combd dev` runs a module with `engine = "compiled"` interpreted, and says so.
+  It refused the app before. A node still runs a module only the way it asks.
 - `examples/orders`, an axum and sqlx backend that ran on a server, moved to
   combd, with a list of every line that changed.
 - A cell has `NO_COLOR=1` in its environment, unless the app sets its own, so

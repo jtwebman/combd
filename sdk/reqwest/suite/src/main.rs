@@ -8,7 +8,7 @@ fn main() {
     let only: Vec<String> = std::env::args().skip(1).collect();
     match only.first().map(|s| &**s) {
         Some("--names") => return reqwest_suite::names().iter().for_each(|n| println!("{n}")),
-        Some("--serve") => return server::serve([28471, 28472]),
+        Some("--serve") => return server::serve([19471, 19472]),
         _ => {}
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
