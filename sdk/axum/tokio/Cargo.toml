@@ -1,0 +1,35 @@
+[package]
+name = "tokio"
+# Over any real 1.x, so that cargo picks this one.
+version = "1.999.0"
+edition = "2021"
+publish = false
+description = "Stands in for `tokio` in a combd cell (see ../README.md)"
+
+[workspace]
+
+# All of them, so that what an app asks for is there. They change nothing.
+[features]
+full = []
+fs = []
+io-std = []
+io-util = []
+macros = []
+net = []
+parking_lot = []
+process = []
+rt = []
+rt-multi-thread = []
+signal = []
+sync = []
+test-util = []
+time = []
+
+# The real one, by its tag: a patch hides the registry's.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+real = { package = "tokio", git = "https://github.com/tokio-rs/tokio", tag = "tokio-1.55.0", features = ["full", "test-util"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+combd-sdk = { path = "../../rust" }
+pin-project-lite = "0.2"
+real = { package = "tokio", git = "https://github.com/tokio-rs/tokio", tag = "tokio-1.55.0", features = ["io-util", "macros", "rt", "sync", "time"] }

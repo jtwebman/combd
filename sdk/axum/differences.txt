@@ -1,0 +1,182 @@
+> not found | content-type: application/json
+> wrong method | content-type: application/json
+< head | content-length: 21
+< headers, not text | content-length: 40
+> headers, not text | content-length: 48
+< headers, not text | x-raw="caf\xe9"
+> headers, not text | x-raw="caf\xef\xbf\xbd"
+< headers, set | x-any: café
+> headers, set | x-any: cafï¿½
+> status 418 | content-type: application/json
+> redirect | content-type: application/json
+< etag | 200
+> etag | 304
+< etag | content-length: 6
+< etag | tagged
+> cors, asked first | content-type: application/json
+> middleware, refused | content-type: application/json
+< echo | content-length: 8192
+> echo | content-type: application/octet-stream
+> echo | transfer-encoding: chunked
+> big | content-type: application/octet-stream
+< big, zipped | transfer-encoding: chunked
+> big, zipped | content-length: 2011
+> big, zipped | content-type: application/json
+> bigger than fits | content-type: application/octet-stream
+> big, read slowly | content-type: application/octet-stream
+> slowly | content-type: application/octet-stream
+> broken in the middle | content-type: application/octet-stream
+< broken soon | nothing
+> broken soon | 200
+> broken soon | access-control-allow-origin: https://shop.example
+> broken soon | content-type: application/octet-stream
+> broken soon | transfer-encoding: chunked
+> broken soon | vary: origin, access-control-request-method, access-control-request-headers
+> broken soon | x-request-id: made-here
+< broken soon | 
+< broken soon |  (cut off)
+< broken at once | nothing
+> broken soon | a (cut off)
+> broken at once | 200
+> broken at once | access-control-allow-origin: https://shop.example
+> broken at once | content-type: application/octet-stream
+> broken at once | transfer-encoding: chunked
+> broken at once | vary: origin, access-control-request-method, access-control-request-headers
+> broken at once | x-request-id: made-here
+< broken at once | 
+> the client goes away before the answer | the waiting handler went on
+> a time limit | content-type: application/json
+< a panic | nothing
+> a panic | 500
+> a panic | content-length: 28
+> a panic | content-type: application/json
+< a panic | 
+< a panic |  (cut off)
+> a panic | {"error":"the cell crashed"}
+> news between two requests | content-type: application/octet-stream
+< a body that another request reads | b"secret" 200
+> a body that another request reads | a request's body can't be read by another request's task 200
+< a websocket | 101
+< a websocket | access-control-allow-origin: https://shop.example
+< a websocket | sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+< a websocket | upgrade: websocket
+< a websocket | vary: origin, access-control-request-method, access-control-request-headers
+< a websocket | x-request-id: made-here
+> a websocket | 400
+> a websocket | content-length: 0
+> whole, not found | content-type: application/json
+> whole, wrong method | content-type: application/json
+< whole, head | content-length: 21
+< whole, headers, not text | content-length: 40
+> whole, headers, not text | content-length: 48
+< whole, headers, not text | x-raw="caf\xe9"
+> whole, headers, not text | x-raw="caf\xef\xbf\xbd"
+< whole, headers, set | x-any: café
+> whole, headers, set | x-any: cafï¿½
+> whole, status 418 | content-type: application/json
+> whole, redirect | content-type: application/json
+< whole, etag | 200
+> whole, etag | 304
+< whole, etag | content-length: 6
+< whole, etag | tagged
+> whole, cors, asked first | content-type: application/json
+> whole, middleware, refused | content-type: application/json
+< whole, upload, in chunks | 200
+< whole, upload, in chunks | access-control-allow-origin: https://shop.example
+< whole, upload, in chunks | content-length: 29
+< whole, upload, in chunks | content-type: text/plain; charset=utf-8
+< whole, upload, in chunks | vary: origin, access-control-request-method, access-control-request-headers
+< whole, upload, in chunks | x-request-id: made-here
+> whole, upload, in chunks | 400
+> whole, upload, in chunks | content-length: 0
+< whole, upload, in chunks | 81920 bytes, 1fb61fc7157bc325
+< whole, upload, cut off | an upload was cut off, some of it here: true
+< whole, upload, cut off in a chunk | an upload was cut off, some of it here: true
+< whole, bytes, no limit | 200
+< whole, bytes, no limit | access-control-allow-origin: https://shop.example
+< whole, bytes, no limit | content-length: 13
+< whole, bytes, no limit | content-type: text/plain; charset=utf-8
+< whole, bytes, no limit | vary: origin, access-control-request-method, access-control-request-headers
+< whole, bytes, no limit | x-request-id: made-here
+> whole, bytes, no limit | 413
+> whole, bytes, no limit | content-length: 0
+< whole, bytes, no limit | 3145729 bytes
+< whole, limit, in chunks | an upload was cut off, some of it here: true
+> whole, echo | content-type: application/json
+< whole, echo, as it's sent | all three, one at a time
+> whole, echo, as it's sent | 0 didn't come back: HTTP/1.1 400 Bad Request
+< whole, big | transfer-encoding: chunked
+> whole, big | content-length: 4194304
+> whole, big | content-type: application/json
+< whole, big, zipped | transfer-encoding: chunked
+> whole, big, zipped | content-length: 2011
+> whole, big, zipped | content-type: application/json
+< whole, bigger than fits | 200
+< whole, bigger than fits | access-control-allow-origin: https://shop.example
+< whole, bigger than fits | transfer-encoding: chunked
+< whole, bigger than fits | vary: origin, access-control-request-method, access-control-request-headers
+< whole, bigger than fits | x-request-id: made-here
+> whole, bigger than fits | 500
+> whole, bigger than fits | content-length: 0
+> whole, bigger than fits | content-type: text/plain; charset=utf-8
+< whole, bigger than fits | 20971520 bytes, e3e9194903162325
+> whole, bigger than fits | 
+< whole, big, and nobody reads | hello [] [a big answer is over]
+> whole, big, and nobody reads | hello [a big answer is over] []
+< whole, big, read slowly | transfer-encoding: chunked
+> whole, big, read slowly | content-length: 8388608
+> whole, big, read slowly | content-type: application/json
+< whole, slowly | transfer-encoding: chunked
+> whole, slowly | content-length: 8
+> whole, slowly | content-type: application/json
+< whole, slowly | as it's made: true
+< whole, broken in the middle | 200
+< whole, broken in the middle | access-control-allow-origin: https://shop.example
+< whole, broken in the middle | transfer-encoding: chunked
+< whole, broken in the middle | vary: origin, access-control-request-method, access-control-request-headers
+< whole, broken in the middle | x-request-id: made-here
+> whole, slowly | as it's made: false
+> whole, broken in the middle | 500
+> whole, broken in the middle | content-length: 0
+> whole, broken in the middle | content-type: text/plain; charset=utf-8
+< whole, broken in the middle | 0
+< whole, broken in the middle | 1
+< whole, broken in the middle |  (cut off)
+< whole, broken soon | nothing
+> whole, broken soon | 500
+> whole, broken soon | content-length: 0
+> whole, broken soon | content-type: text/plain; charset=utf-8
+< whole, broken soon | 
+< whole, broken soon |  (cut off)
+< whole, broken at once | nothing
+> whole, broken at once | 500
+> whole, broken at once | content-length: 0
+> whole, broken at once | content-type: text/plain; charset=utf-8
+< whole, broken at once | 
+< whole, broken at once |  (cut off)
+> whole, server-sent events | content-length: 48
+< whole, server-sent events | transfer-encoding: chunked
+< whole, the client goes away from an endless answer | true the endless answer was dropped
+> whole, the client goes away from an endless answer | false 
+> whole, the client goes away before the answer | the waiting handler went on
+> whole, a time limit | content-type: application/json
+< whole, a panic | nothing
+> whole, a panic | 500
+> whole, a panic | content-length: 28
+> whole, a panic | content-type: application/json
+< whole, a panic | 
+< whole, a panic |  (cut off)
+> whole, a panic | {"error":"the cell crashed"}
+< whole, news between two requests | transfer-encoding: chunked
+> whole, news between two requests | content-length: 5
+> whole, news between two requests | content-type: application/json
+< whole, a websocket | 101
+< whole, a websocket | access-control-allow-origin: https://shop.example
+< whole, a websocket | sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+< whole, a websocket | upgrade: websocket
+< whole, a websocket | vary: origin, access-control-request-method, access-control-request-headers
+< whole, a websocket | x-request-id: made-here
+> whole, a websocket | 404
+> whole, a websocket | content-length: 29
+> whole, a websocket | content-type: application/json
+> whole, a websocket | {"error":"no WebSocket here"}

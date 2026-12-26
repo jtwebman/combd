@@ -1,0 +1,25 @@
+# Parcels, and where they are: axum and sqlx in a cell.
+[app]
+name = "parcels"
+# Locally, browsers (and curl) send parcels.localhost to 127.0.0.1.
+domains = ["parcels.localhost"]
+
+[vars]
+DATABASE_URL = "postgres://main"   # the pool below
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+
+[modules.parcels]
+engine = "interpreted"
+
+[http.web]
+module = "parcels"
+routes = ["/*"]
+stream_mb = 5          # bodies stream; an upload is at most this
+max_concurrent = 100
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+callers = ["web"]

@@ -4791,38 +4791,37 @@ callers = ["api"]
             }
             n += 1;
         }
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        // Connected first: how soon the kernel gets to a connection isn't
-        // what's measured.
-        let t = Instant::now();
-        let dial = |count: usize| -> Vec<std::net::TcpStream> { (0..count).map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap()).collect() };
-        let (acme, globex) = (dial(100), dial(6));
-        let dialed = t.elapsed();
-        let batch = |h: String, socks: Vec<std::net::TcpStream>| {
-            let done = Arc::new(AtomicUsize::new(0));
-            let hs: Vec<_> = socks.into_iter().map(|mut s| {
-                let (req, done) = (format!("GET /api/fib/{n} HTTP/1.1\r\nhost: {h}\r\nconnection: close\r\n\r\n"), done.clone());
-                std::thread::spawn(move || {
-                    use std::io::{Read, Write};
-                    let mut out = vec![];
-                    s.write_all(req.as_bytes()).unwrap();
-                    s.read_to_end(&mut out).unwrap();
-                    assert!(out.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&out));
-                    done.fetch_add(1, Relaxed);
-                })
-            }).collect();
-            (hs, done)
+        // All of it on one thread, with every request there but for its last
+        // byte, so nothing between acme's and globex's waits for a turn on a
+        // busy machine.
+        use std::io::{Read, Write};
+        let ask = |org: &str, count: usize| -> Vec<std::net::TcpStream> {
+            let req = format!("GET /api/fib/{n} HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r", host(org, "shop"));
+            (0..count).map(|_| {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(req.as_bytes()).unwrap();
+                s
+            }).collect()
+        };
+        let (mut acme, mut globex) = (ask("acme", 100), ask("globex", 6));
+        let answered = |all: &[std::net::TcpStream]| all.iter().filter(|s| {
+            s.set_nonblocking(true).unwrap();
+            let is = s.peek(&mut [0]).is_ok();
+            s.set_nonblocking(false).unwrap();
+            is
+        }).count();
+        let read = |s: &mut std::net::TcpStream| {
+            let mut out = vec![];
+            s.read_to_end(&mut out).unwrap();
+            assert!(out.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&out));
         };
         let t = Instant::now();
-        let (acme, acme_done) = batch(host("acme", "shop"), acme);
-        std::thread::sleep(Duration::from_millis(30));
-        // (On a busy machine that sleep can be long.)
-        let already = acme_done.load(Relaxed);
-        let (globex, _) = batch(host("globex", "shop"), globex);
-        globex.into_iter().for_each(|h| h.join().unwrap());
-        let before = acme_done.load(Relaxed) - already;
-        acme.into_iter().for_each(|h| h.join().unwrap());
-        eprintln!("fairness: fib {n}, connected in {dialed:?}, answered in {:?}", t.elapsed());
+        acme.iter_mut().chain(&mut globex).for_each(|s| s.write_all(b"\n").unwrap());
+        let already = answered(&acme);
+        globex.iter_mut().for_each(read);
+        let before = answered(&acme) - already;
+        acme.iter_mut().for_each(read);
+        eprintln!("fairness: fib {n}, answered in {:?}", t.elapsed());
         eprintln!("fairness: {before} of acme's 100 were done before globex's 6");
         assert!(already < 40, "too slow a machine to tell: {already} of acme's were done before globex asked");
         assert!(before < 50, "{before} of acme's 100 were done before globex's 6");

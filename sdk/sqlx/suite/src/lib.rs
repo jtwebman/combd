@@ -24,10 +24,19 @@ impl Out {
             Ok(v) => self.say(what, v),
             Err(sqlx::Error::Database(e)) => {
                 let pg = e.downcast_ref::<sqlx::postgres::PgDatabaseError>();
-                self.say(what, format!("{:?} {:?} {:?} table {:?} column {:?} constraint {:?} detail {:?} hint {:?}: {}", e.kind(), e.code(), pg.severity(), e.table(), pg.column(), e.constraint(), pg.detail(), pg.hint(), e.message()));
+                self.say(what, format!("{:?} {:?} {:?} table {:?} column {:?} constraint {:?} detail {:?} hint {:?}: {}", e.kind(), e.code(), pg.severity(), e.table(), pg.column(), e.constraint(), pg.detail(), pg.hint(), unnumbered(e.message())));
             }
             Err(e) => self.say(what, format!("{e}")),
         }
+    }
+}
+
+/// Without the number of a prepared statement, which depends on which of a
+/// pool's connections it's on.
+fn unnumbered(message: &str) -> String {
+    match message.split_once("sqlx_s_") {
+        Some((a, b)) => format!("{a}sqlx_s_N{}", b.trim_start_matches(|c: char| c.is_ascii_digit())),
+        None => message.into(),
     }
 }
 

@@ -147,6 +147,9 @@ pub fn build(dir: &Path) -> Result<(), String> {
     }
     let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
         .args(["build", "--release", "--target", target])
+        // A `main.rs` beside it is for this machine, and its .wasm would have
+        // the same name.
+        .args(pkg.contains_key("lib").then_some("--lib"))
         .current_dir(dir)
         .status()
         .map_err(|e| format!("cargo: {e} (combd builds Rust apps with cargo: https://rustup.rs)"))?;

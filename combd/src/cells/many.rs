@@ -63,7 +63,7 @@ pub(super) struct Part {
 
 impl Part {
     pub(super) fn new(origin: Origin, note: Option<Note>, alarm: Option<i64>, unsent: Option<jobs::Row>, sock: Option<u64>) -> Part {
-        let q = EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now(), stopped: false };
+        let q = EvReq { origin, responded: false, streams: false, open: 0, handles: vec![], start: Instant::now(), stopped: false };
         Part { q, first: true, answered: false, note, alarm, unsent, tick: false, sock, early: vec![] }
     }
 }
@@ -307,7 +307,11 @@ impl<E: Engine> CellLoop<'_, E> {
                     continue;
                 }
                 // An object's bodies are whole: there's no stream.
-                AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) | AsyncOp::Stream(..) => {
+                AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => {
+                    s.refused.push((ticket, vec![WHOLE_EV]));
+                    continue;
+                }
+                AsyncOp::Stream(..) => {
                     s.refused.push((ticket, vec![GONE_EV]));
                     continue;
                 }

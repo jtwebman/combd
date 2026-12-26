@@ -35,6 +35,9 @@ pub struct HostState {
     pub tick: Option<u64>,
     /// Host time this request has used so far (`MAX_HOST_TIME`).
     pub host_time: Duration,
+    /// How much of the host call it's in went to a log that was slow to take
+    /// its lines: not the cell's time. (How much it prints is `applog`'s.)
+    pub log_time: Duration,
     /// WebSockets: the object's sockets this request may use, and what it
     /// asked to send or close (the host does it after the output gate).
     pub ws_ids: Vec<u64>,
@@ -284,7 +287,7 @@ pub fn call(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -
     }
     let t = Instant::now();
     let r = run(imp, args, mem, st);
-    st.host_time += t.elapsed();
+    st.host_time += t.elapsed().saturating_sub(std::mem::take(&mut st.log_time));
     r
 }
 
@@ -724,7 +727,7 @@ fn wasi_run(name: &str, a: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> u64
                 }
                 st.out.extend_from_slice(&bytes);
                 if let Some(log) = &st.log {
-                    crate::applog::print(log, &mut st.line, &bytes);
+                    st.log_time += crate::applog::print(log, &mut st.line, &bytes);
                 }
                 total += len;
             }

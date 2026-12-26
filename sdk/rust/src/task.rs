@@ -472,6 +472,13 @@ pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
     }
 }
 
+/// Which request the running task is for: a number, new for each request of
+/// this instance. Tasks of two requests may share what the instance keeps,
+/// and [`stream`] is always the running one's.
+pub fn request() -> u64 {
+    current()
+}
+
 /// Tell another process, without waiting. It goes out now, whatever comes
 /// of the request after (from an object: with this stretch's writes).
 /// False: it's over 1 MB, too much went out at once, or the request is
@@ -697,7 +704,7 @@ pub mod pg {
 /// neither reads, writes, nor answers for 30 s (`timeout_ms`, if that's
 /// longer) is given up on.
 pub mod stream {
-    use super::{core, current, host, sleep, spend, Ticket};
+    use super::{core, current, host, sleep, spend, Ticket, Wait};
     pub use crate::stream::Gone;
     use crate::Response;
     use std::task::{Context, Poll, Waker};
@@ -708,6 +715,15 @@ pub mod stream {
     /// How it went: a ticket's first byte (0: done).
     const END: u8 = 1;
     const GONE: u8 = 2;
+    const WHOLE: u8 = 3;
+
+    /// Does this request have streams? If not (a process without `stream_mb`,
+    /// or a `call`), its body is in the [`Request`](crate::Request), and its
+    /// answer is what the handler returns. For code that takes either.
+    pub async fn any() -> bool {
+        // (A read of nothing takes nothing.)
+        Wait::new(|req| host::body_read(req, 0)).await.first() != Some(&WHOLE)
+    }
 
     /// The next bytes of the request's body, up to 64 KB. `None`: that was
     /// all of it. Read from one place at a time. A read that's dropped before
@@ -799,7 +815,7 @@ pub mod stream {
             let req = self.req;
             if core(|c| c.reqs.get(&req).is_some_and(|r| r.stream.write.is_some())) {
                 let b = std::future::poll_fn(|cx| back(req, cx, |s| &mut s.write)).await;
-                self.gone |= b.first() == Some(&GONE);
+                self.gone |= b.first() != Some(&0);
             }
             if self.gone { Err(Gone) } else { Ok(()) }
         }
@@ -1709,6 +1725,24 @@ mod tests {
         done(4, "\x01");
         assert_eq!(said(), ["1 read", "1 write some", "1 read", "1 respond 200 "]);
         assert_eq!(held(), (0, 0, 0));
+    }
+
+    /// Code that takes either asks which it is.
+    #[test]
+    fn a_request_says_if_it_has_streams() {
+        let ask = || on_request(1, async { if stream::any().await { "200 streams" } else { "200 whole" } });
+        ask();
+        done(1, "\u{3}");
+        ask();
+        done(2, "\u{2}");
+        assert_eq!(said(), ["1 read", "1 respond 200 whole", "1 read", "1 respond 200 streams"]);
+        // One that writes without asking isn't told that it went.
+        on_request(2, async {
+            let mut a = stream::start(Response { status: 200, headers: vec![], body: vec![] }).await;
+            format!("200 {:?}", a.write(b"x").await)
+        });
+        done(3, "\u{3}");
+        assert_eq!(said().last().unwrap(), "2 respond 200 Err(Gone)");
     }
 
     /// A read or a write that's dropped halfway: its bytes aren't lost, and

@@ -2396,6 +2396,110 @@ row over 16 MB are errors.
 sqlx 0.9 needs `async-io` 2 and two more crates in place of `async-std`. It
 isn't done. The server in the cell wouldn't change.
 
+## axum in a cell (0.2.1, piece 5; designed 2026-12-25)
+
+An axum `Router`, with its state, extractors, middleware, and layers, should
+serve a `cell_async!` process with one line, and answer as it does under
+`axum::serve`.
+
+**The router is called, not served.** A `Router` is a tower service: an
+`http::Request` in, an `http::Response` out. `combd-axum` (`sdk/axum`) makes
+the one from combd's request, and sends the other. hyper has nothing to do
+here, since the node has read the request already. The app keeps `axum::serve`
+in its `main.rs`, for tests and other hosts.
+
+**tokio is the same trick as sqlx's.** axum's default features need tokio with
+its network, which doesn't build for `wasm32-wasip1`, and so do most crates
+beside it. A crate named `tokio` stands in for it, by `[patch.crates-io]`:
+- On any other target it's all of the real tokio, passed on.
+- In a cell, what needs no machine is the real one: `sync`, the `io` traits,
+  `select!`, `join!`, task locals. Tasks and time are combd's: `spawn`,
+  `JoinHandle`, `JoinSet`, `sleep`, `timeout`, `interval`. The network's types
+  are there so that crates compile, and opening a socket is an error.
+
+It depends on the real one by its git tag, as a patch hides the registry's.
+
+**Bodies stream**, both ways, by `task::stream`. The request's is read when the
+app polls it. An answer that's ready at once goes whole, so that combd still
+does ETags and ranges for it. One that isn't goes a piece at a time.
+
+**Without `stream_mb`** (or by a `call`) the same router works with whole
+bodies, held to the limits those have. The host has to say which it is. A read
+where there's no stream comes back with a 3, no longer with a 2 as if the
+client was gone. (No release had those calls yet, so no app counts on it.)
+
+**What can go wrong, each with a test:**
+- It looks like axum but acts differently. One router runs under `axum::serve`
+  and in a cell, one client asks both the same things over a plain socket, and
+  what it gets must be the same. What differs is listed.
+- An upload that's cut off looks whole, and half a file is saved. The body
+  ends in an error.
+- An answer whose body fails halfway looks whole. The connection breaks off.
+- In a process without `stream_mb`, a body that fails halfway: the client gets
+  a 500, as nothing has gone yet. One that never ends, or is over the limit,
+  must not take the instance's memory.
+- A client that hangs up: the body it was getting is dropped, so what's behind
+  it (a query, a file) is let go.
+- One slow client holds up the others.
+- A client forges what combd says of it: `combd-client-ip` in its own headers,
+  which `ConnectInfo` would show. The host leaves those out.
+- A header the app sets splits the answer. The host drops one with a line break.
+- Two requests come first, at once, and the app is built twice, or a client
+  that hangs up while it's built leaves it half done.
+- A panic. Under `axum::serve` one connection breaks. In a cell the instance
+  goes, with all its requests, and `CatchPanic` can't help. It's a 500, and
+  documented.
+- A task is thought to live on, and doesn't: it belongs to its request. So a
+  background job in `main` needs a durable object's alarm.
+- `spawn_blocking` has no thread to run on. It runs at once, and holds up the
+  instance.
+- The stand-in has a bug of its own: an aborted task that goes on, a waiter
+  that's never woken, a timer that's early. The suite runs the same tasks on
+  real tokio.
+- A body goes to another request's task, as `tower::buffer`'s worker does with
+  every one. A read is always for the running task's request, so it would get
+  that one's upload: one client's file in another's hands. (Found in review.)
+  It's an error.
+
+**As built.** `sdk/axum/suite` asks one router the same things three times:
+under `axum::serve`, in a cell with streams, and in one with whole bodies.
+What differs is in `sdk/axum/differences.txt`, and the check holds it to that.
+Every line of what tokio's tasks, timers, and channels do is the same. axum's
+`ws`, `http2`, and `multipart`, `axum-extra`, all of `tower`, `tokio-util`, and
+tower-http but for its `fs` build with the stand-in. An app with axum and sqlx
+both is `examples/parcels`.
+
+**WebSockets: to decide.** axum's own `ws` builds now, all of it. What it needs
+at run time is a real upgraded connection, and that it could have: hyper's
+server over a pipe in memory, given the handshake and then the bytes. The
+trouble is where the handler's loop would run. A WebSocket session, as it is,
+is one instance for each socket, called once for each message, and it has none
+of what such a loop is made of:
+- No timers, so no `interval` for a ping, no `timeout`, no `sleep`.
+- No async calls, so no sqlx, no transaction, and no `select!` between a
+  message and anything else but memory.
+- No memory shared with the others, so a `broadcast` channel in the router's
+  state, which most axum chats and `examples/orders` have, reaches nobody.
+
+So code written for `WebSocket` would build, open, and then not work. The ways
+on:
+1. **A socket as a stream (what fits best).** A handshake to an `http` process
+   with `stream_mb` is a request like any other, on an instance with others. A
+   101 begins its answer, and then the bytes go both ways, as bodies do now
+   (`body_read_async`, `answer_write_async`). hyper and tungstenite in the cell
+   do the rest. Timers, sqlx, `select!`, and `broadcast` on an instance all
+   work, and nothing of axum's is rewritten. The host changes in one place,
+   what a stream's route does with an upgrade, and has to leave a quiet socket
+   alone for over 30 s. An open socket keeps its instance in memory, it counts
+   towards `max_concurrent` (1,000 at most), and it never hibernates.
+2. **Sessions that can wait.** Timers and async calls for a session's cell. It
+   hibernates between messages, but not with a timer or a query open. Still no
+   shared memory, so `broadcast` has to become a topic. More to change in the
+   host than 1.
+3. **An object with `max_concurrent`** for each room. Its sockets share memory,
+   and it has timers. But the app has to choose an object for each socket, so
+   it's another way to write it, not axum's.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,
