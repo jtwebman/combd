@@ -294,6 +294,16 @@ pub async fn watched_by_hand(client: &Client, mut con: Con, out: &mut Out) -> Do
         out.got("watch", raw(&mut con, &["WATCH", &a, &b]).await);
     }
     out.got("unwatch", raw(&mut con, &["UNWATCH"]).await);
+    // One that waits as another task's EXEC ends the watching is watched.
+    out.got("watch", raw(&mut con, &["WATCH", &a]).await);
+    let (mut one, mut two, second) = (con.clone(), con.clone(), ["WATCH", &b]);
+    let mut p = pipe();
+    p.atomic().set(&a, "mine");
+    let (r, s) = futures_util::join!(p.query_async::<Option<(String,)>>(&mut one), raw(&mut two, &second));
+    out.got("exec", r);
+    out.got("and a watch", s);
+    AsyncCommands::set::<_, _, ()>(&mut other, &b, "theirs").await?;
+    out.got("exec", pipe().atomic().set(&b, "mine").query_async::<Option<(String,)>>(&mut con).await);
     // In one go, and on a clone.
     out.got("in a pipeline", pipe().cmd("WATCH").arg(&a).get(&a).query_async::<(String, String)>(&mut con).await);
     AsyncCommands::set::<_, _, ()>(&mut other, &a, "theirs").await?;
