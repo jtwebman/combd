@@ -894,7 +894,13 @@ pub fn serve<E: Engine>(eng: &E, wasm: &[u8], port: u16) {
 /// and its modules. `env`: as that environment of its manifest. Any mistake
 /// and nothing starts.
 pub fn serve_app<E: Engine>(eng: &E, dir: &std::path::Path, env: Option<&str>, port: u16) {
-    serve_apps_in(eng, &[("local".into(), dir.to_path_buf())], env, port)
+    serve_apps_in(eng, &[("local".into(), dir.to_path_buf())], env, false, port)
+}
+
+/// The same for `combd dev`, which only interprets: a module that's compiled
+/// in production runs too, and the log says how.
+pub fn dev_app(dir: &std::path::Path, env: Option<&str>, port: u16) {
+    serve_apps_in(&crate::interp::Interp { max_pages: 16384 }, &[("local".into(), dir.to_path_buf())], env, true, port)
 }
 
 /// Every app under `root`, laid out as `<org>/<app>/` (the org is the
@@ -911,11 +917,11 @@ pub fn serve_apps<E: Engine>(eng: &E, root: &std::path::Path, port: u16) {
             apps.push((org.file_name().unwrap().to_string_lossy().into_owned(), app));
         }
     }
-    serve_apps_in(eng, &apps, None, port)
+    serve_apps_in(eng, &apps, None, false, port)
 }
 
-fn serve_apps_in<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)], env: Option<&str>, port: u16) {
-    match load_apps_dirs(apps, env) {
+fn serve_apps_in<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)], env: Option<&str>, dev: bool, port: u16) {
+    match load_apps_dirs(apps, env, dev) {
         Ok((app, pg)) => {
             let cfg = Config { pg, ..Config::from_env() };
             let mut link = start_cells(eng, &cfg);
@@ -1407,18 +1413,23 @@ pub fn load_app<E: Engine>(eng: &E, dir: &std::path::Path) -> Result<(App, Optio
 /// Checked here, as the cells would (`cells::check`).
 #[cfg(test)]
 pub fn load_apps<E: Engine>(eng: &E, apps: &[(String, std::path::PathBuf)]) -> Result<(App, Option<crate::pg::PgCfg>), String> {
-    let (app, pg) = load_apps_dirs(apps, None)?;
+    let (app, pg) = load_apps_dirs(apps, None, false)?;
     crate::cells::check(eng, &crate::cells::Progs::new(), &app)?;
     Ok((app, pg))
 }
 
 /// ... unchecked: the cells check them (`cells::Link::check`).
-fn load_apps_dirs(apps: &[(String, std::path::PathBuf)], env: Option<&str>) -> Result<(App, Option<crate::pg::PgCfg>), String> {
+/// `dev`: every module interpreted, whatever it says (only for `dev_app`).
+pub(crate) fn load_apps_dirs(apps: &[(String, std::path::PathBuf)], env: Option<&str>, dev: bool) -> Result<(App, Option<crate::pg::PgCfg>), String> {
     let mut loaded = vec![];
     for (org, dir) in apps {
         let at = format!("{org}/{}", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let m = crate::manifest::load_env(dir, env).map_err(|e| format!("{at}: {e}"))?.ok_or(format!("{at}: no manifest (combd.toml, combd.yaml, or combd.json)"))?;
-        let r = m.resolve(&crate::manifest::load_dev(dir).map_err(|e| format!("{at}: {e}"))?).map_err(|e| format!("{at}: the dev environment:\n  {e}"))?;
+        let mut r = m.resolve(&crate::manifest::load_dev(dir).map_err(|e| format!("{at}: {e}"))?).map_err(|e| format!("{at}: the dev environment:\n  {e}"))?;
+        for (name, k) in r.modules.iter_mut().filter(|(_, k)| dev && **k == crate::engine::Kind::Compiled) {
+            println!("combd     modules/{name}.wasm runs interpreted here, and compiled when it's deployed");
+            *k = crate::engine::Kind::Interpreted;
+        }
         loaded.push((org.clone(), dir.clone(), m, r));
     }
     let list: Vec<crate::app::AppDir> = loaded.iter().map(|(org, dir, m, r)| crate::app::AppDir { org, dir, resolved: r, app: &m.app, domains: &m.domains }).collect();
@@ -2887,7 +2898,7 @@ impl Loop<'_> {
     fn stats_page(&self, c: &cells::Counts) -> String {
         let s = &self.sh.stats;
         let body = format!(
-            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cpu_waiting\":{},\"cpu_running\":{},\"cpu_jobs\":{},\"cells_restarts\":{}}}",
+            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cpu_waiting\":{},\"cpu_running\":{},\"cpu_jobs\":{},\"sources_down\":{},\"cells_restarts\":{}}}",
             c.objects_live,
             c.objects_opened,
             c.evictions + s.evictions.load(Relaxed),
@@ -2938,6 +2949,7 @@ impl Loop<'_> {
             c.cpu_waiting,
             c.cpu_running,
             c.cpu_jobs,
+            crate::source::DOWN.load(Relaxed),
             s.cells_restarts.load(Relaxed)
         );
         // Per process: the time its cells ran (us, host calls in) and their slices.
@@ -4086,8 +4098,10 @@ impl Loop<'_> {
             });
             if let (Some(hold), Some(p)) = (hold, self.app.object_proc(&name)) {
                 // (Dropped, with no pools, it says so.)
-                if let Some(pools) = &self.sh.pg {
-                    pools.hold(&self.app.pool_key(p, &self.sources[&name].cfg.pool), hold);
+                match (&self.sources[&name].cfg.pool, &self.sh.pg) {
+                    (Some(pool), Some(pools)) => pools.hold(&self.app.pool_key(p, pool), hold),
+                    (None, _) => crate::source::alone(hold),
+                    _ => {}
                 }
             }
             self.source_pump(&name);

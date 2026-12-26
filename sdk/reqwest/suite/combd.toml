@@ -14,7 +14,7 @@ routes = ["/*"]
 max_concurrent = 100
 fetch = [
     "127.0.0.0/8", "::1/128",
-    { host = "localhost:28474", ca = "$CA" }, "tls.localhost:28474",
+    { host = "localhost:19474", ca = "$CA" }, "tls.localhost:19474",
 ]
 
 [durable.object]

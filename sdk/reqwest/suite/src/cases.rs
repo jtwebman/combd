@@ -97,7 +97,7 @@ pub async fn sign_in(c: &Client, out: &mut Out) -> Done {
     out.echo("basic", c.get(at("echo")).basic_auth("ann", Some("pass")).send().await).await;
     out.echo("no password", c.get(at("echo")).basic_auth("ann", None::<&str>).send().await).await;
     out.echo("bearer", c.get(at("echo")).bearer_auth("t0ken").send().await).await;
-    out.echo("in the url", c.get("http://ann:p%40ss@127.0.0.1:28471/echo").send().await).await;
+    out.echo("in the url", c.get("http://ann:p%40ss@127.0.0.1:19471/echo").send().await).await;
     out.say("hidden", c.get(at("echo")).bearer_auth("t0ken"));
     Ok(())
 }
@@ -213,7 +213,7 @@ pub async fn timeouts(c: &Client, out: &mut Out) -> Done {
     let f = Client::builder().connect_timeout(ms(300)).build()?;
     out.got("to connect, and an answer has longer", f.get(at("wait/800")).send().await.map(|r| r.status()));
     let t = Instant::now();
-    out.got("to connect", f.get("https://127.0.0.1:28475/").send().await.map(|r| r.status()));
+    out.got("to connect", f.get("https://127.0.0.1:19475/").send().await.map(|r| r.status()));
     out.say("and no later", t.elapsed() < ms(2000));
     Ok(())
 }
@@ -439,7 +439,7 @@ pub async fn dropped(c: &Client, out: &mut Out) -> Done {
 pub async fn odd_headers(c: &Client, out: &mut Out) -> Done {
     let ask = |k: &'static str, v: &'static [u8]| c.post(at("echo")).header(k, HeaderValue::from_bytes(v).unwrap()).body("abc").send();
     out.echo("another host", ask("host", b"example.com").await).await;
-    out.echo("its host", ask("host", b"127.0.0.1:28471").await).await;
+    out.echo("its host", ask("host", b"127.0.0.1:19471").await).await;
     out.echo("te", ask("te", b"trailers").await).await;
     out.echo("connection", ask("connection", b"close").await).await;
     out.echo("not text", ask("x-raw", b"caf\xe9").await).await;

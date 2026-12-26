@@ -2880,7 +2880,7 @@ rm -r gce
 
 GKE is the same address and protocol, and isn't tried.
 
-### Google Pub/Sub as a source (design only, not built)
+### Google Pub/Sub as a source (piece 7; designed and built 2026-12-26)
 
 It fits the contract of a stream ([sources](docs/src/sources.md)): one reader
 in the fleet, a `SOURCE` request for each message, and an acknowledgment only
@@ -2890,58 +2890,128 @@ after a 2xx.
 [durable.orders]
 module = "combd:source"
 subscription = "projects/acme/subscriptions/orders"
-key = "$GOOGLE_KEY"              # a service account's key, or "host"
+key = "$GOOGLE_KEY"              # a service account's key, from [secrets]
 consumer = "worker"
 ```
 
 - **Pull, over REST**: [`pull`](https://docs.cloud.google.com/pubsub/docs/reference/rest/v1/projects.subscriptions/pull),
   `acknowledge`, and [`modifyAckDeadline`](https://docs.cloud.google.com/pubsub/docs/reference/rest/v1/projects.subscriptions/modifyAckDeadline).
-  It's HTTP and JSON, so it needs no gRPC and no new crate. `pull` waits on
-  Google's side while there's nothing. Google recommends its streaming pull,
-  which is gRPC, for the most messages at the lowest delay. One pull at a time
-  may be slower, and we'd measure it.
+  It's HTTP and JSON, so it needs no gRPC and no new crate. Google recommends
+  its streaming pull, which is gRPC, for the most messages at the lowest delay.
+  One pull at a time may be slower, and we haven't measured it.
 - **Not push.** An app can take [push](https://docs.cloud.google.com/pubsub/docs/push)
-  today, with a public route that checks Google's token. It needs no work in
-  combd, but anyone can call the route, and each app must check the token
-  right. The docs could have an example.
-- **It has no pool**, since there's no connection to share. The rest of
-  `source.rs` (the one reader, the limits, the calls) is used as it is, and a
-  third kind of reader goes beside Redis's and Postgres's.
-- **The key is the app's own**, a sealed secret. The node signs a request for a
-  token with it (RS256, which aws-lc-rs has). With `"host"`, the app reads with
-  the node's identity, so the node's owner must allow that for each app and
-  subscription.
+  with a public route that checks Google's token, and no work in combd.
+- **Settled:** the key is a service account's, as the app's secret, and no
+  `"host"` in 0.2.1. Messages with the same ordering key go one at a time and in
+  order. `attempts` is left out where Google doesn't count.
 
-**What can go wrong, each with a test to write:**
-- A message is acknowledged before the consumer is done. Only after a 2xx.
-- The consumer takes longer than the deadline (10 seconds by default, at most
-  10 minutes), and the message comes again while the first is at work. The
-  source moves the deadline to its call's limit before it calls, and again
-  while it waits. Google doesn't promise to hold to it, so a consumer must be
-  ready for a message twice. The docs say that for streams today.
-- The node dies, or the source moves. What it held comes again after the
-  deadline. A node that lost the source stops within a lease, and what it still
-  acknowledges was done, so that's no harm.
-- An acknowledgment is lost, and the message comes again. The consumer sees the
-  same `id`.
-- A message that always fails comes forever. Google counts tries only if the
-  subscription has a [dead-letter topic](https://docs.cloud.google.com/pubsub/docs/handling-failures).
-  Without one we don't know `attempts`.
-- Order. With an [ordering key](https://docs.cloud.google.com/pubsub/docs/ordering),
-  a message that comes again brings those after it. Calls at once would mix
-  them, so messages of one key go one at a time.
-- An empty answer is taken for "nothing left". Google says it isn't.
-- More is pulled than the consumer can take, and deadlines pass while messages
-  wait. It pulls only what it has free calls for.
-- An app names a subscription of another project with the node's identity.
-  Refused, unless the owner listed it for that app.
-- A bad key or a missing right looks like a quiet topic. It's an error in the
-  app's log, and in the stats.
+**What the design had wrong, or not at all:**
+- A pull waits at Google for as long as it likes, and can't be told how long.
+  With one request at a time, nothing could be acknowledged or held meanwhile.
+  So the pull waits on a request of its own, and the reader makes the others
+  beside it.
+- "Moves the deadline to its call's limit" doesn't work for a consumer with
+  `timeout_ms` over Google's 10 minutes, and keeps a dead node's messages away
+  for as long. A message is held for 30 seconds, again every 10, for as long as
+  it's here. That's done before the call is made, and if it fails, there's no
+  call.
+- When one of a key's messages fails, those that wait behind it must be given
+  back with it. Google sends them all again from the first that isn't done.
+- With exactly-once delivery, Google refuses a whole request for one
+  acknowledgment ID that isn't good any more. Then they're said one at a time.
+- "Refused, unless the owner listed it" was for `"host"`. An app's own key opens
+  what its owner at Google gave it, and nothing of the node's.
+- The key's file says where to ask for a token (`token_uri`), and the app writes
+  that file. It's never read.
+- A pull that's out when the source stops could take what's just been given
+  back. It's closed first.
 
-**To ask JT:** Which project, topic, and subscription for tests? Is a key as an
-app's secret enough for the first version, with `"host"` later? Should
-`attempts` be left out, or 1, where Google doesn't count? Are messages in the
-order of their key needed in the first version?
+**As built.** `combd/src/pubsub.rs`, and small changes in `source.rs`. Requests
+go through the fetcher (`fetch.rs`), with a list of Google's two hosts and
+nothing else, so DNS, the address check, and TLS are what an app's fetch has. The
+sources have a fetcher of their own: a pull that waits takes a place, and 256 of
+them would have used up what all apps on a node may fetch. Each of 19 safeguards was
+taken out in turn, and a test failed each time.
+
+**What can go wrong, and its test** (`combd/src/tests/pubsub.rs`, on a server
+that does what Google's pages say; `tests/sources.rs` for whole nodes):
+
+| What | Test |
+|---|---|
+| Acknowledged before the consumer is done | `a_message_is_acknowledged_once_its_done` |
+| The consumer takes longer than the deadline | `a_consumer_may_take_longer_than_the_deadline` |
+| Google gives a message again while it's at work | `one_that_comes_while_its_at_work_isnt_done_twice` |
+| The node dies, or the source moves | `what_a_dead_reader_held_comes_again`, `one_that_leaves_gives_back_what_it_hasnt_begun`, `a_source_outlives_its_node` |
+| An acknowledgment is lost, or refused | `an_acknowledgment_thats_lost_is_said_again`, `exactly_once_refuses_what_isnt_ours` |
+| `attempts` where Google doesn't count | `a_message_is_acknowledged_once_its_done`, `one_that_failed_comes_again` |
+| A key's messages out of order | `an_ordering_keys_messages_keep_their_order`, `a_batch_that_comes_again_keeps_its_order`, `a_batch_from_further_back_goes_first` |
+| An empty answer taken for "nothing left", or asked for without end | `an_empty_answer_is_only_that` |
+| More pulled than the consumer can take | `no_more_is_pulled_than_may_be_at_work` |
+| A bad key or a missing right looks like a quiet topic | `whats_wrong_is_said_and_no_secret_is`, `a_subscription_feeds_the_app` |
+| A token runs out | `a_token_that_ran_out_is_replaced` |
+| The node is led to another host | `it_goes_to_google_and_nowhere_else` |
+| A key or a token in a log or an error | `whats_wrong_is_said_and_no_secret_is` |
+| A key in `combd.toml`, or a subscription's name that's more than a name | `a_manifest_says_what_a_source_takes` |
+| Very large messages and answers | `big_ones` |
+
+**What only the real one can show.** Google's pages don't say how long a pull
+with nothing to give waits (we give up after 120 seconds), what becomes of a
+message that goes to a pull we've closed, or whether the good IDs count in a
+request that's refused for a bad one. A test asks, and prints what it saw
+(`googles_own_pubsub`, about 7 minutes). On a machine that's logged in to the
+project:
+
+```sh
+P=<project> SA=combd-test-pubsub@$P.iam.gserviceaccount.com
+N=$(gcloud projects describe $P --format='value(projectNumber)')
+gcloud iam service-accounts create combd-test-pubsub --project=$P
+for t in combd-test combd-test-ordered combd-test-once combd-test-dead combd-test-lost combd-test-closed; do
+  gcloud pubsub topics create $t --project=$P; done
+gcloud pubsub subscriptions create combd-test --topic=combd-test --ack-deadline=10 --project=$P
+gcloud pubsub subscriptions create combd-test-ordered --topic=combd-test-ordered --ack-deadline=10 \
+  --enable-message-ordering --project=$P
+gcloud pubsub subscriptions create combd-test-once --topic=combd-test-once --ack-deadline=10 \
+  --enable-exactly-once-delivery --project=$P
+gcloud pubsub subscriptions create combd-test-dead --topic=combd-test-dead --ack-deadline=10 \
+  --dead-letter-topic=combd-test-lost --max-delivery-attempts=5 --project=$P
+gcloud pubsub subscriptions create combd-test-closed --topic=combd-test-closed --project=$P
+
+# The reader may read four of them, and publish to their topics. Not the fifth.
+for t in combd-test combd-test-ordered combd-test-once combd-test-dead; do
+  gcloud pubsub subscriptions add-iam-policy-binding $t --project=$P \
+    --member=serviceAccount:$SA --role=roles/pubsub.subscriber
+  gcloud pubsub topics add-iam-policy-binding $t --project=$P \
+    --member=serviceAccount:$SA --role=roles/pubsub.publisher; done
+# Google counts tries only if its own account may use the dead-letter topic.
+G=serviceAccount:service-$N@gcp-sa-pubsub.iam.gserviceaccount.com
+gcloud pubsub topics add-iam-policy-binding combd-test-lost --project=$P --member=$G --role=roles/pubsub.publisher
+gcloud pubsub subscriptions add-iam-policy-binding combd-test-dead --project=$P --member=$G --role=roles/pubsub.subscriber
+umask 077; K=$(mktemp -d)/combd-test-key.json
+gcloud iam service-accounts keys create $K --iam-account=$SA --project=$P
+
+# 1. From here on, only that key. In combd/, after two minutes (roles take a while):
+COMBD_PUBSUB_PROJECT=$P COMBD_PUBSUB_KEY=$K \
+  cargo test --release --bin combd -- --ignored googles_own_pubsub --nocapture
+
+# 2. A real binary, whole: examples/sales, with "projects/$P/subscriptions/combd-test"
+#    in its combd.toml (don't commit that).
+(umask 077; printf "[secrets]\ngoogle-key = '''\n%s\n'''\n" "$(cat $K)" > ../examples/sales/combd.dev.toml)
+cargo build --release && (cd ../examples/sales && ../../combd/target/release/combd dev) &
+gcloud pubsub topics publish combd-test --message='{"customer": "ann", "cents": 1200}' --project=$P
+curl http://sales.localhost:8080/api/customers/ann     # {"cents":1200,"sales":1}
+
+# Afterwards
+kill %1; rm -r "$(dirname $K)" ../examples/sales/combd.dev.toml; git checkout ../examples/sales/combd.toml
+for t in combd-test combd-test-ordered combd-test-once combd-test-dead combd-test-closed; do
+  gcloud pubsub subscriptions delete $t --project=$P; done
+for t in combd-test combd-test-ordered combd-test-once combd-test-dead combd-test-lost combd-test-closed; do
+  gcloud pubsub topics delete $t --project=$P; done
+gcloud iam service-accounts delete $SA --project=$P   # and its keys with it
+```
+
+An organization may forbid keys for service accounts
+(`iam.disableServiceAccountKeyCreation`). Then the first version can't be
+tried there, and `"host"` matters sooner.
 
 ## Name and shipping
 

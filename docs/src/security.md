@@ -73,6 +73,9 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
   to another origin.
 - Requests, bytes, and time are capped per app and per node
   ([Limits](fetch.md#limits)).
+- A [Google Pub/Sub source](sources.md#google-pubsub) sends its key's token to
+  Google's two addresses only, over HTTPS, and follows no redirect. The app
+  can't name another address, in its manifest or in the key's file.
 
 ## Admin tokens
 

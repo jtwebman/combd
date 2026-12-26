@@ -202,7 +202,7 @@ async fn worker(req: Request<'_>) -> Response {
         // in its fields how long to take, and how often to fail.
         ("SOURCE", _) => {
             let v = req.json();
-            let n = |k: &str| v["fields"][k].as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+            let n = |k: &str| v["fields"][k].as_str().or(v["attributes"][k].as_str()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
             task::sleep(n("slow")).await;
             task::call(&json!({ "to": "object", "id": v["source"], "method": "POST", "path": format!("/count?as={}", heard(&v)) })).await;
             Response::text(if v["attempts"].as_u64() <= Some(n("fail")) && n("fail") > 0 { 500 } else { 200 }, "")
@@ -258,6 +258,8 @@ fn heard(v: &Value) -> String {
         (Value::Bool(true), ..) => "missed".into(),
         (_, Value::Bool(true), ..) => format!("too_big:{}", v["attempts"]),
         (.., Value::String(k), _) => k.clone(),
+        // (A subscription's, from Google.)
+        (.., Value::String(m)) if v["channel"].is_null() => m.clone(),
         (.., Value::String(m)) => format!("{}:{m}{}", v["channel"].as_str().unwrap(), v["pattern"].as_str().unwrap_or("")),
         _ => "bytes".into(),
     }

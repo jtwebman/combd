@@ -1006,7 +1006,7 @@ fn main_with(args: &[&str]) {
             });
             done(dev::build(dir));
             println!("serving {} on http://127.0.0.1:{port}", dir.display());
-            http::serve_app(&interp::Interp { max_pages: 16384 }, dir, env, port);
+            http::dev_app(dir, env, port);
         }
         ["all"] => {
             for test in ["compute", "startup", "crash", "density", "fairness"] {
@@ -2129,6 +2129,9 @@ mod tests {
         std::fs::copy(GUEST, app.0.join("modules/classic.wasm")).unwrap();
         let e = http::load_app(&interp::Interp { max_pages: 16384 }, &app.0).err().expect("refused");
         assert!(e.contains("interpreted only"), "{e}");
+        // `combd dev` alone runs it so.
+        let kinds = |dev| http::load_apps_dirs(&[("local".into(), app.0.clone())], None, dev).unwrap_or_else(|e| panic!("{e}")).0.progs.iter().map(|p| p.kind).collect::<Vec<_>>();
+        assert_eq!((kinds(true), kinds(false)), (vec![Some(engine::Kind::Interpreted)], vec![Some(engine::Kind::Compiled)]));
     }
 
     /// Both engines on a node: the same module, compiled for one process and
@@ -2664,7 +2667,8 @@ mod tests {
     /// test client's local port. They come from blocks of a hundred, and a
     /// test binary holds the first port of each of its blocks for as long as
     /// it runs: so two at once (a push's check, and someone's tests) never
-    /// share one.
+    /// share one. From 20000 to 31999: the suites in `sdk` take theirs from
+    /// 10000 to 19999.
     pub(crate) fn free_ports(n: usize) -> Vec<u16> {
         const BLOCK: u16 = 100;
         static MINE: std::sync::Mutex<(u16, Vec<std::net::TcpListener>)> = std::sync::Mutex::new((0, vec![]));

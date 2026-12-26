@@ -11,8 +11,8 @@ POOL_MAX = { type = "int", min = 1, default = 8 }
 [secrets]
 PG_URL = { secret = "pg-url", type = "url" }
 
-# Interpreted, so `combd dev` runs it. On a fleet, `engine = "compiled"`
-# (a deploy then waits for its build).
+# On a fleet with builders, `engine = "compiled"` (a deploy then waits for
+# its build).
 [modules.x]
 engine = "interpreted"
 

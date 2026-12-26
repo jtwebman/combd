@@ -5,12 +5,15 @@
 //! {"source": "orders", "id": "1766560000000-0", "attempts": 1, "fields": {"sku": "a1"}}
 //! {"source": "news", "channel": "eu", "message": "hello"}
 //! {"source": "news", "missed": true}
+//! {"source": "sales", "id": "1206", "message": "{...}", "attributes": {"to": "eu"}, "ordering_key": "ann", "published": "2026-12-26T10:00:00Z"}
 //! ```
 //!
 //! - **A Redis Stream** can send a message again: it's acknowledged only once
 //!   the consumer answered 2xx. One that isn't comes again, here or on
 //!   another node, `GRACE` after its call's time ran out: Redis has the list
 //!   (`XPENDING`), and nothing of it is kept here.
+//! - **A Google Pub/Sub subscription** can too, and it's the same there: what
+//!   isn't acknowledged comes again (`pubsub.rs`).
 //! - **Channels** (Redis `SUBSCRIBE`, Postgres `LISTEN`) can't. A message
 //!   gets one call at most, and after any gap the consumer is told it may
 //!   have missed some (`missed`). A new connection is a gap, the first one
@@ -23,8 +26,8 @@
 //! that node read for one lease more (`WsOut::Source`). So a node that lost
 //! the object stops within a lease of its last proof, whatever it can reach.
 //!
-//! **The connection** is a member of the pool (`pg::Pools::hold`), on its own
-//! thread, which reads into a `Feed`. The object's event loop takes from that
+//! **The connection** is a member of the pool (`pg::Pools::hold`; Pub/Sub has
+//! none, only requests), on its own thread, which reads into a `Feed`. The object's event loop takes from that
 //! and makes the calls (`Loop::source_pump`): so a slow broker holds up a
 //! thread of its own, and a slow consumer holds up the reader.
 
@@ -35,7 +38,7 @@ use crate::pg::{Link, PgLink};
 use crate::redis::{Conn, Val};
 use serde_json::{json, Map, Value as Json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -62,18 +65,25 @@ const MISSED_EVERY: Duration = Duration::from_secs(1);
 /// Connected this long, it's well again.
 const WELL: Duration = Duration::from_secs(30);
 
+#[path = "pubsub.rs"]
+mod pubsub;
+#[cfg(test)]
+pub use pubsub::tests as google;
+
 /// Which of these go together, and that what they name is there, is the
 /// manifest's to check (`manifest::from_tree`).
 pub const KIND: Kind = Kind {
     name: "combd:source",
     settings: r#"
-        pool = { type = "string" }
+        "pool?" = { type = "string" }
         consumer = { type = "string" }
         "id?" = { type = "string", min = 1, max = 256, pattern = "^[^/]*$" }
         "channels?" = { type = "list" }
         "patterns?" = { type = "list" }
         "stream?" = { type = "string", min = 1, max = 1024 }
         "group?" = { type = "string", min = 1, max = 256 }
+        "subscription?" = { type = "string", max = 400, pattern = "^projects/[a-z0-9.:-]+/subscriptions/[A-Za-z][A-Za-z0-9._~+-]+$" }
+        "key?" = { type = "string", min = 1 }
         max_concurrency = { type = "int", min = 1, max = 250, default = 10 }
     "#,
     config: |_, _, _| Ok((vec![], 0)),
@@ -93,7 +103,8 @@ fn run(st: &mut HostState, _: &[u8], ask: &Ask) -> Result<Vec<u8>, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cfg {
     pub name: String,
-    pub pool: String,
+    /// Whose connection it has. Google's is none of the app's pools.
+    pub pool: Option<String>,
     consumer: String,
     /// Which object, if the consumer is a durable one.
     id: Option<String>,
@@ -108,6 +119,7 @@ pub struct Cfg {
 enum Take {
     Channels { exact: Vec<String>, patterns: Vec<String> },
     Stream { key: String, group: String },
+    Google(pubsub::Sub),
 }
 
 /// Source `name` of these processes, resolved.
@@ -117,11 +129,16 @@ pub fn cfg(name: &str, all: &BTreeMap<String, Process>) -> Result<Cfg, String> {
     let list = |k: &str| -> Vec<String> { p.get(k).and_then(Json::as_array).into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect() };
     let consumer = s("consumer").ok_or("no consumer")?;
     let timeout = all.get(&consumer).and_then(|c| c.settings.get("timeout_ms")).and_then(Json::as_u64).ok_or("no such consumer")?;
-    let take = match s("stream") {
-        Some(key) => Take::Stream { key, group: s("group").unwrap_or(name.into()) },
-        None => Take::Channels { exact: list("channels"), patterns: list("patterns") },
+    let take = match (s("stream"), s("subscription")) {
+        (Some(key), _) => Take::Stream { key, group: s("group").unwrap_or(name.into()) },
+        (_, Some(sub)) => Take::Google(pubsub::Sub { name: sub, key: s("key").ok_or("no key")? }),
+        _ => Take::Channels { exact: list("channels"), patterns: list("patterns") },
     };
-    Ok(Cfg { name: name.into(), pool: s("pool").ok_or("no pool")?, consumer, id: s("id"), take, at_once: p["max_concurrency"].as_u64().unwrap_or(1) as usize, timeout: Duration::from_millis(timeout) })
+    let pool = s("pool");
+    if pool.is_none() && !matches!(take, Take::Google(_)) {
+        return Err("no pool".into());
+    }
+    Ok(Cfg { name: name.into(), pool, consumer, id: s("id"), take, at_once: p["max_concurrency"].as_u64().unwrap_or(1) as usize, timeout: Duration::from_millis(timeout) })
 }
 
 impl Cfg {
@@ -158,12 +175,15 @@ pub struct Feed {
 struct Item {
     /// A stream's: what to acknowledge.
     entry: Option<String>,
+    /// Of those with the same one, one is at work at a time.
+    key: Option<String>,
     call: Vec<u8>,
 }
 
 /// A call at work.
 struct Out {
     entry: Option<String>,
+    key: Option<String>,
     bytes: usize,
 }
 
@@ -183,6 +203,12 @@ struct St {
     bytes: usize,
     /// Answered 2xx, to be acknowledged.
     acks: Vec<String>,
+    /// Google's: not done, and not waiting here any more.
+    lost: Vec<String>,
+    /// Why its reader, which goes on, gets nothing now.
+    trouble: Option<String>,
+    /// There's something for the reader to look at (`doze`).
+    poked: bool,
     /// The consumer is still to hear that it may have missed some, not
     /// before `missed_at`.
     missed: bool,
@@ -192,6 +218,16 @@ struct St {
     paused: Instant,
     /// The loop knows there's something to take.
     told: bool,
+}
+
+/// What Google's reader does next.
+struct Holding {
+    acks: Vec<String>,
+    lost: Vec<String>,
+    /// It may take more in.
+    may: bool,
+    over: bool,
+    out: usize,
 }
 
 /// What the reader of a stream does next.
@@ -205,7 +241,7 @@ struct Turn {
 impl Feed {
     fn new(cfg: Arc<Cfg>, until: Instant, tell: Box<dyn Fn() + Send + Sync>) -> Feed {
         let now = Instant::now();
-        let st = St { until, stop: false, up: None, over: false, why: None, waiting: VecDeque::new(), out: HashMap::new(), next: 0, bytes: 0, acks: vec![], missed: false, missed_at: now, fails: 0, paused: now, told: false };
+        let st = St { until, stop: false, up: None, over: false, why: None, waiting: VecDeque::new(), out: HashMap::new(), next: 0, bytes: 0, acks: vec![], lost: vec![], trouble: None, poked: false, missed: false, missed_at: now, fails: 0, paused: now, told: false };
         Feed { cfg, st: Mutex::new(st), news: Condvar::new(), tell }
     }
 
@@ -218,9 +254,17 @@ impl Feed {
     fn stop(&self) {
         let mut st = self.st();
         st.stop = true;
-        st.bytes = st.out.values().map(|o| o.bytes).sum();
-        st.waiting.clear();
+        self.empty(&mut st);
+        st.poked = true;
         self.news.notify_all();
+    }
+
+    fn empty(&self, st: &mut St) {
+        st.bytes = st.out.values().map(|o| o.bytes).sum();
+        let left = st.waiting.drain(..).filter_map(|i| i.entry);
+        if matches!(self.cfg.take, Take::Google(_)) {
+            st.lost.extend(left);
+        }
     }
 
     /// The loop's: the next call to make, and what to say its answer is to.
@@ -234,10 +278,12 @@ impl Feed {
         // the better, and what waits is newer than what it finds, or in it.
         let (out, call) = if st.missed && now >= st.missed_at {
             (st.missed, st.missed_at) = (false, now + MISSED_EVERY);
-            (Out { entry: None, bytes: 0 }, self.cfg.call(json!({ "missed": true }))?)
+            (Out { entry: None, key: None, bytes: 0 }, self.cfg.call(json!({ "missed": true }))?)
         } else {
-            let i = st.waiting.pop_front()?;
-            (Out { entry: i.entry, bytes: i.call.len() }, i.call)
+            let free = |i: &Item| i.key.is_none() || !st.out.values().any(|o| o.key == i.key);
+            let at = st.waiting.iter().position(free)?;
+            let i = st.waiting.remove(at)?;
+            (Out { entry: i.entry, key: i.key, bytes: i.call.len() }, i.call)
         };
         st.next += 1;
         let token = st.next;
@@ -256,12 +302,21 @@ impl Feed {
         } else {
             // A channel's is gone, and so is a `missed` nobody took.
             st.missed |= out.entry.is_none();
+            if let (Some(id), Take::Google(_)) = (out.entry, &self.cfg.take) {
+                st.lost.push(id);
+                // They come again after it, in order.
+                if out.key.is_some() {
+                    let behind = st.unwait("", out.key.as_deref());
+                    st.lost.extend(behind);
+                }
+            }
             // (Several that fail together are one failure.)
             if now >= st.paused {
                 st.paused = now + pause(st.fails);
                 st.fails += 1;
             }
         }
+        st.poked = true;
         self.news.notify_all();
         if st.missed || !st.waiting.is_empty() {
             self.tell(st);
@@ -270,7 +325,27 @@ impl Feed {
 
     /// The reader's: connected.
     fn up(&self) {
-        self.st().up = Some(Instant::now());
+        self.st().up.get_or_insert_with(Instant::now);
+    }
+
+    /// The reader's: it isn't, and tries again by itself.
+    fn trouble(&self, why: String) {
+        let mut st = self.st();
+        (st.up, st.trouble) = (None, Some(why));
+    }
+
+    fn poke(&self) {
+        self.st().poked = true;
+        self.news.notify_all();
+    }
+
+    /// The reader's: wait until there may be something to do.
+    fn doze(&self, most: Duration) {
+        let mut st = self.st();
+        if !st.poked {
+            st = self.news.wait_timeout(st, most).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        st.poked = false;
     }
 
     /// The reader's: may it go on?
@@ -302,7 +377,7 @@ impl Feed {
         match call {
             Some(call) if st.waiting.len() < MAX_WAITING && st.bytes + call.len() <= MAX_BYTES => {
                 st.bytes += call.len();
-                st.waiting.push_back(Item { entry: None, call });
+                st.waiting.push_back(Item { entry: None, key: None, call });
             }
             _ => st.missed = true,
         }
@@ -316,8 +391,32 @@ impl Feed {
         let Some(call) = fields.or_else(|| self.cfg.call(json!({ "id": e.id, "attempts": attempts, "too_big": true }))) else { return };
         let mut st = self.st();
         st.bytes += call.len();
-        st.waiting.push_back(Item { entry: Some(e.id), call });
+        st.waiting.push_back(Item { entry: Some(e.id), key: None, call });
         self.tell(st);
+    }
+
+    /// One of Google's: the first of these that isn't too big.
+    fn push_held(&self, id: String, key: Option<String>, bodies: [Json; 3]) {
+        let Some(call) = bodies.into_iter().find_map(|b| self.cfg.call(b)) else { return };
+        let mut st = self.st();
+        st.bytes += call.len();
+        st.waiting.push_back(Item { entry: Some(id), key, call });
+        self.tell(st);
+    }
+
+    /// `St::unwait`, for the reader.
+    fn unwait(&self, id: &str, key: Option<&str>) -> Vec<String> {
+        self.st().unwait(id, key)
+    }
+
+    /// Google's reader: what came of what it holds.
+    fn held(&self, let_go: &AtomicBool) -> Holding {
+        let over = !self.goes_on(let_go);
+        let mut st = self.st();
+        if over {
+            self.empty(&mut st);
+        }
+        Holding { acks: std::mem::take(&mut st.acks), lost: std::mem::take(&mut st.lost), may: Instant::now() >= st.paused && st.bytes < MAX_BYTES, over, out: st.out.len() }
     }
 
     /// Is that entry waiting or at work here? (Kept waiting by a consumer
@@ -356,7 +455,43 @@ impl Drop for Reader {
     }
 }
 
+impl St {
+    /// `id` waits no more, nor does what has this key: which those were.
+    fn unwait(&mut self, id: &str, key: Option<&str>) -> Vec<String> {
+        let mut gone = vec![];
+        let mut bytes = 0;
+        self.waiting.retain_mut(|i| {
+            let goes = i.entry.as_deref() == Some(id) || key.is_some() && i.key.as_deref() == key;
+            if goes {
+                bytes += i.call.len();
+                gone.extend(i.entry.take());
+            }
+            !goes
+        });
+        self.bytes -= bytes;
+        gone
+    }
+}
+
 // ---- One loop's sources ----
+
+/// Sources that should read here and can't, for the stats.
+pub static DOWN: AtomicU64 = AtomicU64::new(0);
+
+struct Down;
+
+impl Down {
+    fn new() -> Down {
+        DOWN.fetch_add(1, Relaxed);
+        Down
+    }
+}
+
+impl Drop for Down {
+    fn drop(&mut self) {
+        DOWN.fetch_sub(1, Relaxed);
+    }
+}
 
 /// A source whose object this loop would run, on any node.
 pub struct Source {
@@ -371,12 +506,13 @@ pub struct Source {
     at: Instant,
     /// What it last logged.
     said: String,
+    down: Option<Down>,
 }
 
 impl Source {
     pub fn new(cfg: Arc<Cfg>) -> Source {
         let now = Instant::now();
-        Source { cfg, beat: now, until: now, feed: None, fails: 0, at: now, said: String::new() }
+        Source { cfg, beat: now, until: now, feed: None, fails: 0, at: now, said: String::new(), down: None }
     }
 
     /// The object ran here: this node may read until then.
@@ -390,9 +526,17 @@ impl Source {
     /// The object is elsewhere, or no more.
     pub fn stop(&mut self) {
         self.until = Instant::now();
+        self.down = None;
         if let Some(f) = &self.feed {
             f.stop();
         }
+    }
+
+    /// It can't read, and why.
+    fn failed(&mut self, name: &str, why: &str) {
+        self.say(name, why);
+        self.fails += 1;
+        self.down.get_or_insert_with(Down::new);
     }
 
     pub fn feed(&self) -> Option<Arc<Feed>> {
@@ -411,11 +555,19 @@ impl Source {
 
     /// If it's time to connect: what a pool's member is to run.
     pub fn start(&mut self, name: &str, now: Instant, tell: impl FnOnce() -> Box<dyn Fn() + Send + Sync>) -> Option<crate::pg::Hold> {
+        if now >= self.until {
+            self.down = None;
+        }
         if let Some(f) = self.feed.clone() {
             let mut st = f.st();
+            if let Some(why) = st.trouble.take().filter(|_| !st.over && now < self.until) {
+                drop(st);
+                self.failed(name, &why);
+                return None;
+            }
             if self.fails > 0 && !st.over && st.up.is_some_and(|t| now >= t + WELL) {
                 eprintln!("source {name}: connected again");
-                (self.fails, self.said) = (0, String::new());
+                (self.fails, self.said, self.down) = (0, String::new(), None);
             }
             if !st.over {
                 return None;
@@ -424,9 +576,8 @@ impl Source {
                 Some(Ok(())) => self.at = now + WAIT / 2,
                 Some(Err(why)) => {
                     drop(st);
-                    self.say(name, &why);
                     self.at = now + backoff(self.fails);
-                    self.fails += 1;
+                    self.failed(name, &why);
                 }
                 None => {}
             }
@@ -437,17 +588,28 @@ impl Source {
         let feed = Arc::new(Feed::new(self.cfg.clone(), self.until, tell()));
         self.feed = Some(feed.clone());
         let reader = Reader(feed);
+        let me = name.to_string();
         Some(Box::new(move |link, let_go| {
             let feed = &reader.0;
+            if let Take::Google(sub) = &feed.cfg.take {
+                return feed.end(pubsub::read(feed, &me, sub, let_go));
+            }
             let r = link.and_then(|link| match (link, &feed.cfg.take) {
                 (Link::Redis(c), Take::Stream { key, group }) => stream(feed, c, key, group, let_go),
                 (Link::Redis(c), Take::Channels { exact, patterns }) => subscribe(feed, c, exact, patterns, let_go),
                 (Link::Pg(p), Take::Channels { exact, .. }) => listen(feed, p, exact, let_go),
                 (Link::Pg(_), Take::Stream { .. }) => Err("Postgres has no streams".into()),
+                (_, Take::Google(_)) => unreachable!("above"),
             });
             feed.end(r);
         }))
     }
+}
+
+/// Run one that has no pool, on a thread of its own. (With none to be had,
+/// it's dropped, and says so.)
+pub fn alone(hold: crate::pg::Hold) {
+    let _ = std::thread::Builder::new().name("source".into()).stack_size(512 << 10).spawn(move || hold(Err(String::new()), &AtomicBool::new(false)));
 }
 
 // ---- The readers, each on its connection's thread ----

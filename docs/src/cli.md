@@ -66,7 +66,8 @@ target, the command says how to add it.
 
 ### `combd dev [dir] [port]`
 
-Builds the app, then serves it interpreted on `port`, default 8080. Data
+Builds the app, then serves it interpreted on `port`, default 8080. That goes
+for a module with `engine = "compiled"` too, and the log says so. Data
 goes in `./data`, or `COMBD_DATA`. Vars and secrets come from
 `combd.dev.toml`. It doesn't rebuild on its own. With `--env staging`, it
 runs the app as that [environment](apps.md#environments), on its domains and

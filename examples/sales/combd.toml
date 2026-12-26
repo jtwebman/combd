@@ -1,0 +1,29 @@
+# Sales, from Google Pub/Sub: what each customer has spent.
+[app]
+name = "sales"
+# Locally, browsers (and curl) send sales.localhost to 127.0.0.1.
+domains = ["sales.localhost"]
+
+# The key of a Google service account that may read the subscription: the
+# whole JSON file, as Google gives it.
+[secrets]
+GOOGLE_KEY = "google-key"
+
+[modules.sales]
+engine = "interpreted"
+
+# Brings each message to `web`, as a SOURCE request.
+[durable.sold]
+module = "combd:source"
+subscription = "projects/acme/subscriptions/sales"
+key = "$GOOGLE_KEY"
+consumer = "web"
+
+[http.web]
+module = "sales"
+routes = ["/api/*"]
+
+# One object per customer: each sale, once, and what they come to.
+[durable.customer]
+module = "sales"
+callers = ["web"]

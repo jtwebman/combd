@@ -296,6 +296,83 @@ fn a_deploy_changes_and_stops_it() {
     r.ask(&["DEL", &key]);
 }
 
+const SALES: &str = "[http.worker]\nmodule = \"guest\"\nroutes = [\"/hits\"]\ncallers = [\"object\"]\nmax_concurrent = 100\n[durable.object]\nmodule = \"guest\"\nroutes = [\"/o/:id/*\"]\ncallers = [\"worker\"]\n";
+
+/// Google Pub/Sub, whole: from a subscription to the app's own process, with
+/// its key as a secret. A bad key is that source's trouble alone. A deploy in
+/// the middle of a message, and one that takes the source away.
+#[test]
+fn a_subscription_feeds_the_app() {
+    let g = crate::source::google::Google::new();
+    g.counts(10);
+    let d = store::tempdir::Dir::new();
+    guest(&d.0);
+    let secrets = |good: &str| std::fs::write(d.0.join("combd.dev.toml"), format!("[secrets]\ngood = {good:?}\nbad = \"nobody's\"\n")).unwrap();
+    let version = |names: &[(&str, &str)]| {
+        let all: String = names.iter().map(|(s, key)| format!("[durable.{s}]\nmodule = \"combd:source\"\nsubscription = \"{}\"\nkey = \"${key}\"\nconsumer = \"worker\"\n", g.sub)).collect();
+        std::fs::write(d.0.join("combd.toml"), format!("[app]\nname = \"sdk\"\n[secrets]\nGOOD = \"good\"\nBAD = \"bad\"\n{SALES}{all}")).unwrap();
+    };
+    secrets(&g.key);
+    version(&[("feed", "GOOD"), ("never", "BAD")]);
+    let a = g.publish(b"a", json!({}), "");
+    let eng = interp::Interp { max_pages: 16384 };
+    let (app, pg) = http::load_app(&eng, &d.0).unwrap_or_else(|e| panic!("{e}"));
+    let live = Arc::new(http::Live::new(app));
+    let data = store::tempdir::Dir::new();
+    let (port, l) = (free_ports(1)[0], live.clone());
+    let c = http::Config { pg, ..cfg(&data.0, 2) };
+    std::thread::spawn(move || http::serve_live(&interp::Interp { max_pages: 16384 }, &l, port, c));
+    assert!(eventually(20_000, || g.done() == [a.clone()]), "{:?}", g.done());
+    assert_eq!(heard(port, "feed", "a"), 1);
+    assert!(eventually(10_000, || stat(port, "sources_down") >= 1), "the bad key isn't in the stats");
+    assert_eq!(http(port, "GET", "/hits", "").0, 200);
+    // One that fails twice comes three times.
+    g.publish(b"b", json!({ "fail": "2" }), "");
+    assert!(eventually(20_000, || g.done().len() == 2), "{}", kv(port, "feed"));
+    assert_eq!(heard(port, "feed", "b"), 3);
+    // A new version while one is at work: that's done once.
+    g.publish(b"c", json!({ "slow": "3000" }), "");
+    assert!(eventually(10_000, || g.st().all[2].tries == 1));
+    version(&[("feed", "GOOD")]);
+    http::deploy_dir(&eng, &live, "local", &d.0).unwrap_or_else(|e| panic!("{e}"));
+    g.publish(b"d", json!({}), "");
+    assert!(eventually(20_000, || g.done().len() == 4), "{}", kv(port, "feed"));
+    assert_eq!((heard(port, "feed", "c"), heard(port, "feed", "d"), heard(port, "never", "a")), (1, 1, 0));
+    version(&[]);
+    http::deploy_dir(&eng, &live, "local", &d.0).unwrap_or_else(|e| panic!("{e}"));
+    std::thread::sleep(Duration::from_secs(2));
+    g.publish(b"e", json!({}), "");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!((g.done().len(), g.st().all[4].tries), (4, 0), "it's gone");
+}
+
+/// `examples/sales`: a message that comes twice is one sale, and one that
+/// isn't a sale is left out.
+#[test]
+fn the_sales_example_counts_each_once() {
+    let g = crate::source::google::Google::new();
+    g.counts(10);
+    let (from, d) = (concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/sales"), store::tempdir::Dir::new());
+    let toml = std::fs::read_to_string(format!("{from}/combd.toml")).unwrap();
+    assert!(toml.contains("projects/acme/subscriptions/sales"));
+    std::fs::write(d.0.join("combd.toml"), toml.replace("domains = [\"sales.localhost\"]", "").replace("projects/acme/subscriptions/sales", &g.sub)).unwrap();
+    std::fs::write(d.0.join("combd.dev.toml"), format!("[secrets]\ngoogle-key = {:?}\n", g.key)).unwrap();
+    std::fs::create_dir(d.0.join("modules")).unwrap();
+    std::fs::copy(format!("{from}/target/wasm32-unknown-unknown/release/sales.wasm"), manifest::module_path(&d.0, "sales")).expect("build examples/sales first");
+    let eng = interp::Interp { max_pages: 16384 };
+    let (a, pg) = http::load_app(&eng, &d.0).unwrap_or_else(|e| panic!("{e}"));
+    let data = store::tempdir::Dir::new();
+    let (port, _, _) = server_app(eng, http::Config { pg, ..cfg(&data.0, 1) }, move |_| a);
+    for m in ["{\"customer\": \"ann\", \"cents\": 1200}", "not a sale", "{\"customer\": \"ann\", \"cents\": 300}"] {
+        g.publish(m.as_bytes(), json!({}), "");
+    }
+    assert!(eventually(20_000, || g.done().len() == 3), "{:?}", g.done());
+    // The first comes again, as if Google had lost its acknowledgment.
+    g.st().all[0].done = false;
+    assert!(eventually(20_000, || g.st().all[0].tries == 2 && g.done().len() == 3));
+    assert_eq!(super::sdk::get(port, "/api/customers/ann"), (200, json!({ "sales": 2, "cents": 1500 })));
+}
+
 /// Two nodes, one reader. Its node goes with a message in hand: the other
 /// takes over within a lease or so, that message is done there, none is
 /// lost, and the channel's consumer hears that some may be.
@@ -309,7 +386,10 @@ fn a_source_outlives_its_node() {
     let dir = store::tempdir::Dir::new();
     guest(&dir.0);
     let source = |s: &str, what: &str| format!("[durable.{s}]\nmodule = \"combd:source\"\npool = \"cache\"\n{what}\nconsumer = \"worker\"\n");
-    let toml = [APP.replace("callers = [\"object\"]", "callers = [\"object\"]\ntimeout_ms = 3000"), format!("[pool.cache]\nmodule = \"combd:redis\"\nurl = \"{}\"\n", r.1), source("feed", &format!("stream = \"{key}\"")), source("chat", &format!("channels = [\"{ch}\"]"))].concat();
+    let g = crate::source::google::Google::new();
+    std::fs::write(dir.0.join("combd.dev.toml"), format!("[secrets]\ngoogle = {:?}\n", g.key)).unwrap();
+    let sales = format!("[durable.sales]\nmodule = \"combd:source\"\nsubscription = \"{}\"\nkey = \"$GOOGLE\"\nconsumer = \"worker\"\n[secrets]\nGOOGLE = \"google\"\n", g.sub);
+    let toml = [APP.replace("callers = [\"object\"]", "callers = [\"object\"]\ntimeout_ms = 3000"), sales, format!("[pool.cache]\nmodule = \"combd:redis\"\nurl = \"{}\"\n", r.1), source("feed", &format!("stream = \"{key}\"")), source("chat", &format!("channels = [\"{ch}\"]"))].concat();
     std::fs::write(dir.0.join("combd.toml"), toml).unwrap();
     wire::make_certs(&dir.0.join("certs"), 2).unwrap();
     let bucket = ready_bucket(&base);
@@ -331,6 +411,11 @@ fn a_source_outlives_its_node() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(eventually(20_000, || kv(b, "feed").as_array().is_some_and(|a| a.len() == 20)), "{}", kv(b, "feed"));
+    (0..20).for_each(|i| drop(g.publish(format!("m{i:02}").as_bytes(), json!({}), "")));
+    assert!(eventually(20_000, || g.done().len() == 20), "{}", kv(b, "sales"));
+    assert!(kv(b, "sales").as_array().unwrap().iter().all(|m| m[1] == 1), "{}", kv(b, "sales"));
+    g.publish(b"n00", json!({ "slow": "2000" }), "");
+    assert!(eventually(10_000, || g.st().all[20].tries == 1));
     // (Slow the first time only as far as this node goes: it's cut off.)
     r.ask(&["XADD", &key, "*", "k", "n00", "slow", "2000"]);
     assert!(eventually(10_000, || r.pending(&key) == 1));
@@ -345,6 +430,10 @@ fn a_source_outlives_its_node() {
     assert!(eventually(30_000, || kv(b, "feed").as_array().is_some_and(|a| a.len() == 40)), "{}", kv(b, "feed"));
     assert!(eventually(20_000, || r.pending(&key) == 0));
     assert!(eventually(20_000, || heard(b, "chat", "missed") == 2), "{}", kv(b, "chat"));
+    // Google's comes again once nobody holds it.
+    g.publish(b"n01", json!({}), "");
+    assert!(eventually(60_000, || g.done().len() == 22), "{}", kv(b, "sales"));
+    assert!(heard(b, "sales", "n00") >= 1 && heard(b, "sales", "n01") == 1, "{}", kv(b, "sales"));
     r.ask(&["DEL", &key]);
 }
 
@@ -440,7 +529,7 @@ fn a_manifest_says_what_a_source_takes() {
     std::fs::create_dir(d.0.join("modules")).unwrap();
     std::fs::write(manifest::module_path(&d.0, "m"), b"\0asm\x01\0\0\0").unwrap();
     let write = |s: &str, more: &str| {
-        std::fs::write(d.0.join("combd.toml"), format!("[app]\nname = \"a\"\n[http.work]\nmodule = \"m\"\n[durable.box]\nmodule = \"m\"\nroutes = [\"/:id\"]\n[pool.redis]\nmodule = \"combd:redis\"\nurl = \"redis://h\"\nmax = 1\n[pool.pg]\nmodule = \"combd:postgres\"\nurl = \"postgres://h/x\"\ncallers = [\"box\"]\n[durable.s]\nmodule = \"combd:source\"\n{s}\n{more}\n")).unwrap();
+        std::fs::write(d.0.join("combd.toml"), format!("[app]\nname = \"a\"\n[vars]\nV = \"string\"\n[secrets]\n\"K?\" = \"google-key\"\n\"U?\" = {{ secret = \"u\", type = \"url\" }}\n[http.work]\nmodule = \"m\"\n[durable.box]\nmodule = \"m\"\nroutes = [\"/:id\"]\n[pool.redis]\nmodule = \"combd:redis\"\nurl = \"redis://h\"\nmax = 1\n[pool.pg]\nmodule = \"combd:postgres\"\nurl = \"postgres://h/x\"\ncallers = [\"box\"]\n[durable.s]\nmodule = \"combd:source\"\n{s}\n{more}\n")).unwrap();
         manifest::load(&d.0)
     };
     // Neither the pool nor the consumer needs a word of its own.
@@ -448,7 +537,33 @@ fn a_manifest_says_what_a_source_takes() {
     assert_eq!((&m.processes["work"].callers, &m.pools["redis"].owners), (&vec!["s".to_string()], &vec!["s".to_string()]));
     let r = m.resolve(&Default::default()).unwrap();
     let cfg = crate::source::cfg("s", &r.processes).unwrap();
-    assert_eq!((cfg.name.as_str(), cfg.pool.as_str()), ("s", "redis"));
+    assert_eq!((cfg.name.as_str(), cfg.pool.as_deref()), ("s", Some("redis")));
+    // Google's: no pool, and its key is a secret.
+    let subbed = "subscription = \"projects/acme.com:p-1/subscriptions/orders.v2\"\nconsumer = \"work\"\n";
+    let with = "[pool.redis2]\nmodule = \"combd:redis\"\nurl = \"redis://h\"\ncallers = [\"box\"]";
+    let m = write(&format!("{subbed}key = \"$K\""), "").err();
+    assert_eq!(m.as_deref().map(|e| (e.lines().count(), e.contains("pool.redis.callers: required"))), Some((2, true)), "{m:?}");
+    let k = |k: &str| format!("{subbed}key = \"{k}\"");
+    for (s, why) in [
+        (subbed.to_string(), "durable.s.key: a subscription needs one"),
+        ("pool = \"redis\"\nstream = \"a\"\nconsumer = \"work\"\nkey = \"$K\"".into(), "nothing else has one"),
+        (k("host"), "must come from the app's [secrets]"),
+        (k("{the key itself}"), "must come from the app's [secrets]"),
+        (k("$V"), "must come from the app's [secrets]"),
+        (k("$NOPE"), "isn't declared"),
+        (k("$U"), "wants"),
+        (format!("{}\npool = \"redis\"", k("$K")), "it has no pool"),
+        (format!("{}\nstream = \"a\"", k("$K")), "say what to take"),
+        (format!("{}\ngroup = \"a\"", k("$K")), "it goes with a stream"),
+        (k("$K").replace("projects/", "/projects/"), "doesn't match"),
+        (k("$K").replace("orders.v2", "../../x"), "doesn't match"),
+        (k("$K").replace("orders.v2", "orders:pull?a=b"), "doesn't match"),
+        (k("$K").replace("orders.v2", "orders\\r\\nx"), "doesn't match"),
+        (k("$K").replace("projects/acme", "projects/evil.example/x?acme"), "doesn't match"),
+    ] {
+        let e = write(&s, with).err().unwrap_or_else(|| panic!("{s} was taken"));
+        assert!(e.contains(why) && !e.contains("the key itself"), "want {why:?} for {s:?}: {e}");
+    }
     // To an object, and an environment with a stream of its own.
     let m = write("pool = \"redis\"\nstream = \"a\"\ngroup = \"g\"\nconsumer = \"box\"\nid = \"one\"", "[env.b]\ndomains = [\"b.test\"]\n[env.b.pool.redis]\nurl = \"redis://b\"\n[env.b.pool.pg]\nurl = \"postgres://b/x\"\n[env.b.durable.s]\nstream = \"b\"\n[http.z]\nmodule = \"m\"\nroutes = [\"/z/x\"]");
     assert!(m.as_ref().is_err_and(|e| e.contains("http.work: nothing can reach it") && e.lines().count() == 2), "{m:?}");

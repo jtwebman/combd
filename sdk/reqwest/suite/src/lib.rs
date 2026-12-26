@@ -7,10 +7,10 @@ mod cases;
 use std::fmt::Debug;
 
 /// The server, and the same one at another origin.
-pub const AT: &str = "http://127.0.0.1:28471";
-pub const FAR: &str = "http://127.0.0.1:28472";
+pub const AT: &str = "http://127.0.0.1:19471";
+pub const FAR: &str = "http://127.0.0.1:19472";
 /// Nobody's there.
-pub const GONE: &str = "http://127.0.0.1:28473/";
+pub const GONE: &str = "http://127.0.0.1:19473/";
 
 /// A case's lines.
 #[derive(Default)]
@@ -95,10 +95,10 @@ mod cell {
         let https_only = Client::builder().https_only(true).build().unwrap();
         let r = match what {
             // Its CA is in combd.toml, or isn't.
-            "tls" => Client::new().get("https://localhost:28474/hello").send().await,
-            "tls-unknown" => Client::new().get("https://tls.localhost:28474/hello").send().await,
-            "tls-down" => Client::new().get("https://localhost:28474/down").send().await,
-            "tls-only" => https_only.get("https://localhost:28474/down").send().await,
+            "tls" => Client::new().get("https://localhost:19474/hello").send().await,
+            "tls-unknown" => Client::new().get("https://tls.localhost:19474/hello").send().await,
+            "tls-down" => Client::new().get("https://localhost:19474/down").send().await,
+            "tls-only" => https_only.get("https://localhost:19474/down").send().await,
             // Not in the `fetch` list, though a redirect says to go there.
             "denied" => Client::new().get("http://example.com/").send().await,
             "denied-hop" => Client::new().get(format!("{}/to/302?http://example.com/", super::AT)).send().await,

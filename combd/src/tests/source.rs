@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicUsize;
 const LONG: Duration = Duration::from_secs(600);
 
 fn cfg(take: Take, at_once: usize) -> Arc<Cfg> {
-    Arc::new(Cfg { name: "s".into(), pool: "p".into(), consumer: "work".into(), id: None, take, at_once, timeout: Duration::from_millis(100) })
+    Arc::new(Cfg { name: "s".into(), pool: Some("p".into()), consumer: "work".into(), id: None, take, at_once, timeout: Duration::from_millis(100) })
 }
 
 fn channels() -> Take {
@@ -216,10 +216,25 @@ fn a_source_connects_when_it_may_and_backs_off() {
     drop(s.start("s", now, tell).unwrap());
     assert!(s.start("s", now, tell).is_none() && over(&s.feed().unwrap()));
     now = s.at;
-    // Told to stop, its feed is, and there's no other.
+    // For as long as it can't read, it counts as down.
+    assert!(s.down.is_some());
+    // One that tries again by itself says why, and is well once it's been
+    // connected for a while.
     let _hold = s.start("s", now, tell).unwrap();
+    let f = s.feed().unwrap();
+    f.trouble("403".into());
+    (s.fails, s.down) = (0, None);
+    assert!(s.start("s", now, tell).is_none() && s.down.is_some());
+    assert_eq!((s.said.as_str(), s.fails), ("403", 1));
+    f.up();
+    let up = Instant::now();
+    assert!(s.start("s", up, tell).is_none() && s.down.is_some());
+    assert!(s.start("s", up + WELL, tell).is_none() && s.down.is_none() && s.fails == 0);
+    // Told to stop, its feed is, and there's no other.
+    f.trouble("403".into());
+    assert!(s.start("s", now, tell).is_none() && s.down.is_some());
     s.stop();
-    assert!(stopped(&s.feed().unwrap()) && now >= s.until);
+    assert!(stopped(&f) && now >= s.until && s.down.is_none());
 }
 
 fn b(s: &str) -> Val {

@@ -46,6 +46,13 @@
   the machine's own service account, by tokens that last an hour. It's only for
   a bucket on Google Cloud Storage, and never the default. It's tested on a
   server that acts as Google's metadata server, and not yet on a real machine.
+- Google Pub/Sub as a [source](docs/src/sources.md#google-pubsub): a source with
+  a `subscription`, and a service account's `key` as a secret. Messages come at
+  least once, and those with the same ordering key one at a time and in order.
+  It's tested on a server that follows Google's documents, and not yet on the
+  real one. `examples/sales`.
+- `sources_down` in the stats: sources that should read on this node and can't.
+  It counts Redis's and Postgres's too.
 - A listing of the bucket that says there's more, but not from where, is an
   error. It was taken for the whole list.
 - A cloud's metadata service can't be reached from an app, whatever
@@ -65,6 +72,8 @@
   1 MB. An app can have 64 MB of requests over 1 MB on their way from one
   node. On a node from before, a larger one ends the instance, so update
   every node first.
+- `combd dev` runs a module with `engine = "compiled"` interpreted, and says so.
+  It refused the app before. A node still runs a module only the way it asks.
 - `examples/orders`, an axum and sqlx backend that ran on a server, moved to
   combd, with a list of every line that changed.
 - A cell has `NO_COLOR=1` in its environment, unless the app sets its own, so

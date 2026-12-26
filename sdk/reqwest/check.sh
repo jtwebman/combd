@@ -4,7 +4,7 @@
 # says. `./check.sh write` writes that file.
 #
 # Needs combd (COMBD, or ../../combd/target/release/combd), openssl, and ports
-# 28471 to 28475.
+# 19471 to 19475.
 set -e
 cd "$(dirname "$0")"
 here=$PWD
@@ -28,14 +28,15 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout key.pem -
 printf 'subjectAltName=DNS:localhost,DNS:tls.localhost\n' >ext
 openssl x509 -req -in req.pem -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out cert.pem 2>/dev/null
 printf 'HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi' >hello
-printf 'HTTP/1.1 302 X\r\nlocation: http://127.0.0.1:28471/echo\r\ncontent-length: 0\r\n\r\n' >down
-openssl s_server -accept 28474 -cert cert.pem -key key.pem -HTTP -quiet >"$out/openssl" 2>&1 </dev/null & pids="$pids $!"
+printf 'HTTP/1.1 302 X\r\nlocation: http://127.0.0.1:19471/echo\r\ncontent-length: 0\r\n\r\n' >down
+openssl s_server -accept 19474 -cert cert.pem -key key.pem -HTTP -quiet >"$out/openssl" 2>&1 </dev/null & pids="$pids $!"
 cd "$here/suite"
 for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q serving "$out/server" && break; sleep 0.5; done
 grep -q serving "$out/server" || { cat "$out/server"; echo "reqwest: the suite's server didn't start"; exit 1; }
 $native >"$out/native"
 (umask 077 && printf '[secrets]\nca = """\n%s\n"""\n' "$(cat "$out/tls/ca.pem")" >combd.dev.toml)
-port=$((20000 + $$ % 8000))
+# (Below what combd's tests take, and what the system gives to clients.)
+port=$((10000 + $$ % 9000))
 COMBD_FETCH_ALLOW=127.0.0.0/8,::1/128 COMBD_DATA="$out/data" "$combd" dev . $port >"$out/log" 2>&1 & node=$!
 pids="$pids $node"
 until grep -q "listening on" "$out/log"; do

@@ -84,6 +84,11 @@ pub struct List {
 }
 
 impl List {
+    /// combd's own, for what it asks for an app (`pubsub.rs`).
+    pub fn of(rules: &[&str]) -> List {
+        List { rules: rules.iter().map(|r| rule(r).expect("a rule")).collect(), cas: vec![] }
+    }
+
     pub fn new(p: &crate::manifest::Process) -> List {
         List { rules: p.fetch.clone(), cas: p.fetch_ca.iter().filter_map(|(r, ca)| Some((r.clone(), ca.as_str()?.into()))).collect() }
     }

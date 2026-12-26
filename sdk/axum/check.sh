@@ -13,7 +13,8 @@ trap 's=$?; kill $native $node 2>/dev/null || true; rm -rf "$out"; [ $s = 0 ] ||
 (cd ../../../examples/parcels && cargo test -q >/dev/null && cargo build -q --release --lib --target wasm32-wasip1) || { echo "axum: examples/parcels failed"; exit 1; }
 cargo build -q
 suite=target/debug/axum-suite
-port=$((20000 + $$ % 20000))
+# (Below what combd's tests take, and what the system gives to clients.)
+port=$((10000 + $$ % 9000))
 $suite serve $port >"$out/native.log" 2>&1 &
 native=$!
 # One loop, so one instance: some cases look at what others left.
