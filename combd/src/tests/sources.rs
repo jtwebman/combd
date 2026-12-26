@@ -396,15 +396,17 @@ fn it_holds_one_of_the_fleets_connections() {
     assert_eq!(admin::request(&format!("http://127.0.0.1:{admin_port}"), None, &token, "PUT", "/v1/apps/acme/sdk/vars", json!({ "PG": url }).to_string().as_bytes()).unwrap().0, 200);
     deploy("");
     let q = |p: u16, sql: &str| post(p, "/pg", json!({ "q": sql }));
-    let both = |p: u16| {
-        let all: Vec<_> = (0..2).map(|_| std::thread::spawn(move || post(p, "/pg", json!({ "q": "SELECT pg_sleep(0.5)::text" })).0)).collect();
+    // (The line's second connection is for two statements that wait while the
+    // first is at work, so of two that a busy machine starts one after the
+    // other, one connection does both.)
+    let three = |p: u16| {
+        let all: Vec<_> = (0..3).map(|_| std::thread::spawn(move || post(p, "/pg", json!({ "q": "SELECT pg_sleep(0.5)::text" })).0)).collect();
         all.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
     };
-    // Node 1 has both.
-    assert!(eventually(20_000, || both(nodes[1]) == [200, 200]), "{:?}", q(nodes[1], "SELECT 1"));
     let pg = Mutex::new(postgres::Client::connect(&pg_url, postgres::NoTls).unwrap());
     let count = |more: &str| -> i64 { pg.lock().unwrap().query_one(&format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = $1 {more}"), &[&tag]).unwrap().get(0) };
-    assert_eq!(count(""), 2);
+    // Node 1 has both.
+    assert!(eventually(20_000, || three(nodes[1]) == [200; 3] && count("") == 2), "{:?} {}", q(nodes[1], "SELECT 1"), count(""));
     let ch = name("held");
     deploy(&format!("[durable.feed]\nmodule = \"combd:source\"\npool = \"main\"\nchannels = [\"{ch}\"]\nconsumer = \"worker\"\nplacement = \"pin\"\npin = \"r0\"\n"));
     assert!(eventually(40_000, || heard(nodes[1], "feed", "missed") == 1), "{} {}", kv(nodes[1], "feed"), count(""));

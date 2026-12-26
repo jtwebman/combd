@@ -18,6 +18,7 @@
 - [Storage and durability](storage.md)
 - [Shared SQL databases](sql.md)
 - [Postgres pools](postgres.md)
+- [axum](axum.md)
 - [sqlx](sqlx.md)
 - [Redis pools](redis.md)
 - [redis](redis-crate.md)

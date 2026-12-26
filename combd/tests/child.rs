@@ -237,7 +237,13 @@ fn an_app_prints_and_tells_the_time(engine: &str, aot: Option<&std::path::Path>)
     let mut node = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
     let (tx, log) = std::sync::mpsc::channel();
     let err = BufReader::new(node.stderr.take().unwrap()).lines();
-    std::thread::spawn(move || err.map_while(Result::ok).for_each(|l| drop(tx.send(l))));
+    // While this is locked, nobody reads the log.
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let r2 = reads.clone();
+    std::thread::spawn(move || err.map_while(Result::ok).for_each(|l| {
+        let _reads = r2.lock().unwrap();
+        drop(tx.send(l))
+    }));
     let until = |what: &str| {
         let mut got: Vec<String> = vec![];
         while !got.last().is_some_and(|l| l.contains(what)) {
@@ -268,15 +274,27 @@ fn an_app_prints_and_tells_the_time(engine: &str, aot: Option<&std::path::Path>)
     assert!(got.iter().any(|l| l == "app       local/p/web: it broke") && got.iter().any(|l| l == "app       local/p/web: combd     not combd's"), "{got:#?}");
     assert!(got.iter().any(|l| l.starts_with("event cell trapped: ") && l.contains("it broke | combd     not combd's")), "{got:#?}");
 
+    // A log that's read late (these are more than its pipe holds) isn't the
+    // cell's time, of which it has a second.
+    let held = reads.lock().unwrap();
+    let slow = std::thread::spawn(move || http(port, "GET", "/print-lots/150"));
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(held);
+    assert_eq!(slow.join().unwrap().0, 200);
+    until("web: 149 y");
+
     // More than its share (2 MB at once): the rest is dropped, and counted.
+    // (That's said once a second, so how often is the clock's. Every line is
+    // in one count or the other.)
     assert_eq!(http(port, "GET", "/print-lots/6000").0, 200);
-    let mut got = until("lines it printed were dropped");
-    let said = got.pop().unwrap();
-    let lost: usize = said.strip_prefix("combd     local/p: ").and_then(|l| l.split(' ').next()).unwrap().parse().unwrap();
-    got.retain(|l| l.starts_with("app       local/p/web: "));
-    // (It's said once a second: how many by the first time is the clock's.)
-    assert!(got.len() >= 1500 && lost > 0, "{} shown, {said}", got.len());
-    assert!(got.len() + lost <= 6000 && http(port, "GET", "/hits").0 == 200);
+    let (mut shown, mut lost) = (0, 0);
+    while shown + lost < 6000 {
+        let l = log.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("{shown} shown and {lost} dropped, of 6000"));
+        shown += l.starts_with("app       local/p/web: ") as usize;
+        lost += l.strip_prefix("combd     local/p: ").map_or(0, |l| l.split(' ').next().unwrap().parse::<usize>().unwrap());
+    }
+    assert!(shown + lost == 6000 && shown >= 1500 && lost > 0, "{shown} shown, {lost} dropped");
+    assert_eq!(http(port, "GET", "/hits").0, 200);
     node.kill().unwrap();
     node.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

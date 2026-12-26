@@ -47,7 +47,10 @@ macro_rules! cases {
             let mut out = Out::default();
             let done = async {
                 let client = redis::Client::open(url)?;
-                let mut con = client.get_multiplexed_async_connection().await?;
+                // (A busy machine is no difference. The times have a case of their own.)
+                let long = Some(std::time::Duration::from_secs(20));
+                let patient = redis::AsyncConnectionConfig::new().set_connection_timeout(long).set_response_timeout(long);
+                let mut con = client.get_multiplexed_async_connection_with_config(&patient).await?;
                 cases::clean(&mut con).await?;
                 match name {
                     $(stringify!($f) => { out.1 = stringify!($f); cases::$f(&client, con.clone(), &mut out).await?; })*

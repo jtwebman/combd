@@ -11,6 +11,18 @@
   adds three lines to its `Cargo.toml` and names the pool in the URL. What
   doesn't work, or works in another way, is in the docs. `sdk/sqlx` and
   `examples/bookings`.
+- axum runs in a cell: a `Router` of version 0.8, with its extractors, state,
+  middleware, and layers, served by one line, `combd_axum::serve!`. Uploads and
+  answers stream. `tokio::spawn`, `tokio::time`, and `tokio::sync` work, and so
+  do crates that use them, such as tower-http. An app adds one line under
+  `[patch.crates-io]`. WebSockets don't work in it yet. What else doesn't, or
+  works in another way, is in the docs. `sdk/axum` and `examples/parcels`.
+- `combd-sdk`: `task::stream::any` says if a request has streams, for code that
+  takes either kind. For other languages, `body_read_async` and
+  `answer_write_async` say 3 when it doesn't. `task::request` is a number for
+  the running task's request.
+- `combd build` builds only the library of an app that has a `[lib]`, so a
+  `main.rs` can sit beside it.
 - reqwest 0.12's async API runs in a cell, on combd's own fetch. An app, and
   the crates it uses, add one line to `Cargo.toml` and name the hosts in
   `combd.toml`. The `fetch` list, the address checks, private CAs, and limits
@@ -63,8 +75,8 @@
   other types without end.
 - What an app prints (stdout and stderr) goes to combd's log as it runs, a
   line at a time, marked with its app and process. 256 KB a second for each
-  app on a node, and the log says how many lines were dropped. Before, it
-  showed only beside a crash.
+  app on a node, and the log says how many lines were dropped. Time the log
+  takes to write them isn't the app's. Before, they showed only beside a crash.
 - `combd new` makes apps for `wasm32-wasip1`, where Rust's clocks and
   `println!` work, and crates that use them. `combd build` builds for the
   target an app's `Cargo.toml` names (`[package.metadata.combd] target`).

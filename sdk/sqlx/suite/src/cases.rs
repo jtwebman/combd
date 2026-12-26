@@ -173,7 +173,9 @@ pub async fn streams(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
         n += 1;
     }
     drop(s);
-    out.say("rows before it, in a transaction", n);
+    // (A cell gets none of the page that the error is in, ten rows at most.
+    // Where a page ends depends on which connection of the pool it's on.)
+    out.say("rows before it, in a transaction", (n >= 290, n == 299));
     drop(tx);
     // Rows, and how many: one result for each statement of a script.
     let mut s = db.fetch_many("SELECT 1 AS a UNION SELECT 2; UPDATE users SET age = 1 WHERE name = 'stream'; SELECT 'x' AS b, NULL AS c");
@@ -323,7 +325,10 @@ pub async fn locks_and_temp_tables(db: &PgPool, out: &mut Out, [url, _]: [&str; 
     out.got("currval", sqlx::query_scalar::<_, bool>("SELECT nextval('users_id_seq') = currval('users_id_seq')").fetch_one(&mut *c).await);
     let one = PgPoolOptions::new().max_connections(1).connect(url).await?;
     sqlx::query("SELECT pg_advisory_lock(78)").execute(&one).await?;
-    out.got("one left on a pool's connection is free", sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(78) FROM pg_sleep(0.1)").fetch_one(&mut *c).await);
+    // (A pool's connection is cleared soon after its statement, not before
+    // the answer: this waits for that.)
+    c.execute("SET lock_timeout = 3000").await?;
+    out.got("one left on a pool's connection is free", sqlx::query("SELECT pg_advisory_lock(78)").execute(&mut *c).await.map(|_| ()));
     one.close().await;
     Ok(())
 }
@@ -337,7 +342,7 @@ pub async fn many_at_once(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
 }
 
 pub async fn pool_options(_: &PgPool, out: &mut Out, [url, _]: [&str; 2]) -> Done {
-    let db = PgPoolOptions::new().min_connections(2).max_connections(2).acquire_timeout(Duration::from_millis(100)).idle_timeout(Duration::from_secs(90)).connect(url).await?;
+    let db = PgPoolOptions::new().min_connections(2).max_connections(2).acquire_timeout(Duration::from_millis(500)).idle_timeout(Duration::from_secs(90)).connect(url).await?;
     let (a, b) = (db.acquire().await?, db.acquire().await?);
     out.got("a third", db.acquire().await.map(|_| ()));
     out.say("try", db.try_acquire().is_none());

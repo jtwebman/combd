@@ -92,11 +92,18 @@ fn an_object_has_many_timers() {
     assert_ne!(m, GUEST_SDK);
     let (port, _keep) = app("guest-sdk", "guest", Some(&m));
     let at = |ms: u64, k: &str| json!({ "self": true, "method": "POST", "path": format!("/take?as={k}"), "delay_ms": ms });
+    let t = Instant::now();
     let (_, ids) = post(port, "/o/a/post", json!([at(1500, "third"), at(500, "first"), at(1000, "never"), at(900, "second")]));
     assert_eq!(post(port, &format!("/o/a/unsend?id={}", ids[2]), json!(null)).1, true);
-    becomes(port, "a", json!([["first", 1]]));
-    becomes(port, "a", json!([["first", 1], ["second", 1]]));
-    becomes(port, "a", json!([["first", 1], ["second", 1], ["third", 1]]));
+    // (A busy machine may not look between two of them. What it does see is
+    // in order, and none is early.)
+    let all = [json!(["first", 1]), json!(["second", 1]), json!(["third", 1])];
+    assert!(eventually(20_000, || {
+        let got = kv(port, "a").as_array().unwrap().clone();
+        assert!(all.starts_with(&got), "{got:?}");
+        assert!(got.len() < 3 || t.elapsed() >= Duration::from_millis(1500), "early");
+        got.len() == 3
+    }), "{}", kv(port, "a"));
     assert_eq!(post(port, &format!("/o/a/unsend?id={}", ids[1]), json!(null)).1, false, "it's gone already");
     // Itself, and no other of its process.
     post(port, "/o/a/post", json!([{ "to": "object", "id": "b", "path": "/take?as=x", "max_retries": 0 }]));

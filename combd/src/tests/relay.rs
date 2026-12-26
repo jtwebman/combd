@@ -490,11 +490,19 @@ fn relay_compiled() {
 }
 
 /// 1 GB to a server and 1 GB back: the process (the node, its cells, the
-/// server and the client, all in one here) grows by a few windows. By itself,
-/// as it measures all of it: `--ignored --exact`.
+/// server and the client, all in one here) grows by a few windows. It's a
+/// process of its own, this test alone, as other tests' memory would count.
+/// (Slow: `--ignored`.)
 #[test]
 #[ignore]
 fn a_gigabyte_each_way() {
+    if std::env::var_os("COMBD_TEST_ALONE").is_none() {
+        let me = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "--nocapture", "tests::relay::a_gigabyte_each_way"]).env("COMBD_TEST_ALONE", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&me.stdout);
+        print!("{said}");
+        assert!(me.status.success() && said.contains("1 passed"), "{}", String::from_utf8_lossy(&me.stderr));
+        return;
+    }
     each(|port, _| for how in ["relay", "pipe"] {
         let (to, _) = server();
         let n = 1usize << 30;
@@ -519,7 +527,9 @@ fn a_gigabyte_each_way() {
         sender.join().unwrap();
         println!("{how}: 1 GB each way in {:?}: {} MB before, {} MB at most", t.elapsed(), was >> 10, most >> 10);
         assert_eq!(got, n + if how == "pipe" { 2 } else { 0 });
-        assert!(most - was < 64 << 10, "it grew by {} KB", most - was);
+        // (It may shrink, too.)
+        let grew = most.saturating_sub(was);
+        assert!(grew < 64 << 10, "it grew by {grew} KB");
     });
 }
 

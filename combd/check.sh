@@ -64,14 +64,16 @@ if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
         sh -c 'cargo test --release -q -p combd-wall && cargo test --release -q --test child' >"$out" 2>&1 \
         || { grep -E "FAILED|panicked|^error" -A8 "$out" || tail -20 "$out"; echo "check: the lockdown failed on Linux"; exit 1; }
 fi
+cargo build --release -q
 # sqlx in a cell, against sqlx on a connection of its own.
 if [ -n "$COMBD_PG_TEST" ]; then
-    cargo build --release -q
     ../sdk/sqlx/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: sqlx in a cell failed"; exit 1; }
     grep "^sqlx: " "$out"
 fi
+# axum in a cell, against axum under a server of its own.
+../sdk/axum/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: axum in a cell failed"; exit 1; }
+grep "^axum: " "$out"
 # reqwest in a cell, against the real one.
-cargo build --release -q
 ../sdk/reqwest/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: reqwest in a cell failed"; exit 1; }
 grep "^reqwest: " "$out"
 # The redis crate in a cell, against the real one.
