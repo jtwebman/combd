@@ -1,7 +1,7 @@
 -- What the suite works on, made anew before each run.
 SET client_min_messages = warning;
 DROP SCHEMA IF EXISTS other CASCADE;
-DROP TABLE IF EXISTS users, posts, later, here CASCADE;
+DROP TABLE IF EXISTS users, posts, later, here, once CASCADE;
 DROP TYPE IF EXISTS mood, place CASCADE;
 DROP DOMAIN IF EXISTS cents CASCADE;
 CREATE TYPE mood AS ENUM ('sad', 'so_so');

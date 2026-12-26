@@ -26,6 +26,10 @@ target = "wasm32-wasip1"
 Those three are the crates under sqlx that open sockets and run tasks. combd
 has its own. Take them from the same place as `combd-sdk`, at the same version.
 
+Outside a cell they aren't the real crates. They do just enough for sqlx's
+macros on your machine. So on a server, use sqlx with
+[`runtime-tokio`](#your-tests).
+
 The URL's host is the pool's name in `combd.toml`:
 
 ```rust
@@ -64,7 +68,8 @@ while it needs it:
 - `begin` takes one until the transaction ends. When a transaction is dropped,
   it's rolled back.
 - A `SET`, a temp table, or a session's advisory lock takes one until sqlx's
-  connection goes back to its pool.
+  connection goes back to its pool. Outside a transaction, a `ping()` counts as
+  going back, so the lock or the temp table is gone after it.
 
 So keep one `PgPool` for the instance, as above. The limit on the database's
 connections is `max` in `combd.toml`, for the whole fleet. sqlx's
@@ -131,6 +136,7 @@ line tool.
 | A table changed since a connection first read it | An error, `cached plan must not change result type` | The new columns |
 | An advisory lock or temp table left on a connection that went back to the pool | It stays | It's gone |
 | An error's `position`, `schema`, `data_type`, `where`, and `routine`, and a column's table | There | Not there |
+| `lastval()` and `currval()`, for an id made outside the transaction | The connection's last id | An error. Use `RETURNING`, or do both in one transaction. |
 | `NOTICE` messages | Logged | Not logged |
 | `application_name` | As you set it | The pool's |
 | A database in the URL that isn't the pool's | You're connected to it | An error |
@@ -149,7 +155,7 @@ tests.
 
 | | |
 |---|---|
-| `max_connections`, `acquire_timeout` | Work, for one instance. |
+| `max_connections`, `acquire_timeout` | Work, for one instance. An `acquire_timeout` of 60 s or more never ends the wait. |
 | `after_connect`, `before_acquire`, `after_release` | Work. |
 | `test_before_acquire` | Asks nobody, and costs nothing. |
 | `min_connections`, `idle_timeout`, `max_lifetime` | Harmless. An idle connection holds nothing. |

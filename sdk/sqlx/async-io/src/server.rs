@@ -186,8 +186,11 @@ struct Server {
     session: Option<Session>,
     /// The session has something that lasts (`Kind::keeps`).
     keeps: bool,
-    /// The settings this connection has made: each new session gets them. The
-    /// first `fixed` came with the connection.
+    /// It may have made an id (`Kind::makes`), so `lastval()` is this
+    /// connection's.
+    made: bool,
+    /// The settings this connection has made, the last of each: each new
+    /// session gets them. The first `fixed` came with the connection.
     setup: Vec<String>,
     fixed: usize,
     /// And the ones of this transaction, if it's committed.
@@ -197,7 +200,7 @@ struct Server {
 }
 
 async fn serve(wire: Rc<RefCell<Wire>>, pool: String) -> Result<(), String> {
-    let mut s = Server { wire, pool, state: b'I', session: None, keeps: false, setup: vec![], fixed: 0, pending: vec![], prepared: HashMap::new(), bound: None };
+    let mut s = Server { wire, pool, state: b'I', session: None, keeps: false, made: false, setup: vec![], fixed: 0, pending: vec![], prepared: HashMap::new(), bound: None };
     match s.start().await {
         Ok(()) => {}
         Err(Fail::Lost(why)) => return Err(why),
@@ -520,6 +523,7 @@ impl Server {
                 s.script(&self.setup.join(";\n")).await?;
             }
             self.session = Some(s);
+            self.made = false;
         }
         Ok(self.session.as_mut().unwrap())
     }
@@ -555,24 +559,49 @@ impl Server {
                 },
             };
         }
-        if ok && kind.sets {
-            self.pending.push(sql.to_string());
+        if ok && (kind.sets || many) {
+            // Only what it set is done again on the next session, not the
+            // rest of a script. Where that can't be told, this one stays.
+            match if many { sql::settings(sql) } else { Some(vec![sql.to_string()]) } {
+                Some(mut all) => self.pending.append(&mut all),
+                None => self.keeps = true,
+            }
         }
         self.keeps |= kind.keeps;
+        self.made |= kind.makes && self.session.is_some();
         if self.state == b'I' {
             // A setting made in a transaction goes with it.
+            let pending = std::mem::take(&mut self.pending);
             if was == b'I' || was == b'T' && ok && matches!(&kind.first[..], "commit" | "end") {
-                self.setup.append(&mut self.pending);
-            }
-            self.pending.clear();
-            if ok && kind.clears {
-                self.setup.truncate(self.fixed);
-                self.keeps = false;
-                self.session = None;
+                for one in pending {
+                    self.set(one).await?;
+                }
             }
             if !self.keeps && self.setup.is_empty() {
                 self.session = None;
             }
+        }
+        Ok(())
+    }
+
+    /// A setting that lasts, or a `RESET`.
+    async fn set(&mut self, one: String) -> Result<(), Fail> {
+        let (kind, name, fixed) = (sql::kind(&one), sql::setting(&one), self.fixed);
+        let mut i = 0;
+        self.setup.retain(|s| {
+            i += 1;
+            // (`RESET ALL` leaves who it is as it was.)
+            i <= fixed || if kind.clears { kind.first == "reset" && matches!(&sql::setting(s)[..], "role" | "session_authorization") } else { sql::setting(s) != name }
+        });
+        if !kind.clears {
+            self.setup.push(one);
+        } else if kind.first == "discard" {
+            self.keeps = false;
+            self.session = None;
+        } else if !self.setup.is_empty() {
+            // It undid what came with the connection too.
+            let setup = self.setup.join(";\n");
+            self.session().await?.script(&setup).await?;
         }
         Ok(())
     }
@@ -582,6 +611,7 @@ impl Server {
     async fn script(&mut self, sql: &str) -> Result<(), Fail> {
         let kind = sql::kind(sql);
         refuse(&kind)?;
+        self.others_id(&kind)?;
         let many = sql::many(sql);
         let all = match self.session().await?.script(sql).await {
             Ok(all) => all,
@@ -607,7 +637,17 @@ impl Server {
         self.after(sql, &kind, many, true).await
     }
 
+    /// The id its connection made last: without a session that made one, it
+    /// would be another request's.
+    fn others_id(&self, kind: &Kind) -> Result<(), Fail> {
+        match kind.last && !(self.made && self.session.is_some()) {
+            true => Err(no("55000", "lastval() and currval() don't work here: in a cell each statement outside a transaction may run on another connection. Use RETURNING, or do both in one transaction".into())),
+            false => Ok(()),
+        }
+    }
+
     async fn run(&mut self, p: &Prepared, params: &[Param]) -> Result<(), Fail> {
+        self.others_id(&p.kind)?;
         let key = (self.pool.clone(), p.sql.clone(), p.types.clone());
         let known = SHAPES.with(|s| s.borrow().get(&key).cloned()).filter(|_| !self.own());
         let big = known.as_ref().is_some_and(|k| k.1);

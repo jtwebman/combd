@@ -68,7 +68,7 @@ macro_rules! cases {
 cases! {
     types::scalars types::nulls types::arrays types::own types::rows types::wrong_types
     cases::errors cases::transactions cases::streams cases::dropped_part_way cases::scripts cases::prepared
-    cases::settings cases::time_zone cases::locks_and_temp_tables cases::many_at_once cases::pool_options
+    cases::settings cases::settings_in_scripts cases::last_ids cases::pinged cases::time_zone cases::locks_and_temp_tables cases::many_at_once cases::pool_options
     cases::builders cases::macros cases::migrations cases::changed_table cases::described cases::listen cases::copy
     cases::said_of_errors_and_columns cases::large_parameter cases::one_large_value cases::urls
 }

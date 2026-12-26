@@ -117,6 +117,14 @@ pub mod task {
         }
     }
 
+    /// Everyone else first, and the host too: a loop on this waits for what
+    /// only the host brings.
+    #[cfg(target_family = "wasm")]
+    pub async fn yield_now() {
+        combd_sdk::task::sleep(0).await
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     pub async fn yield_now() {
         let mut once = false;
         std::future::poll_fn(|cx| {
