@@ -250,3 +250,32 @@ fn a_hostile_answer_takes_no_room() {
         assert!(read_most(&mut odd.as_bytes(), &mut 1000, 0, true).is_err(), "{odd:?}");
     }
 }
+
+/// A pool's `ca` alone vouches for its server, and the password waits for it.
+#[test]
+fn a_private_ca() {
+    use crate::tls::test_ca::Ca;
+    let (ours, other) = (Ca::new(), Ca::new());
+    let server = |name: &str, ended| {
+        ours.serve(name, ended, |s| {
+            let mut b = [0u8; 256];
+            while let Ok(n @ 1..) = s.read(&mut b) {
+                let n = String::from_utf8_lossy(&b[..n]).matches('*').count();
+                let _ = s.write_all("+OK\r\n".repeat(n).as_bytes());
+            }
+        })
+    };
+    let open = |scheme: &str, port: u16, ca: Option<&Ca>| {
+        let to = Target::parse(&format!("{scheme}://:sekret@localhost:{port}")).unwrap();
+        let to = if let Some(ca) = ca { to.trusting(&ca.pem()).unwrap() } else { to };
+        Conn::open(&to, None, TIMES).map(|_| ()).map_err(|e| e.why)
+    };
+    let good = server("localhost", false);
+    assert_eq!(open("rediss", good, Some(&ours)), Ok(()));
+    assert_eq!(open("redis", good, Some(&ours)), Ok(()), "TLS, whatever the URL says");
+    for (port, ca, why) in [(good, None, "UnknownIssuer"), (good, Some(&other), "certificate"), (server("db.example.com", false), Some(&ours), "not valid for name"), (server("localhost", true), Some(&ours), "expired")] {
+        let e = open("rediss", port, ca).unwrap_err();
+        assert!(e.contains(why) && !e.contains("sekret"), "want {why}: {e}");
+    }
+    assert!(Target::parse("rediss://h").unwrap().trusting("ca.pem").is_err());
+}

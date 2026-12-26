@@ -23,6 +23,7 @@ use crate::pg::Egress;
 use serde_json::{json, Value as Json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Commands in one request.
@@ -234,9 +235,11 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
 
 /// Where a pool's Redis is, from its URL: `redis://[user][:password]@host
 /// [:port][/db]`, or `rediss://` for TLS. (No `Debug`: a password.)
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Target {
     tls: bool,
+    /// Who vouches for it, if not the public roots.
+    ca: Option<Arc<rustls::ClientConfig>>,
     host: String,
     port: u16,
     user: Option<String>,
@@ -268,7 +271,12 @@ impl Target {
         if host.is_empty() {
             return Err("a Redis URL needs a host".into());
         }
-        Ok(Target { tls, host, port, user, password, db })
+        Ok(Target { tls, ca: None, host, port, user, password, db })
+    }
+
+    /// Only `ca` (in PEM) vouches for it: over TLS, whatever the URL says.
+    pub fn trusting(self, ca: &str) -> Result<Target, String> {
+        Ok(Target { tls: true, ca: Some(crate::tls::trusting(ca, false)?), ..self })
     }
 }
 
@@ -415,7 +423,7 @@ impl Conn {
         let s = Timed { s, until, look: false };
         let wire = if to.tls {
             let name = rustls::pki_types::ServerName::try_from(to.host.clone()).map_err(|_| no("no certificate could be for its host".into()))?;
-            Wire::Tls(Box::new(rustls::StreamOwned::new(rustls::ClientConnection::new(crate::s3::tls_config(), name).map_err(|e| no(e.to_string()))?, s)))
+            Wire::Tls(Box::new(rustls::StreamOwned::new(rustls::ClientConnection::new(to.ca.clone().unwrap_or_else(crate::s3::tls_config), name).map_err(|e| no(e.to_string()))?, s)))
         } else {
             Wire::Plain(s)
         };

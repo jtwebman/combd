@@ -1144,7 +1144,7 @@ impl<'a> Rd<'a> {
     fn proc(&mut self) -> Option<Proc> {
         Some(Proc {
             // Not sent: the node checks these, not the cells.
-            fetch: vec![],
+            fetch: Default::default(),
             builtin: None,
             ids: true,
             source: None,
@@ -1272,7 +1272,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             callers: vec![1],
             owns: vec!["main".into()],
-            fetch: vec![],
+            fetch: Default::default(),
             builtin: None,
             ids: true,
             source: None,

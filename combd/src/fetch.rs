@@ -15,6 +15,10 @@
 //! name is a field of its own, not part of the URL, so no link that people
 //! give an app, and no redirect, can lead to a sidecar.
 //!
+//! An entry of the list may have a CA of its own (`{ host = "a.internal", ca =
+//! "$CA" }`). Then that alone vouches for that host, for that process, and
+//! nothing else changes: the address is checked as any other.
+//!
 //! A request is `{"method"?, "url", "headers"?, "timeout_ms"?, "redirects"?,
 //! "sidecar"?}`, a newline, and the body's bytes. (With `sidecar`, the URL is
 //! only a path.) An answer is `{"status", "headers",
@@ -62,6 +66,25 @@ pub enum Rule {
     Net(IpAddr, u8),
     /// `sidecar:recommender`: what the node's owner named so.
     Sidecar(String),
+}
+
+/// What a process may reach: its list, and the CA (in PEM) of each entry
+/// that has one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct List {
+    rules: Vec<Rule>,
+    cas: Vec<(Rule, String)>,
+}
+
+impl List {
+    pub fn new(p: &crate::manifest::Process) -> List {
+        List { rules: p.fetch.clone(), cas: p.fetch_ca.iter().filter_map(|(r, ca)| Some((r.clone(), ca.as_str()?.into()))).collect() }
+    }
+
+    /// Who alone vouches for where `ask` goes, if the app says.
+    fn ca(&self, ask: &Ask) -> Option<&str> {
+        self.cas.iter().find(|(r, _)| covers(std::slice::from_ref(r), ask)).map(|(_, ca)| ca.as_str())
+    }
 }
 
 /// A letter first: `sidecar:9000` is a host and its port.
@@ -612,14 +635,14 @@ impl Fetcher {
         Ok(Slot { f: self.clone(), app: app.to_string(), bytes: Mutex::new(0) })
     }
 
-    /// Make the request `msg` for `app`, which may reach what `rules` say, in
+    /// Make the request `msg` for `app`, which may reach what `list` says, in
     /// `most` at the longest. `done` gets the answer, on another thread or
     /// (refused at once) this one.
     // ponytail: a thread and a connection for each; keep connections, and one
     // loop for all, when a measurement asks for it.
-    pub fn start(self: &Arc<Self>, app: &str, rules: Vec<Rule>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) {
+    pub fn start(self: &Arc<Self>, app: &str, list: Arc<List>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) {
         let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|mut ask| {
-            allowed(&rules, &ask)?;
+            allowed(&list, &ask)?;
             self.find(app, &mut ask)?;
             let slot = self.slot(app)?;
             slot.hold(ask.body.len())?;
@@ -641,7 +664,7 @@ impl Fetcher {
         };
         let work = move || {
             let slot = Arc::new(slot);
-            say(&theirs, run(&slot, &rules, ask, until).unwrap_or_else(Failed::pack));
+            say(&theirs, run(&slot, &list, ask, until).unwrap_or_else(Failed::pack));
         };
         if std::thread::Builder::new().name("fetch".into()).stack_size(512 << 10).spawn(work).is_err() {
             say(&done, Failed::new("busy", "the node has no thread for it: try again").pack());
@@ -649,8 +672,12 @@ impl Fetcher {
     }
 }
 
-fn allowed(rules: &[Rule], ask: &Ask) -> Result<(), Failed> {
-    if ask.sidecar.as_ref().map_or_else(|| listed(rules, &ask.url), |n| rules.contains(&Rule::Sidecar(n.clone()))) {
+fn covers(rules: &[Rule], ask: &Ask) -> bool {
+    ask.sidecar.as_ref().map_or_else(|| listed(rules, &ask.url), |n| rules.contains(&Rule::Sidecar(n.clone())))
+}
+
+fn allowed(list: &List, ask: &Ask) -> Result<(), Failed> {
+    if covers(&list.rules, ask) {
         return Ok(());
     }
     Err(Failed::new("denied", format!("{} isn't in the process's `fetch` list", ask.at())))
@@ -658,15 +685,15 @@ fn allowed(rules: &[Rule], ask: &Ask) -> Result<(), Failed> {
 
 // ---- Making it ----
 
-fn run(slot: &Arc<Slot>, rules: &[Rule], mut ask: Ask, until: Instant) -> Result<Vec<u8>, Failed> {
+fn run(slot: &Arc<Slot>, list: &List, mut ask: Ask, until: Instant) -> Result<Vec<u8>, Failed> {
     let mut sent = false;
     for _ in 0..=ask.redirects {
-        let a = once(slot, rules, &ask, until).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
+        let a = once(slot, list, &ask, until).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
         sent = true;
         if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
             return Ok(pack(&ask, a));
         }
-        allowed(rules, &ask).map_err(|e| Failed { sent, why: format!("a redirect: {}", e.why), ..e })?;
+        allowed(list, &ask).map_err(|e| Failed { sent, why: format!("a redirect: {}", e.why), ..e })?;
     }
     Err(Failed { sent, ..Failed::new("failed", "too many redirects") })
 }
@@ -764,17 +791,23 @@ trait Both: Read + Write {}
 impl<T: Read + Write> Both for T {}
 
 /// One request and its answer, on a connection of its own.
-fn once(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<Answer, Failed> {
+fn once(slot: &Arc<Slot>, list: &List, ask: &Ask, until: Instant) -> Result<Answer, Failed> {
     let at = ask.at();
     let fail = |what: &str, e: &std::io::Error| match e.kind() {
         ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
         // (TLS's own words have the names a certificate is for.)
-        _ if what == "TLS" && ask.sidecar.is_some() => Failed::new("failed", format!("{at}: TLS failed: is its certificate one the node trusts?")),
+        _ if what == "TLS" && ask.sidecar.is_some() => Failed::new("failed", format!("{at}: TLS failed: is its certificate one the node (or the `ca` in the `fetch` list) trusts?")),
         _ => Failed::new("failed", format!("{at}: {what}: {e}")),
+    };
+    // One for each connection, so nothing is resumed from another's.
+    let tls = match list.ca(ask) {
+        None => slot.f.tls.clone(),
+        Some(_) if !ask.url.tls => return Err(Failed::new("denied", format!("{at} has a `ca` in the `fetch` list, so only https goes there"))),
+        Some(pem) => crate::tls::trusting(pem, slot.f.limits.pq).map_err(|e| Failed::new("failed", format!("{at}: its `ca`: {e}")))?,
     };
     let mut last = None;
     let mut s = None;
-    for a in addresses(slot, rules, ask, until)? {
+    for a in addresses(slot, &list.rules, ask, until)? {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;
@@ -795,7 +828,7 @@ fn once(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<A
             Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| Failed::new("bad", format!("{at}: no certificate could be for it")))?,
             Host::Ip(ip) => rustls::pki_types::ServerName::from(*ip),
         };
-        let mut conn = rustls::ClientConnection::new(slot.f.tls.clone(), name).map_err(|e| Failed::new("failed", format!("{at}: TLS: {e}")))?;
+        let mut conn = rustls::ClientConnection::new(tls, name).map_err(|e| Failed::new("failed", format!("{at}: TLS: {e}")))?;
         let mut s = Timed { s, until };
         // The handshake first: until it's done, none of the request went out.
         while conn.is_handshaking() {

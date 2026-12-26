@@ -28,7 +28,7 @@ fn server(says: Vec<Vec<u8>>) -> (u16, Receiver<String>) {
     (port, rx)
 }
 
-fn asked(s: &mut impl Read) -> String {
+fn asked(s: &mut (impl Read + ?Sized)) -> String {
     let (mut got, mut b) = (vec![], [0u8; 4096]);
     loop {
         let text = String::from_utf8_lossy(&got).to_string();
@@ -52,11 +52,15 @@ fn local() -> Arc<Fetcher> {
 const LOCAL: &[&str] = &["127.0.0.0/8"];
 
 fn send(f: &Arc<Fetcher>, allow: &[&str], ask: Value, body: &[u8]) -> (Value, Vec<u8>) {
+    send_to(f, List { rules: rules(allow), cas: vec![] }, ask, body)
+}
+
+fn send_to(f: &Arc<Fetcher>, list: List, ask: Value, body: &[u8]) -> (Value, Vec<u8>) {
     let mut msg = ask.to_string().into_bytes();
     msg.push(b'\n');
     msg.extend_from_slice(body);
     let (tx, rx) = channel();
-    f.start("acme/app", rules(allow), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
+    f.start("acme/app", Arc::new(list), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
     let a = rx.recv_timeout(Duration::from_secs(60)).expect("an answer, always");
     let end = a.iter().position(|&b| b == b'\n').unwrap_or(a.len());
     (serde_json::from_slice(&a[..end]).unwrap(), a.get(end + 1..).unwrap_or(&[]).to_vec())
@@ -466,4 +470,80 @@ fn a_huge_request_line_is_refused_unread() {
     assert!(ask(10, 1 << 20).is_ok());
     let e = ask(1 << 20, 1).map(|_| ()).unwrap_err();
     assert!(e.contains("over 64 KB"), "{e}");
+}
+
+/// An entry's `ca` alone vouches for its host, and for nothing else.
+#[test]
+fn a_ca_is_for_its_own_host() {
+    use crate::tls::test_ca::Ca;
+    let (ours, other) = (Ca::new(), Ca::new());
+    let hello = |s: &mut dyn crate::tls::test_ca::Both| {
+        asked(s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi");
+    };
+    let f = local();
+    let to = |name: &str, port: u16| json!({ "url": format!("https://{name}:{port}/") });
+    // The list: the host by its name, and the network it's in.
+    let list = |cas: &[(String, &Ca)]| List {
+        rules: cas.iter().map(|(h, _)| rule(h).unwrap()).chain(rules(&["*", "127.0.0.0/8"])).collect(),
+        cas: cas.iter().map(|(h, c)| (rule(h).unwrap(), c.pem())).collect(),
+    };
+    let said = |r: &(Value, Vec<u8>)| (r.0["kind"].as_str().unwrap_or("").to_string(), r.0["error"].as_str().unwrap_or("").to_string(), r.0["sent"].as_bool());
+    let refused = |r: (Value, Vec<u8>), why: &str| {
+        let (kind, e, sent) = said(&r);
+        assert!(kind == "failed" && e.contains(why) && sent != Some(true), "{why}: {}", r.0);
+    };
+    let good = ours.serve("localhost", false, hello);
+    let at = |p: u16| format!("localhost:{p}");
+    for _ in 0..2 {
+        let r = send_to(&f, list(&[(at(good), &ours)]), to("localhost", good), b"");
+        assert_eq!((r.0["status"].as_u64(), &r.1[..]), (Some(200), &b"hi"[..]), "{}", r.0);
+    }
+    // Then, with the server known: no CA, another, and the right one but for
+    // another entry. Nothing is left over from the times it was trusted.
+    refused(send_to(&f, list(&[]), to("localhost", good), b""), "UnknownIssuer");
+    refused(send_to(&f, list(&[(at(good), &other)]), to("localhost", good), b""), "certificate");
+    refused(send_to(&f, list(&[(at(1), &ours), ("*.localhost".into(), &ours)]), to("localhost", good), b""), "UnknownIssuer");
+    // The first that covers it is the one, not whichever works.
+    refused(send_to(&f, list(&[(at(good), &other), (at(good), &ours)]), to("localhost", good), b""), "certificate");
+    // Another name, and an address it isn't for.
+    let wrong = ours.serve("db.example.com", false, hello);
+    refused(send_to(&f, list(&[(at(wrong), &ours)]), to("localhost", wrong), b""), "not valid for name");
+    refused(send_to(&f, list(&[("127.0.0.1".into(), &ours)]), to("127.0.0.1", good), b""), "not valid for name");
+    let ended = ours.serve("localhost", true, hello);
+    refused(send_to(&f, list(&[(at(ended), &ours)]), to("localhost", ended), b""), "expired");
+    // Not in the clear, though the list has `*`, and by a redirect too.
+    let r = send_to(&f, list(&[(at(good), &ours)]), json!({ "url": format!("http://localhost:{good}/") }), b"");
+    assert!(said(&r).0 == "denied" && said(&r).1.contains("only https") && r.0["sent"] != true, "{}", r.0);
+    // A CA doesn't open an address.
+    let r = send_to(&f, List { rules: rules(&[&at(good)]), cas: vec![(rule(&at(good)).unwrap(), ours.pem())] }, to("localhost", good), b"");
+    assert!(said(&r).0 == "denied" && said(&r).1.contains("public internet"), "{}", r.0);
+    settled(&f);
+}
+
+/// A redirect's next hop is trusted as its own entry says, not the last's.
+#[test]
+fn a_ca_stays_behind_on_a_redirect() {
+    use crate::tls::test_ca::Ca;
+    let (a, b) = (Ca::new(), Ca::new());
+    let end = b.serve("localhost", false, |s| {
+        asked(s);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi");
+    });
+    let start = a.serve("localhost", false, move |s| {
+        let to = if asked(s).starts_with("GET /plain") { "http" } else { "https" };
+        let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nlocation: {to}://localhost:{end}/\r\ncontent-length: 0\r\n\r\n").as_bytes());
+    });
+    let f = local();
+    let go = |path: &str, cas: &[(u16, &Ca)]| {
+        let cas: Vec<_> = cas.iter().map(|(p, c)| (rule(&format!("localhost:{p}")).unwrap(), c.pem())).collect();
+        let list = List { rules: rules(&["127.0.0.0/8", "*"]), cas };
+        send_to(&f, list, json!({ "url": format!("https://localhost:{start}{path}") }), b"").0
+    };
+    assert_eq!(go("/", &[(start, &a), (end, &b)])["status"], 200);
+    let r = go("/", &[(start, &a)]);
+    assert!(r["error"].as_str().unwrap().contains("UnknownIssuer") && r["sent"] == true, "{r}");
+    assert_eq!(go("/", &[(start, &a), (end, &a)])["kind"], "failed");
+    assert_eq!(go("/plain", &[(start, &a), (end, &b)])["kind"], "denied");
+    settled(&f);
 }

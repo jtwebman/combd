@@ -2152,6 +2152,42 @@ types. A parameter goes to Postgres as text, which it reads for any type.
 - A server that isn't Postgres, but a tenant's own: types made of types
   without end, which would run the node out of stack.
 
+## Private CAs (0.2.1, piece 2; designed 2026-12-25)
+
+Every server's certificate is checked against the public roots, so a
+database or a service with a certificate from a company's own CA can't be
+reached at all.
+
+**How: a `ca` where the connection is named.** A pool has a `ca` setting. An
+entry of a `fetch` list can be a table, `{ host = "...", ca = "$X" }`, and
+its host can be a sidecar. The value is a `certificate`, a new type of var
+and secret, so one that can't be read is refused before it's kept.
+
+- It replaces the public roots for that connection, and adds nothing to any
+  other. An app that names its CA wants that server, not anyone with a
+  certificate from the internet.
+- With a `ca`, a connection is TLS or nothing. The URL can't turn that off,
+  and `http://` to such a host is refused.
+- There's no way to skip the check, and the errors don't suggest one.
+- No client certificates yet. They'd need a certificate and a key in all
+  three places, with checks and tests of their own, and nobody has asked.
+  They'd be two more settings, so nothing here has to change for them.
+
+**What can go wrong, each with a test:**
+- The wrong CA, a certificate for another name, and one that has ended: no
+  connection, and nothing of the request is sent.
+- One app's CA is trusted for another app, or for the same app's other
+  hosts. No list of trusted CAs is shared: each connection has its own.
+- TLS sessions kept for later: one made under one CA, taken up again under
+  another, would skip the check. So `fetch` keeps none for a host with a
+  `ca`, and a pool keeps its own.
+- A redirect from a host with a `ca` to one without, and back. Each hop is
+  looked up again, as its address is.
+- A `ca` opens a private address. It doesn't: the network still has to be in
+  the list, and allowed by the node's owner.
+- A private key pasted in with the certificate. It's refused.
+- The CA changes while the pool is up. The pool starts again with it.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

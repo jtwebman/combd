@@ -100,6 +100,8 @@ pub struct PoolCfg {
     /// `combd:redis`, not `combd:postgres`.
     pub redis: bool,
     pub url: String,
+    /// Who alone vouches for its server (in PEM), if not the public roots.
+    pub ca: Option<String>,
     pub max: usize,
     pub wait_ms: u64,
     pub lease_ms: u64,
@@ -119,7 +121,7 @@ impl PoolCfg {
     /// The manifest's defaults, for tests.
     #[cfg(test)]
     pub fn new(name: &str, url: &str) -> PoolCfg {
-        PoolCfg { name: name.into(), redis: url.starts_with("redis"), url: url.into(), max: 8, wait_ms: 5000, lease_ms: 60_000, idle_ms: 60_000, session_idle_ms: 60_000, statement_timeout_ms: 5000, connect_timeout_ms: 5000, retries: 3, on_manager_loss_stop: false }
+        PoolCfg { name: name.into(), redis: url.starts_with("redis"), url: url.into(), ca: None, max: 8, wait_ms: 5000, lease_ms: 60_000, idle_ms: 60_000, session_idle_ms: 60_000, statement_timeout_ms: 5000, connect_timeout_ms: 5000, retries: 3, on_manager_loss_stop: false }
     }
 }
 
@@ -140,6 +142,7 @@ impl PgCfg {
                     name: format!("{prefix}/{name}"),
                     redis,
                     url: m["url"].as_str()?.to_string(),
+                    ca: m.get("ca").and_then(|c| c.as_str()).map(String::from),
                     max: n(&p["max"]) as usize,
                     wait_ms: n(&p["wait_ms"]),
                     lease_ms: n(&p["lease_ms"]),
@@ -539,7 +542,11 @@ impl Pools {
 fn target(p: &PoolCfg) -> Result<Target, String> {
     if p.redis {
         let times = crate::redis::Times { connect: Duration::from_millis(p.connect_timeout_ms), request: Duration::from_millis(p.statement_timeout_ms) };
-        return Ok(Target::Redis(crate::redis::Target::parse(&p.url)?, times));
+        let to = crate::redis::Target::parse(&p.url)?;
+        return Ok(Target::Redis(match &p.ca {
+            Some(ca) => to.trusting(ca)?,
+            None => to,
+        }, times));
     }
     let mut pg: Config = p.url.parse().map_err(|_| "its url isn't a Postgres URL")?;
     // Startup options are what RESET (and so DISCARD ALL) goes back
@@ -551,7 +558,15 @@ fn target(p: &PoolCfg) -> Result<Target, String> {
     if pg.get_application_name().is_none() {
         pg.application_name("combd");
     }
-    Ok(Target::Pg(Box::new(pg)))
+    let tls = match &p.ca {
+        // Over TLS, whatever the URL says.
+        Some(ca) => {
+            pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+            crate::tls::trusting(ca, false)?
+        }
+        None => crate::s3::tls_config(),
+    };
+    Ok(Target::Pg(Box::new(pg), tls))
 }
 
 /// The catalog entry naming a pool's manager: `<org>/<app>#pool/<pool>`.
@@ -1298,14 +1313,13 @@ impl Agent {
 const DEFER: Duration = Duration::from_millis(2);
 
 /// A connection, its I/O running on `rt`. `sslmode=require` in the URL:
-/// TLS, and the server's certificate checked against the public roots
-/// (stricter than libpq's require, which doesn't check). ponytail: public
-/// roots only; a private CA (RDS's) needs a pool setting for it. Otherwise
-/// plain, as libpq's prefer falls back to.
-pub fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
+/// TLS, and the server's certificate checked as `tls` says (stricter than
+/// libpq's require, which doesn't check). Otherwise plain, as libpq's prefer
+/// falls back to.
+pub fn connect(rt: &tokio::runtime::Runtime, pg: &Config, tls: &Arc<rustls::ClientConfig>) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
     let (notes, heard) = Notes::new();
     if matches!(pg.get_ssl_mode(), tokio_postgres::config::SslMode::Require) {
-        let (c, conn) = rt.block_on(pg.connect(tokio_postgres_rustls::MakeRustlsConnect::new((*crate::s3::tls_config()).clone())))?;
+        let (c, conn) = rt.block_on(pg.connect(tokio_postgres_rustls::MakeRustlsConnect::new((**tls).clone())))?;
         rt.spawn(async move {
             let mut conn = conn;
             while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
@@ -1325,10 +1339,16 @@ pub fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<(tokio_postg
     }
 }
 
+/// Why it didn't connect, for the node's log: on its own, the client says only
+/// what it was doing ("error performing TLS handshake").
+fn why(e: &tokio_postgres::Error) -> String {
+    std::error::Error::source(e).map_or_else(|| e.to_string(), |s| format!("{e}: {s}"))
+}
+
 /// What a pool's members connect to: Postgres here, Redis in `redis.rs`.
 #[derive(Clone)]
 enum Target {
-    Pg(Box<Config>),
+    Pg(Box<Config>, Arc<rustls::ClientConfig>),
     Redis(crate::redis::Target, crate::redis::Times),
 }
 
@@ -1440,18 +1460,18 @@ impl Target {
                     }
                 }
             },
-            Target::Pg(pg) => {
+            Target::Pg(pg, tls) => {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| false)?;
                 let pg = egress.map_or(Ok((**pg).clone()), |e| e.pin(pg)).map_err(|e| {
                     eprintln!("combd     postgres: won't connect: {e}");
                     false
                 })?;
                 loop {
-                    match connect(&rt, &pg) {
+                    match connect(&rt, &pg, tls) {
                         Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false, notes })),
                         Err(e) => {
                             let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
-                            if !again(full, "postgres", e.to_string()) {
+                            if !again(full, "postgres", why(&e)) {
                                 return Err(full);
                             }
                         }
@@ -1720,8 +1740,51 @@ mod tls_tests {
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let sep = if url.contains('?') { '&' } else { '?' };
-        assert!(connect(&rt, &url.parse().unwrap()).is_ok(), "plain");
-        let e = connect(&rt, &format!("{url}{sep}sslmode=require").parse().unwrap()).err().expect("require: no TLS, no connection");
+        assert!(connect(&rt, &url.parse().unwrap(), &crate::s3::tls_config()).is_ok(), "plain");
+        let e = connect(&rt, &format!("{url}{sep}sslmode=require").parse().unwrap(), &crate::s3::tls_config()).err().expect("require: no TLS, no connection");
         assert!(e.to_string().to_lowercase().contains("tls"), "{e}");
+    }
+
+    /// A pool's `ca` alone vouches for its server: over TLS, whatever its URL
+    /// says, and only for the pool that has it.
+    #[test]
+    fn a_private_ca() {
+        use crate::tls::test_ca::Ca;
+        use std::io::{Read, Write};
+        let (ours, other) = (Ca::new(), Ca::new());
+        // As much of Postgres as a connect needs: yes to TLS, then come in.
+        let server = |name: &str, ended| {
+            let yes = |s: &mut std::net::TcpStream| {
+                let mut ask = [0u8; 8];
+                s.read_exact(&mut ask).unwrap();
+                assert_eq!(ask, [0, 0, 0, 8, 4, 210, 22, 47], "it asked for TLS first");
+                s.write_all(b"S").unwrap();
+            };
+            let come_in = |s: &mut dyn crate::tls::test_ca::Both| {
+                let _ = s.read(&mut [0u8; 1024]);
+                let _ = s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I");
+                let _ = s.flush();
+            };
+            ours.serve_after(name, ended, yes, come_in)
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let open = |port: u16, more: &str, ca: Option<&Ca>| {
+            let cfg = PoolCfg { ca: ca.map(Ca::pem), ..PoolCfg::new("acme/shop/main", &format!("postgres://u:sekret@localhost:{port}/x{more}")) };
+            let Ok(Target::Pg(pg, tls)) = target(&cfg) else { panic!("no target") };
+            connect(&rt, &pg, &tls).map(|_| ()).map_err(|e| why(&e))
+        };
+        let good = server("localhost", false);
+        for url in ["?sslmode=require", "", "?sslmode=disable"] {
+            assert_eq!(open(good, url, Some(&ours)), Ok(()), "{url}");
+        }
+        let need = "?sslmode=require";
+        for (port, ca, why) in [(good, None, "UnknownIssuer"), (good, Some(&other), "certificate"), (server("db.example.com", false), Some(&ours), "not valid for name"), (server("localhost", true), Some(&ours), "expired")] {
+            let e = open(port, need, ca).unwrap_err();
+            assert!(e.contains(why) && !e.contains("sekret"), "want {why}: {e}");
+        }
+        // Another CA is another pool: the old one's connections go.
+        let cfg = |ca: &Ca| PoolCfg { ca: Some(ca.pem()), ..PoolCfg::new("main", "postgres://u@h/x") };
+        assert!(cfg(&ours) == cfg(&ours) && cfg(&ours) != cfg(&other));
+        assert!(target(&PoolCfg { ca: Some("ca.pem".into()), ..PoolCfg::new("main", "postgres://u@h/x") }).is_err());
     }
 }

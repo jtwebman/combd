@@ -82,6 +82,24 @@ pub fn client(pq: bool) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::W
     rustls::ClientConfig::builder_with_provider(provider(pq)).with_protocol_versions(versions(pq)).expect("TLS versions")
 }
 
+/// For connections to one server that an app has its own CA for: only the
+/// certificates in `pem` vouch for it, not the public roots. Never one
+/// config for two CAs: a session it keeps skips the check when it's resumed.
+pub fn trusting(pem: &str, pq: bool) -> Result<Arc<rustls::ClientConfig>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    if pem.contains("PRIVATE KEY") {
+        return Err("there's a private key in it: only the CA's certificate goes there".into());
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        roots.add(c.map_err(|_| "it isn't whole PEM")?).map_err(|_| "a certificate in it can't be read")?;
+    }
+    if roots.is_empty() {
+        return Err("there's no certificate in it (PEM, -----BEGIN CERTIFICATE-----)".into());
+    }
+    Ok(Arc::new(client(pq).with_root_certificates(roots).with_no_client_auth()))
+}
+
 pub struct Tls {
     conn: UnbufferedServerConnection,
     /// Encrypted bytes from the socket, not processed yet.
@@ -277,6 +295,80 @@ mod tests {
         assert_eq!(Pq::parse(" fetch, wire,"), p(false, true, true));
         for bad in ["1", "Edge", "edge wire", "edge,wires", "require"] {
             assert!(Pq::parse(bad).is_err(), "{bad}");
+        }
+    }
+}
+
+/// CAs for tests, and servers with certificates from them.
+#[cfg(test)]
+pub mod test_ca {
+    use super::*;
+
+    pub struct Ca {
+        cert: rcgen::Certificate,
+        key: rcgen::KeyPair,
+    }
+
+    pub trait Both: Read + Write {}
+    impl<T: Read + Write> Both for T {}
+
+    impl Ca {
+        /// (Each with the same name, so only its key tells one from another.)
+        pub fn new() -> Ca {
+            let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            p.distinguished_name.push(rcgen::DnType::CommonName, "a CA of our own");
+            let key = rcgen::KeyPair::generate().unwrap();
+            Ca { cert: p.self_signed(&key).unwrap(), key }
+        }
+
+        pub fn pem(&self) -> String {
+            self.cert.pem()
+        }
+
+        /// A server at a port of 127.0.0.1, with a certificate for `name`:
+        /// `f` has each connection, once its handshake is done.
+        pub fn serve(&self, name: &str, ended: bool, f: impl Fn(&mut dyn Both) + Send + 'static) -> u16 {
+            self.serve_after(name, ended, |_| {}, f)
+        }
+
+        /// The same, with `before` on the bare socket first.
+        pub fn serve_after(&self, name: &str, ended: bool, before: impl Fn(&mut std::net::TcpStream) + Send + 'static, f: impl Fn(&mut dyn Both) + Send + 'static) -> u16 {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut p = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+            if ended {
+                p.not_after = rcgen::date_time_ymd(2026, 1, 1);
+            }
+            let cert = p.signed_by(&key, &self.cert, &self.key).unwrap();
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+            let cfg = Arc::new(server(false).with_no_client_auth().with_single_cert(vec![cert.der().clone()], key.into()).unwrap());
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for s in l.incoming() {
+                    let Ok(mut s) = s else { return };
+                    before(&mut s);
+                    let mut c = rustls::ServerConnection::new(cfg.clone()).unwrap();
+                    while c.is_handshaking() && c.complete_io(&mut s).is_ok() {}
+                    if !c.is_handshaking() {
+                        f(&mut rustls::StreamOwned::new(c, s));
+                    }
+                }
+            });
+            port
+        }
+    }
+
+    #[test]
+    fn a_ca_is_read_strictly() {
+        let (a, b) = (Ca::new().pem(), Ca::new().pem());
+        assert!(trusting(&a, false).is_ok() && trusting(&format!("# old\n{a}\n# new\n{b}"), true).is_ok());
+        let key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        let half = &a[..a.len() / 2];
+        let odd = "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n";
+        for (bad, why) in [("", "no certificate"), ("ca.pem", "no certificate"), (half, "whole PEM"), (odd, "can't be read"), (&key, "private key"), (&format!("{a}{key}"), "private key"), (&format!("{a}{odd}"), "can't be read"), (&format!("{a}{half}"), "whole PEM")] {
+            let e = trusting(bad, false).err().unwrap_or_else(|| panic!("{bad} was taken"));
+            assert!(e.contains(why) && !e.contains("aGVs"), "{e}");
         }
     }
 }

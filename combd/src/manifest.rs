@@ -60,6 +60,8 @@ pub enum Ty {
     Bool,
     Datetime,
     Url,
+    /// One or more, in PEM: a private CA's.
+    Cert,
     /// Of text: a setting's only.
     List,
     Enum(Vec<String>),
@@ -115,6 +117,9 @@ pub struct Process {
     pub callers: Vec<String>,
     /// The hosts it may reach over HTTP (`fetch`): none, unless it says.
     pub fetch: Vec<crate::fetch::Rule>,
+    /// The CA of each entry there that has one: the certificates (in PEM), or
+    /// until it's resolved, maybe the var or secret they're in.
+    pub fetch_ca: Vec<(crate::fetch::Rule, Json)>,
     /// When it's run on its own (`cron`, `cron.rs`): `minute hour day month
     /// weekday`, in UTC. Each is checked, and there once.
     pub cron: Vec<String>,
@@ -184,6 +189,7 @@ fn schema(kind: &str) -> Option<&'static str> {
         "combd:postgres" => {
             r#"
             url = { type = "url" }
+            "ca?" = { type = "certificate" }
             "connection.timeout_ms" = { type = "int", min = 1, max = 600000, default = 5000 }
             "connection.retries" = { type = "int", min = 0, max = 10, default = 3 }
             statement_timeout_ms = { type = "int", min = 1, max = 3600000, default = 5000 }
@@ -192,6 +198,7 @@ fn schema(kind: &str) -> Option<&'static str> {
         "combd:redis" => {
             r#"
             url = { type = "url" }
+            "ca?" = { type = "certificate" }
             "connection.timeout_ms" = { type = "int", min = 1, max = 600000, default = 5000 }
             "connection.retries" = { type = "int", min = 0, max = 10, default = 3 }
             timeout_ms = { type = "int", min = 1, max = 3600000, default = 5000 }
@@ -731,7 +738,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             check_settings(&at, &both, &flat, &names, &mut errs);
             let (mine, mut theirs): (BTreeMap<_, _>, BTreeMap<_, _>) = flat.into_iter().partition(|(k, _)| conn.contains_key(k));
             theirs.insert("member".into(), Json::String(pname.clone()));
-            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![], cron: vec![], subscribers: vec![] });
+            processes.insert(pname.clone(), Process { kind: module, settings: mine, routes: vec![], callers: vec![], fetch: vec![], fetch_ca: vec![], cron: vec![], subscribers: vec![] });
             pools.insert(pname.clone(), Pool { settings: theirs, owners: callers });
             continue;
         }
@@ -783,14 +790,28 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         if flat.get("placement").and_then(Json::as_str) == Some("pin") && !flat.contains_key("pin") {
             errs.push(format!("{at}.pin: placement = \"pin\" needs it: which regions (or areas), e.g. pin = \"fra1\""));
         }
-        let mut fetch = vec![];
-        match fetch_v.as_ref().map(|v| v.as_array().and_then(|a| a.iter().map(Json::as_str).collect::<Option<Vec<_>>>())) {
+        let (mut fetch, mut fetch_ca) = (vec![], vec![]);
+        // Each is a host, or `{ host, ca }`.
+        let entry = |v: &Json| match v {
+            Json::Object(m) if m.len() == 2 => Some((m.get("host")?.as_str()?.to_string(), Some(m.get("ca")?.clone()))),
+            v => Some((v.as_str()?.to_string(), None)),
+        };
+        match fetch_v.as_ref().map(|v| v.as_array().and_then(|a| a.iter().map(entry).collect::<Option<Vec<_>>>())) {
             None => {}
-            Some(None) => errs.push(format!("{at}.fetch: want a list of hosts, like [\"api.example.com\"]")),
+            Some(None) => errs.push(format!("{at}.fetch: want a list of hosts, like [\"api.example.com\"], each may be {{ host = \"...\", ca = \"$CA\" }}")),
             Some(Some(list)) => {
-                for h in list {
-                    match crate::fetch::rule(h) {
-                        Ok(r) => fetch.push(r),
+                for (h, ca) in list {
+                    match crate::fetch::rule(&h) {
+                        Ok(crate::fetch::Rule::Any) if ca.is_some() => errs.push(format!("{at}.fetch: \"*\": a ca is for the hosts it signs for: name them")),
+                        Ok(r) => {
+                            if let Some(ca) = ca {
+                                // (Its type, as a pool's.)
+                                let takes = settings_of("combd:postgres").into_iter().filter(|(k, _)| k == "ca").collect();
+                                check_settings(&format!("{at}.fetch: {h:?}"), &takes, &BTreeMap::from([("ca".into(), ca.clone())]), &names, &mut errs);
+                                fetch_ca.push((r.clone(), ca));
+                            }
+                            fetch.push(r);
+                        }
                         Err(e) => errs.push(format!("{at}.fetch: {h:?}: {e}")),
                     }
                 }
@@ -816,7 +837,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         // How it runs, as the host reads it.
         flat.insert("durable".into(), Json::Bool(durable));
         flat.insert("socket".into(), Json::Bool(*ty == "ws"));
-        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, cron, subscribers });
+        processes.insert(pname.clone(), Process { kind: module, settings: flat, routes, callers, fetch, fetch_ca, cron, subscribers });
     }
     // A queue calls its consumer, and its dead letters' queue. (Written out:
     // who may reach whom doesn't change with the environment.)
@@ -871,7 +892,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
             p.callers.push(crate::cron::PROC.into());
         }
         let settings = BTreeMap::from([("durable".into(), Json::Bool(true)), ("socket".into(), Json::Bool(false))]);
-        processes.insert(crate::cron::PROC.into(), Process { kind: crate::cron::KIND.name.into(), settings, routes: vec![], callers: vec![], fetch: vec![], cron, subscribers: vec![] });
+        processes.insert(crate::cron::PROC.into(), Process { kind: crate::cron::KIND.name.into(), settings, routes: vec![], callers: vec![], fetch: vec![], fetch_ca: vec![], cron, subscribers: vec![] });
     }
     for p in processes.values() {
         for r in &p.routes {
@@ -1039,10 +1060,11 @@ fn spec(side: Side, key: &str, v: &Json) -> Result<(String, Spec), String> {
                 Some("bool") => Ty::Bool,
                 Some("datetime") => Ty::Datetime,
                 Some("url") => Ty::Url,
+                Some("certificate") => Ty::Cert,
                 Some("list") if side == Side::Setting => Ty::List,
                 Some("enum") if matches!(s.ty, Ty::Enum(_)) => s.ty.clone(),
                 Some("enum") => return Err("an enum needs values".into()),
-                Some(t) => return Err(format!("type {t:?}: string, int, float, bool, datetime, url, or enum")),
+                Some(t) => return Err(format!("type {t:?}: string, int, float, bool, datetime, url, certificate, or enum")),
                 None if side == Side::Secret => Ty::Str,
                 None => match &s.default {
                     Some(d) => infer(d).ok_or("say its type")?,
@@ -1103,6 +1125,7 @@ fn ty_name(t: &Ty) -> &'static str {
         Ty::Bool => "bool",
         Ty::Datetime => "datetime",
         Ty::Url => "url",
+        Ty::Cert => "certificate",
         Ty::List => "a list of text",
         Ty::Enum(_) => "enum",
     }
@@ -1112,7 +1135,7 @@ fn ty_name(t: &Ty) -> &'static str {
 pub fn check_value(s: &Spec, v: &Json) -> Result<(), String> {
     let want = || format!("want {}, got {v}", ty_name(&s.ty));
     match &s.ty {
-        Ty::Str | Ty::Datetime | Ty::Url => {
+        Ty::Str | Ty::Datetime | Ty::Url | Ty::Cert => {
             let t = v.as_str().ok_or_else(want)?;
             if t.len() > MAX_VALUE {
                 return Err(format!("{} bytes: at most {MAX_VALUE}", t.len()));
@@ -1133,6 +1156,9 @@ pub fn check_value(s: &Spec, v: &Json) -> Result<(), String> {
             }
             if s.ty == Ty::Url && !url(t) {
                 return Err(format!("{t:?}: want a URL like scheme://host/..."));
+            }
+            if s.ty == Ty::Cert {
+                crate::tls::trusting(t, false)?;
             }
             if let Some(p) = &s.pattern {
                 if !p.is_match(t) {
@@ -1406,7 +1432,10 @@ impl Manifest {
                 if p.kind.starts_with("combd:") {
                     settings.extend(fill(&at, &p.kind, &p.settings, &mut errs));
                 }
-                (n.clone(), Process { settings, ..p.clone() })
+                // One that's optional and not set: the public roots, as if it wasn't there.
+                let ca = |v: &Json| reference(v).map_or_else(|| Some(literal(v)), |n| values.get(n).cloned());
+                let fetch_ca = p.fetch_ca.iter().filter_map(|(r, v)| Some((r.clone(), ca(v)?))).collect();
+                (n.clone(), Process { settings, fetch_ca, ..p.clone() })
             })
             .collect();
         let pools = self.pools.iter().map(|(n, p)| (n.clone(), Pool { settings: fill(&format!("pool.{n}"), "combd:pool", &p.settings, &mut errs), owners: p.owners.clone() })).collect();
@@ -1523,6 +1552,48 @@ pool:
         for (http, pool, why) in [("fetch = \"*\"", "", "want a list"), ("fetch = [1]", "", "want a list"), ("fetch = [\"https://a.com\"]", "", "http.api.fetch: \"https://a.com\""), ("", "fetch = [\"*\"]", "a pool makes no HTTP requests")] {
             let errs = m(http, pool).unwrap_err().join("; ");
             assert!(errs.contains(why), "{http} {pool}: {errs}");
+        }
+    }
+
+    /// A `ca` is a certificate, or a var or secret that is one, and it goes
+    /// with its own pool or host.
+    #[test]
+    fn a_ca_is_a_certificates() {
+        let (one, two) = (crate::tls::test_ca::Ca::new().pem(), crate::tls::test_ca::Ca::new().pem());
+        let m = |fetch: &str, ca: &str| {
+            let t = format!("[app]\nname = \"a\"\n[secrets]\nCA = {{ secret = \"ca\", type = \"certificate\" }}\n\"MAYBE?\" = {{ secret = \"maybe\", type = \"certificate\" }}\nTEXT = \"text\"\n[http.api]\nmodule = \"m\"\nroutes = [\"/*\"]\nfetch = [{fetch}]\n[pool.main]\nmodule = \"combd:postgres\"\nurl = \"postgres://h/d\"\ncallers = [\"api\"]\n{ca}\n[pool.cache]\nmodule = \"combd:redis\"\nurl = \"redis://h\"\ncallers = [\"api\"]");
+            from_tree(&tree_of("toml", &t).unwrap(), &|_| true)
+        };
+        let (host, far) = (crate::fetch::rule("b.com").unwrap(), crate::fetch::rule("sidecar:rec").unwrap());
+        let all = m(r#""a.com", { host = "b.com", ca = "$CA" }, { host = "sidecar:rec", ca = "$MAYBE" }"#, "ca = \"$MAYBE\"").unwrap();
+        assert_eq!(all.processes["api"].fetch.len(), 3, "each is in the list too");
+        let r = all.resolve(&env(&[], &[("ca", &one), ("text", "x"), ("maybe", &two)])).unwrap();
+        assert_eq!(r.processes["api"].fetch_ca, [(host.clone(), one.clone().into()), (far, two.clone().into())]);
+        let pools = |r: &Resolved| crate::pg::PgCfg::from_manifest(r, "o/a").unwrap().pools.into_iter().map(|p| (p.name, p.ca)).collect::<Vec<_>>();
+        assert_eq!(pools(&r), [("o/a/cache".to_string(), None), ("o/a/main".into(), Some(two))], "one pool's isn't the other's");
+        let r = all.resolve(&env(&[], &[("ca", &one), ("text", "x")])).unwrap();
+        assert_eq!((r.processes["api"].fetch_ca.len(), pools(&r)[1].1.is_none()), (1, true), "not set: the public roots");
+        // A bad one is refused as it's set, and it isn't shown.
+        assert!(all.secret_value("ca", Some(&one)).is_ok());
+        for bad in ["sekret", "", &one[..200]] {
+            let e = all.secret_value("ca", Some(bad)).unwrap_err() + &all.resolve(&env(&[], &[("ca", bad), ("text", "x")])).unwrap_err();
+            assert!(e.contains("valid certificate") && !e.contains("sekret"), "{e}");
+        }
+        for (fetch, ca, why) in [
+            (r#"{ host = "*", ca = "$CA" }"#, "", "name them"),
+            (r#"{ host = "b.com", ca = "$TEXT" }"#, "", "wants certificate, $TEXT is string"),
+            (r#"{ host = "b.com", ca = "$NO" }"#, "", "isn't declared"),
+            (r#"{ host = "b.com", ca = "ca.pem" }"#, "", "no certificate in it"),
+            (r#"{ host = "b.com" }"#, "", "want a list"),
+            (r#"{ host = "b.com", verify = false }"#, "", "want a list"),
+            (r#"{ host = "b.com", ca = "$CA", verify = false }"#, "", "want a list"),
+            (r#"{ host = "https://b.com", ca = "$CA" }"#, "", "want a host"),
+            ("", "ca = \"$TEXT\"", "wants certificate"),
+            ("", "ca = false", "want certificate"),
+            ("", "verify = false", "unknown setting"),
+        ] {
+            let e = m(fetch, ca).unwrap_err().join("; ");
+            assert!(e.contains(why), "{fetch} {ca}: {e}");
         }
     }
 

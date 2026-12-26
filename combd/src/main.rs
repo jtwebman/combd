@@ -1523,6 +1523,7 @@ mod tests {
 
     mod sdk;
     mod sidecar;
+    mod ca;
 
     const REQS: [&str; 5] = ["hello", "fib 20", "sieve 10000", "sort 5000", "nope"];
 

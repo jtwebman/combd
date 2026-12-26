@@ -494,7 +494,7 @@ mod tests {
         }
         fn at(url: &str) -> Result<Db, tokio_postgres::Error> {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let c = crate::pg::connect(&rt, &url.parse().unwrap())?.0;
+            let c = crate::pg::connect(&rt, &url.parse().unwrap(), &crate::s3::tls_config())?.0;
             Ok(Db { rt, c, stmts: Stmts::new() })
         }
         fn run(&mut self, req: &[u8]) -> Vec<u8> {
