@@ -131,7 +131,18 @@ the connection closes after it.
 About 256 KB each way is held per request, however big the body. A client
 that sends or takes nothing for 30 s is given up on.
 
-Durable objects, event modules, and `call` have whole bodies only. In a
+[Event cells](#event-cells) stream too, with calls of their own
+([the ABI](languages.md#event-cells), or [`task::stream`](rust-sdk.md#streams-stream)
+in Rust), and that's what to use for answers that stay open, such as
+server-sent events: one instance has many, and a slow client holds up none of
+the others. A stream may last as long as its client keeps up. Only time its
+handler spends on something else counts towards the 30 s (or `timeout_ms`) a
+request has.
+
+An answer that's still open when you deploy goes on with the old version
+until it ends.
+
+Durable objects and `call` have whole bodies only. In a
 request that came by `call`, these calls say -1 at once: the body is in the
 line, and what `handle` returns is the answer. An object
 runs one request at a time, so a slow phone's upload would hold up everyone

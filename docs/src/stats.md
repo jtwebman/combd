@@ -127,6 +127,31 @@ printed, so a Rust panic's message shows up beside it:
 object "acme/shop/cart/42" trapped: unreachable (panicked at src/lib.rs:12: ...)
 ```
 
+### What apps print
+
+What an app writes to stdout or stderr goes to the same log as it runs, a
+line at a time, with its org, app, and process:
+
+```text
+app       acme/shop/web: order 42 paid
+```
+
+- Every line an app prints starts that way, so none can pass for one of
+  combd's. Colors are left out, and other control characters are written
+  out, like `\u{1b}`.
+- A line over 16 KB goes in pieces, each marked the same way.
+- An app may print 256 KB a second on each node, and 2 MB at once after a
+  quiet time. Past that its lines are dropped, and combd says how many:
+
+```text
+combd     acme/shop: 1204 lines it printed were dropped: over 256 KB a second
+```
+
+- Anyone who can read the node's log can read what every app on it prints.
+  Don't print secrets.
+- A Rust app needs the `wasm32-wasip1` target, which `combd new` sets. See
+  [The Rust SDK](rust-sdk.md).
+
 ## From outside
 
 `GET /_combd/ping` answers `{}` and is cheap. The arena's scripts wait on

@@ -18,8 +18,11 @@ pub struct HostState {
     pub counter: i64,
     /// The app's env vars (`NAME=value`), for WASI's `environ_get`.
     pub environ: Arc<Vec<Vec<u8>>>,
-    /// stdout and stderr, capped at `MAX_OUT`.
+    /// The last of stdout and stderr (at most `MAX_OUT`), for a crash's line.
     pub out: Vec<u8>,
+    /// Where they go as they're written (`applog.rs`), and a line not whole yet.
+    pub log: Option<Arc<crate::applog::Log>>,
+    pub line: Vec<u8>,
     /// A Durable Object's storage. Cells without it get an error from `sql`.
     pub db: Option<Arc<Mutex<Db>>>,
     /// Its id, as its callers write it (`object_id`).
@@ -66,6 +69,13 @@ pub struct HostState {
 /// import, one of combd's own directly (`builtin.rs`; not while it holds
 /// `db`'s lock).
 impl HostState {
+    /// It returned, or crashed: what it left without a newline is a line.
+    pub fn end_line(&mut self) {
+        if let Some(log) = &self.log {
+            crate::applog::end(log, &mut self.line);
+        }
+    }
+
     pub fn set_alarm(&mut self, at: Option<i64>) -> Result<(), String> {
         let db = self.db.as_ref().ok_or("alarm_set: this cell has no storage")?;
         db.lock().unwrap().set_alarm(at).map_err(|e| format!("alarm_set: {e}"))?;
@@ -114,6 +124,10 @@ pub enum EvAction {
     /// Nobody waits for a ticket any more: its place goes to another, and
     /// what comes of it is dropped.
     Cancel(u64, u64),
+    /// Request `req`'s answer begins, with this status and these headers.
+    Start(u64, Vec<u8>),
+    /// Its answer, which has begun, won't be whole.
+    Cut(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +139,10 @@ pub enum AsyncOp {
     Call(Vec<u8>),
     /// An HTTP request to the outside (`fetch.rs`).
     Fetch(Vec<u8>),
+    /// A stream's (`stream_mb`): the next of its request's body, at most
+    /// this many bytes; more of its answer's.
+    BodyRead(usize),
+    AnswerWrite(Vec<u8>),
 }
 
 /// What one callback may ask for, so a loop in a cell can't flood the host.
@@ -474,7 +492,13 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // ticket at once, and `on_event(ticket, len)` comes back with its
         // data, read by `ev_read(ptr, cap)`. A ticket of 0: unknown request.
         // `cancel_async(req, ticket)`: it needn't come back.
-        ("combd", name @ ("respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async")) => {
+        // Streams (`stream_mb`): `body_read_async(req, cap)` and
+        // `answer_write_async(req, ptr, len)`, one of each at a time. Their
+        // data starts with how it went: 0, done (the body's bytes follow);
+        // 1, that was all of the body; 2, the client is gone.
+        // `answer_start_async(req, ptr, len)` begins the answer, `respond`
+        // ends it, and `answer_cut_async(req)` says it won't be whole.
+        ("combd", name @ ("body_read_async" | "answer_start_async" | "answer_write_async" | "answer_cut_async" | "respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async")) => {
             let req = arg(0)?;
             if !st.ev_reqs.contains(&req) {
                 0
@@ -483,7 +507,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
             } else {
                 let len = match name {
                     "pg_query_async" => arg(3)?,
-                    "respond" | "pg_open_async" | "call_async" | "send_async" | "fetch_async" => arg(2)?,
+                    "respond" | "pg_open_async" | "call_async" | "send_async" | "fetch_async" | "answer_start_async" | "answer_write_async" => arg(2)?,
                     _ => 0,
                 };
                 if st.ev_bytes.saturating_add(len as usize) > MAX_WS_OUT {
@@ -511,6 +535,16 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                     "pg_query_async" => ticket(AsyncOp::PgQuery(arg(1)?, read(arg(2)?, arg(3)?, 1 << 20)?), st),
                     "call_async" => ticket(AsyncOp::Call(read(arg(1)?, arg(2)?, 1 << 20)?), st),
                     "fetch_async" => ticket(AsyncOp::Fetch(read(arg(1)?, arg(2)?, crate::fetch::MAX_ASK)?), st),
+                    "body_read_async" => ticket(AsyncOp::BodyRead(arg(1)? as u32 as usize), st),
+                    "answer_write_async" => ticket(AsyncOp::AnswerWrite(read(arg(1)?, arg(2)?, 1 << 20)?), st),
+                    "answer_start_async" => {
+                        st.ev_out.push(EvAction::Start(req, read(arg(1)?, arg(2)?, 1 << 20)?));
+                        1
+                    }
+                    "answer_cut_async" => {
+                        st.ev_out.push(EvAction::Cut(req));
+                        1
+                    }
                     "cancel_async" => {
                         st.ev_out.push(EvAction::Cancel(req, arg(1)?));
                         1
@@ -579,13 +613,19 @@ fn wasi_run(name: &str, a: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> u64
             let Some(iovs) = mem.read(arg(1), arg(2) * 8) else { return EFAULT };
             let mut total = 0u32;
             for iov in iovs.chunks_exact(8) {
-                // Copy only what still fits under the cap: the cell's fuel
-                // doesn't pay for host time, and a buffer can be all of memory.
-                let room = MAX_OUT.saturating_sub(st.out.len()) as u32;
-                let len = u32_at(iov, 4);
-                let Some(bytes) = mem.read(u32_at(iov, 0), len.min(room)) else { return EFAULT };
+                // At most `MAX_OUT / 2` a call, as WASI allows (the caller
+                // writes the rest with another): the cell's fuel doesn't pay
+                // for host time, and a buffer can be all of memory.
+                let len = u32_at(iov, 4).min((MAX_OUT / 2) as u32 - total);
+                let Some(bytes) = mem.read(u32_at(iov, 0), len) else { return EFAULT };
+                if st.out.len() + bytes.len() > MAX_OUT {
+                    st.out.drain(..st.out.len() - MAX_OUT / 2);
+                }
                 st.out.extend_from_slice(&bytes);
-                total = total.saturating_add(len);
+                if let Some(log) = &st.log {
+                    crate::applog::print(log, &mut st.line, &bytes);
+                }
+                total += len;
             }
             put(mem, arg(3), &total.to_le_bytes())
         }
@@ -638,6 +678,9 @@ fn wasi_run(name: &str, a: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> u64
             OK
         }
         "sched_yield" => OK,
+        // No folder was opened for it. (Said another way, as "not
+        // supported", libc's first look at any file ends the program.)
+        "fd_prestat_get" | "fd_prestat_dir_name" => EBADF,
         "args_get" => OK,
         n if n.starts_with("path_") => ENOTCAPABLE,
         _ => ENOSYS,

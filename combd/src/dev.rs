@@ -45,7 +45,33 @@ opt-level = "s"
 lto = true
 panic = "abort"
 strip = true
+
+# What `combd build` builds for: the one where Rust's clocks and println! work.
+[package.metadata.combd]
+target = "wasm32-wasip1"
 "#;
+
+/// What an app is built for unless its Cargo.toml says (`target`). Apps made
+/// before 0.2.1 say nothing, and build as they did.
+const OLD: &str = "wasm32-unknown-unknown";
+const NEW: &str = "wasm32-wasip1";
+
+/// What this crate says to build for: `[package.metadata.combd] target`.
+fn target(cargo: &toml::Table) -> Result<Option<&str>, String> {
+    let Some(t) = cargo["package"].get("metadata").and_then(|m| m.get("combd")).and_then(|c| c.get("target")) else { return Ok(None) };
+    match t.as_str() {
+        Some(t) if t == OLD || t == NEW => Ok(Some(t)),
+        _ => Err(format!("Cargo.toml: package.metadata.combd.target is {t}: want {NEW:?} or {OLD:?}")),
+    }
+}
+
+/// `target` isn't there for the Rust that builds `dir`. (`false`, too, if
+/// rustc can't say: then cargo does.)
+fn missing(dir: &Path, target: &str) -> bool {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let out = std::process::Command::new(rustc).args(["--print", "target-libdir", "--target", target]).current_dir(dir).output();
+    out.is_ok_and(|o| o.status.success() && !Path::new(String::from_utf8_lossy(&o.stdout).trim()).exists())
+}
 
 const LIB: &str = r##"//! NAME: a page (`web`, stateless) and a counter (`counter`, a durable
 //! object: one per id, each with its own SQLite). See combd.toml.
@@ -108,25 +134,33 @@ pub fn new(parent: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `combd build [dir]`: its crate, for wasm32, into `modules/<package>.wasm`
+/// `combd build [dir]`: its crate, for wasm32 (`target`), into `modules/<package>.wasm`
 /// (where `module = "<package>"` in combd.toml finds it).
 pub fn build(dir: &Path) -> Result<(), String> {
     let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{}: {e}", dir.join("Cargo.toml").display()))?;
     let pkg: toml::Table = toml::from_str(&cargo).map_err(|e| format!("Cargo.toml: {e}"))?;
     let name = pkg.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).ok_or("Cargo.toml: no package name")?.to_string();
+    let said = target(&pkg)?;
+    let target = said.unwrap_or(OLD);
+    if missing(dir, target) {
+        return Err(format!("this Rust can't build for {target} yet. Add it, once:\n  rustup target add {target}"));
+    }
     let status = std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-        .args(["build", "--release", "--target", "wasm32-unknown-unknown"])
+        .args(["build", "--release", "--target", target])
         .current_dir(dir)
         .status()
         .map_err(|e| format!("cargo: {e} (combd builds Rust apps with cargo: https://rustup.rs)"))?;
     if !status.success() {
-        return Err("cargo build failed (is the target there? rustup target add wasm32-unknown-unknown)".into());
+        return Err("cargo build failed".into());
     }
-    let wasm = dir.join(format!("target/wasm32-unknown-unknown/release/{}.wasm", name.replace('-', "_")));
+    let wasm = dir.join(format!("target/{target}/release/{}.wasm", name.replace('-', "_")));
     std::fs::create_dir_all(dir.join("modules")).map_err(|e| e.to_string())?;
     let to = dir.join(format!("modules/{name}.wasm"));
     std::fs::copy(&wasm, &to).map_err(|e| format!("{}: {e}", wasm.display()))?;
     println!("built {}", to.display());
+    if said.is_none() {
+        println!("for {OLD}, where Rust's clocks panic and println! goes nowhere. For {NEW}, where they work, add to Cargo.toml:\n  [package.metadata.combd]\n  target = \"{NEW}\"");
+    }
     Ok(())
 }
 
@@ -146,6 +180,12 @@ mod tests {
         std::fs::write(app.join("modules/hello-app.wasm"), b"").unwrap();
         let m = crate::manifest::load(&app).unwrap().unwrap();
         assert!(m.processes.contains_key("web") && m.processes.contains_key("counter"));
+        // It's built for wasm32-wasip1; one that says nothing, as before.
+        let cargo = std::fs::read_to_string(app.join("Cargo.toml")).unwrap();
+        let read = |c: &str| super::target(&toml::from_str(c).unwrap()).map(|t| t.map(String::from));
+        assert_eq!(read(&cargo), Ok(Some("wasm32-wasip1".into())));
+        assert_eq!(read(cargo.split("# What `combd").next().unwrap()), Ok(None));
+        assert!(read("[package]\nname = \"a\"\n[package.metadata.combd]\ntarget = \"wasm64\"").unwrap_err().contains("wasm64"));
         assert!(super::new(&dir.0, "Bad Name").is_err());
         assert!(super::new(&dir.0, "hello-app").is_err(), "already there");
     }

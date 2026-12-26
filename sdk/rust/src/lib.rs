@@ -21,7 +21,7 @@
 //! cell!(handle);
 //! ```
 //!
-//! Build it for `wasm32-unknown-unknown` (`combd build` does), and name its
+//! Build it for `wasm32-wasip1` (`combd build` does), and name its
 //! processes in `combd.toml`.
 
 pub use serde_json::{json, Value};
@@ -333,7 +333,7 @@ pub mod sql {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn raw(_: &str) -> Vec<u8> {
-        unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
+        unreachable!("combd-sdk calls the host: build for wasm32-wasip1")
     }
 }
 

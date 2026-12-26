@@ -20,10 +20,34 @@ panic = "abort"
 strip = true
 ```
 
-Build for `wasm32-unknown-unknown`, added with `rustup target add
-wasm32-unknown-unknown`. `combd build` runs `cargo build --release
---target wasm32-unknown-unknown` and copies the result to
-`modules/<package>.wasm`, where `module = "<package>"` finds it.
+Build for `wasm32-wasip1`, added with `rustup target add wasm32-wasip1`.
+`combd build` runs `cargo build --release` for the target your `Cargo.toml`
+names and copies the result to `modules/<package>.wasm`, where
+`module = "<package>"` finds it.
+
+```toml
+[package.metadata.combd]
+target = "wasm32-wasip1"
+```
+
+An app without those lines builds for `wasm32-unknown-unknown`, as every
+app did before 0.2.1. To move one, add them.
+
+### What Rust's standard library can do
+
+On `wasm32-wasip1`:
+
+- `SystemTime::now()` and `Instant::now()` work, to the millisecond. Crates
+  that use them work too, like `chrono` and `uuid`.
+- `println!` and `eprintln!` go to combd's [log](stats.md#what-apps-print).
+- `std::env::var` reads the app's vars and secrets.
+- Random numbers work, and so does `HashMap`.
+- Files, sockets, and threads give an error. Use [storage](storage.md),
+  [pools](postgres.md), [`fetch`](fetch.md), and `task::spawn`.
+- `std::thread::sleep` panics. Use `task::sleep`.
+
+On `wasm32-unknown-unknown` the clocks panic and printing does nothing. Use
+the SDK's `now_ms` and `env` there.
 
 ## A handler
 
@@ -107,10 +131,34 @@ answer.done()
 
 `read` gives up to 64 KB, `None` at the end, and `Err(Gone)` if the upload
 was cut off: what came isn't all of it. `read_all(max)` reads a body that
-should be small. They're for `cell!`, not `cell_async!`.
+should be small.
+
+In an [async handler](#async-handlers-task), use `task::stream`, with
+`.await`. Other requests go on while this one's client is slow:
+
+```rust
+let mut answer = task::stream::start(Response::text(200, "")).await;
+while let Ok(Some(bytes)) = task::stream::read().await {
+    if answer.write(&bytes).await.is_err() {
+        break; // the client is gone
+    }
+}
+answer.done()
+```
+
+- You can read and write at once, with `task::join`. Read from one place at a
+  time.
+- A `read` that's dropped before it's done loses nothing. The next one gets
+  its bytes.
+- A `write` that's dropped before it's done may leave some bytes out. Then,
+  and if the handler returns anything but `done()`, the connection breaks
+  off, so the client knows the answer isn't whole.
+- `answer.write(&[]).await` waits until all you wrote has gone.
 
 [`examples/files`](https://github.com/jtwebman/combd/tree/main/examples/files)
 checks uploads and makes a download of any size.
+[`examples/live`](https://github.com/jtwebman/combd/tree/main/examples/live)
+keeps an answer open for everyone who's watching a page.
 
 ## `sql`
 

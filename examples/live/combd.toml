@@ -1,0 +1,16 @@
+# News as it happens, to any number of open pages, from one instance.
+[app]
+name = "live"
+# Locally, browsers (and curl) send live.localhost to 127.0.0.1.
+domains = ["live.localhost"]
+
+[modules.live]
+engine = "interpreted"
+
+# `stream_mb` makes the bodies streams, and `cell_async!` lets one instance
+# keep this many open at once. One that's slow holds up none of the others.
+[http.web]
+module = "live"
+routes = ["/*"]
+stream_mb = 100
+max_concurrent = 1000

@@ -2117,6 +2117,52 @@ streams count in the memory guard.
 The window's bookkeeping is one small state machine with no I/O, played by a
 test in every order of read, write, end, and loss.
 
+### Event cells stream too (0.2.1, piece 3; designed 2026-12-25)
+
+One instance has many requests at once, so its streams are tickets, as its
+queries are: `body_read_async(req, cap)`, `answer_write_async(req, ptr, len)`.
+What comes back starts with a byte that says how it went: 0, done (a read's
+bytes follow); 1, the body's end; 2, the client is gone. Two calls don't wait:
+`answer_start_async` sends the status and headers, and `answer_cut_async` says
+the answer won't be whole. `respond` ends an answer that has begun.
+
+The node's side doesn't change. The same windows, the same messages on the
+line, the same checks.
+
+**What can go wrong, each with a test:**
+- **A slow client holds up the others on its instance.** Nothing in an
+  instance waits for a client: a read or a write that can't be done yet is
+  kept by the host, and the instance goes on.
+- A client hangs up in the middle: what its handler waits on says so, and so
+  does everything it asks after. The others on the instance never notice.
+- A handler reads and writes at once, from two tasks: each has its own
+  place to wait. (A plain worker had one for both.)
+- A read is given up halfway (a `select`, a timeout), and its bytes arrive
+  after all: the next read gets them. Lost, an upload with a hole in it would
+  look whole.
+- A write is given up halfway: a hole in the answer. What the host has still
+  goes, before the next one's, and if any never got there, or it answers
+  before they've gone, the answer is cut off.
+- An answer that began and wasn't finished: the handler returned something
+  else, or the instance crashed, or ran out of time, or answered with a write
+  still waiting. The connection breaks off, never ends as if whole.
+- A stream lasts longer than a request may (30 s): time spent waiting on the
+  client doesn't count, as the node gives up on a client that does nothing.
+  The time starts again when bytes move. An instance that neither reads,
+  writes, nor answers for 30 s is still given up on.
+- A request ends with a read still open: it's let go, and so is its place on
+  the instance.
+- Memory: one read and one write for each request, so its two windows and one
+  write of 1 MB at most.
+- An object asks (`max_concurrent`): it's told the client is gone, as when a
+  plain one asks. Its bodies are whole.
+- Calls that come back at once, faster than the instance takes them (found in
+  this piece's review, and there before it with timers of 0 ms): what waits
+  in its queue counts towards its 10,000 in flight.
+
+`cells/streams.rs` plays all of it in any order, a few seeds with the tests
+and `COMBD_STREAMS=<n>` of them for a release.
+
 ## Postgres in binary (0.2.1, piece 1; designed 2026-12-25)
 
 A row is JSON today, so the pool reads every value and the app reads it

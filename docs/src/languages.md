@@ -8,7 +8,7 @@ compiles to Wasm can write a module against the ABI below.
 
 | Language | Toolchain | Status |
 |---|---|---|
-| Rust | `wasm32-unknown-unknown` | Apps, with `combd-sdk`. |
+| Rust | `wasm32-wasip1`, or `wasm32-unknown-unknown` | Apps, with `combd-sdk`. |
 | C | `zig cc -target wasm32-wasi -mexec-model=reactor` | The test cell. |
 | Zig | `zig build-exe -target wasm32-wasi -fno-entry -rdynamic` | The test cell. |
 | Go | TinyGo, `-target=wasip1 -buildmode=c-shared` | The test cell. |
@@ -83,8 +83,9 @@ Imports from the `combd` module. A call that waits, like Postgres or
 
 A small slice of WASI preview 1, from `wasi_snapshot_preview1`:
 
-- `fd_write` to stdout and stderr only, into a 64 KB buffer that combd
-  logs when a cell crashes.
+- `fd_write` to stdout and stderr only. Each line goes to combd's
+  [log](stats.md#what-apps-print) as it's written. The end of it is also in
+  a crash's own line. One call takes at most 32 KB and says how much it took.
 - `fd_read`. Stdin is always empty.
 - `clock_time_get` and `clock_res_get`, rounded to 1 ms on purpose.
 - `random_get`.
@@ -118,6 +119,21 @@ of an object too, but for those that wait.
 - `cancel_async(req, ticket)` says nobody waits for a ticket any more, so
   its place is free.
 - `pg_close_async(req, handle)` and `send_async(req, ptr, len)` don't wait.
+
+With [`stream_mb`](processes.md#streams), bodies are streams:
+
+- `body_read_async(req, cap)` and `answer_write_async(req, ptr, len)`, up to
+  1 MiB at once, each return a ticket. A request can have one of each at a
+  time. The first byte of a ticket's data says how it went. 0: it's done, and
+  a read's bytes follow. 1: that was all of the body. 2: the client is gone,
+  or the call came out of order.
+- `answer_start_async(req, ptr, len)` sends the status and headers now,
+  written as an answer is, with no body. `respond` then ends the answer, and
+  what it's given is ignored.
+- `answer_cut_async(req)` says the answer won't be whole, so its end breaks
+  the connection off. So does `respond` while a write waits, and
+  `cancel_async` on one. A read that's cancelled leaves its bytes for the
+  next.
 
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a
 whole one in Rust, by hand. The SDK does this for an

@@ -76,6 +76,19 @@ struct Req {
     started: u64,
     tasks: usize,
     late: usize,
+    stream: Streams,
+}
+
+/// A request's streams (`stream`). Their tickets are here, not in the
+/// futures that wait on them: one that's dropped halfway loses nothing.
+#[derive(Default)]
+struct Streams {
+    /// It has asked for some of its body, or begun its answer.
+    used: bool,
+    read: Option<u64>,
+    write: Option<u64>,
+    /// Its answer has begun, and isn't `done` yet.
+    open: bool,
 }
 
 /// What a ticket's data is for.
@@ -139,7 +152,7 @@ fn start(req: u64, work: Work) {
         c.next_task += 1;
         let wakeup = Arc::new(Wakeup { task: c.next_task, queued: AtomicBool::new(false) });
         c.tasks.insert(c.next_task, Task { req, work: Some(work), wakeup: wakeup.clone() });
-        c.reqs.entry(req).or_insert_with(|| Req { started: host::monotonic_ms(), tasks: 0, late: 0 }).tasks += 1;
+        c.reqs.entry(req).or_insert_with(|| Req { started: host::monotonic_ms(), tasks: 0, late: 0, stream: Streams::default() }).tasks += 1;
         wakeup
     });
     wakeup.wake();
@@ -164,7 +177,7 @@ fn run() {
                 if let Some(r) = c.reqs.get_mut(&req) {
                     r.tasks -= 1;
                 }
-                c.forget_if_done(req);
+                c.forget_if_done(req)
             });
         } else {
             core(|c| c.tasks.get_mut(&id).expect("only `run` ends a running task").work = Some(work));
@@ -177,10 +190,30 @@ fn run() {
 }
 
 impl Core {
-    fn forget_if_done(&mut self, req: u64) {
-        if self.reqs.get(&req).is_some_and(|r| r.tasks == 0 && r.late == 0) {
-            self.reqs.remove(&req);
+    fn forget_if_done(&mut self, req: u64) -> Vec<(u64, Waker)> {
+        if self.reqs.get(&req).is_none_or(|r| r.tasks > 0 || r.late > 0) {
+            return vec![];
         }
+        let waits = self.end_streams(req);
+        self.reqs.remove(&req);
+        waits
+    }
+
+    /// `req`'s streams are over: the tickets it still waited for, and who
+    /// did. (Not to be dropped in here, as a waker may be anyone's.)
+    fn end_streams(&mut self, req: u64) -> Vec<(u64, Waker)> {
+        let Some(s) = self.reqs.get_mut(&req).map(|r| &mut r.stream) else { return vec![] };
+        let all = [s.read.take(), s.write.take()];
+        all.into_iter().flatten().filter_map(|t| if let Some(Ticket::For(w)) = self.tickets.remove(&t) { Some((t, w)) } else { None }).collect()
+    }
+
+    /// The oldest request that has run out of time, and whether it waits on
+    /// a stream. (Those that stream start over as bytes move, so the ones
+    /// that are still in time are passed over.)
+    fn lapsed(&self, now: u64, lasts: u64) -> Option<(u64, bool)> {
+        let old = |r: &Req| now.saturating_sub(r.started) > lasts;
+        let (&id, r) = self.reqs.iter().take_while(|(_, r)| r.stream.used || old(r)).find(|(_, r)| old(r))?;
+        Some((id, r.stream.read.or(r.stream.write).is_some()))
     }
 }
 
@@ -196,7 +229,9 @@ fn drop_request(req: u64) {
     core(|c| {
         c.req = 0;
         c.tickets.retain(|_, t| !matches!(t, Ticket::Late(r, _) if *r == req));
+        let waits = c.end_streams(req);
         c.reqs.remove(&req);
+        waits
     });
 }
 
@@ -207,8 +242,15 @@ pub fn on_request<A: AsRef<[u8]>>(req: u64, answer: impl Future<Output = A> + 's
     core(|c| c.asked = 0);
     // Memory grows only with new requests, so here is where the old go.
     let (now, lasts) = (host::monotonic_ms(), request_ms());
-    while let Some(old) = core(|c| c.reqs.first_key_value().filter(|(_, r)| now.saturating_sub(r.started) > lasts).map(|(&id, _)| id)) {
-        drop_request(old);
+    while let Some((old, streams)) = core(|c| c.lapsed(now, lasts)) {
+        // The host has dropped it by now. One that waits on its client may
+        // go on for as long as that takes, so the host is asked, once in
+        // that time.
+        if streams && host::knows(old) {
+            core(|c| c.reqs.get_mut(&old).expect("it lapsed").started = now);
+        } else {
+            drop_request(old);
+        }
     }
     start(req, Box::pin(async move { respond(req, answer.await.as_ref()) }));
     run();
@@ -234,7 +276,7 @@ pub fn on_event(ticket: u64, len: u32) {
                 if let Some(r) = c.reqs.get_mut(&req) {
                     r.late -= 1;
                 }
-                c.forget_if_done(req);
+                c.forget_if_done(req)
             });
         }
         _ => {}
@@ -270,6 +312,14 @@ fn spend(len: usize) -> bool {
 }
 
 fn respond(req: u64, answer: &[u8]) {
+    // An answer that has begun ends here: as whole only if it's `done`.
+    if core(|c| c.reqs.get(&req).is_some_and(|r| r.stream.open)) {
+        host::answer_cut(req);
+    }
+    for (ticket, waker) in core(|c| c.end_streams(req)) {
+        host::cancel(req, ticket);
+        waker.wake(); // work it left going finds them over
+    }
     let fits = spend(answer.len());
     host::respond(req, if fits { answer } else { b"500 {\"error\":\"the answer is too large\"}" });
 }
@@ -579,6 +629,188 @@ pub mod pg {
     }
 }
 
+/// Bodies as streams, as [`crate::stream`], letting other requests run while
+/// this one's client is slow. For an `http` process with `stream_mb`.
+///
+/// ```ignore
+/// use combd_sdk::{cell_async, task::stream, Request, Response};
+///
+/// /// Sends back what it's sent.
+/// async fn handle(_req: Request<'_>) -> Response {
+///     let mut answer = stream::start(Response::text(200, "")).await;
+///     while let Ok(Some(bytes)) = stream::read().await {
+///         if answer.write(&bytes).await.is_err() {
+///             break;
+///         }
+///     }
+///     answer.done()
+/// }
+///
+/// cell_async!(handle);
+/// ```
+///
+/// A request may go on for as long as its client keeps up. One whose handler
+/// neither reads, writes, nor answers for 30 s (`timeout_ms`, if that's
+/// longer) is given up on.
+pub mod stream {
+    use super::{core, current, host, sleep, spend, Ticket};
+    pub use crate::stream::Gone;
+    use crate::Response;
+    use std::task::{Context, Poll, Waker};
+
+    /// The most one `read` gives, and the most the host is handed at once.
+    const READ: u32 = 64 << 10;
+    const WRITE: usize = 256 << 10;
+    /// How it went: a ticket's first byte (0: done).
+    const END: u8 = 1;
+    const GONE: u8 = 2;
+
+    /// The next bytes of the request's body, up to 64 KB. `None`: that was
+    /// all of it. Read from one place at a time. A read that's dropped before
+    /// it's done loses nothing: the next one gets its bytes.
+    pub async fn read() -> Result<Option<Vec<u8>>, Gone> {
+        let mut b = std::future::poll_fn(|cx| {
+            let req = current();
+            let asked = core(|c| c.reqs.get(&req).is_some_and(|r| r.stream.read.is_some()));
+            if !asked && !ask(req, host::body_read(req, READ), cx.waker(), |s| &mut s.read) {
+                return Poll::Pending;
+            }
+            back(req, cx, |s| &mut s.read)
+        })
+        .await;
+        match b.first() {
+            Some(0) => Ok(Some(b.split_off(1))),
+            Some(&END) => Ok(None),
+            _ => Err(Gone),
+        }
+    }
+
+    /// All of the body, if it's at most `max` bytes. `None`: it's longer.
+    pub async fn read_all(max: usize) -> Result<Option<Vec<u8>>, Gone> {
+        let mut all = vec![];
+        while let Some(b) = read().await? {
+            if all.len() + b.len() > max {
+                return Ok(None);
+            }
+            all.extend_from_slice(&b);
+        }
+        Ok(Some(all))
+    }
+
+    /// Send `head`'s status and headers now (and its body, if it has one);
+    /// the rest is written as it's ready.
+    pub async fn start(head: Response) -> Answer {
+        let (body, head) = (head.body.clone(), Response { body: vec![], ..head });
+        let req = current();
+        host::answer_start(req, &head.into_answer());
+        core(|c| {
+            if let Some(r) = c.reqs.get_mut(&req) {
+                (r.stream.used, r.stream.open) = (true, true);
+            }
+        });
+        let mut a = Answer { req, gone: false, hole: false };
+        let _ = a.write(&body).await;
+        a
+    }
+
+    /// An answer that has begun. If the handler returns something else than
+    /// its `done()`, the connection breaks off, so the client knows the
+    /// answer isn't whole.
+    #[must_use = "return `done()` from the handler"]
+    pub struct Answer {
+        req: u64,
+        gone: bool,
+        /// A write was dropped with some of it not handed over.
+        hole: bool,
+    }
+
+    impl Answer {
+        /// More of the body. It waits while the client is behind. If it's
+        /// dropped before it's done, some of its bytes may never go: the
+        /// answer isn't whole then, and the client is told so at its end.
+        /// A write of nothing waits until all before it has gone.
+        pub async fn write(&mut self, bytes: &[u8]) -> Result<(), Gone> {
+            if bytes.is_empty() {
+                return self.written().await;
+            }
+            let hole = std::mem::replace(&mut self.hole, true);
+            self.written().await?;
+            let mut left = bytes.len();
+            for piece in bytes.chunks(WRITE) {
+                while !spend(piece.len()) {
+                    sleep(0).await; // the next callback may hand over more
+                }
+                if !ask(self.req, host::answer_write(self.req, piece), Waker::noop(), |s| &mut s.write) {
+                    self.gone = true;
+                }
+                left -= piece.len();
+                self.hole = hole || left > 0;
+                self.written().await?;
+            }
+            Ok(())
+        }
+
+        /// The last piece has gone out, if one was on its way.
+        async fn written(&mut self) -> Result<(), Gone> {
+            let req = self.req;
+            if core(|c| c.reqs.get(&req).is_some_and(|r| r.stream.write.is_some())) {
+                let b = std::future::poll_fn(|cx| back(req, cx, |s| &mut s.write)).await;
+                self.gone |= b.first() == Some(&GONE);
+            }
+            if self.gone { Err(Gone) } else { Ok(()) }
+        }
+
+        /// That's all of it: return this from the handler.
+        pub fn done(self) -> Response {
+            core(|c| {
+                if let Some(r) = c.reqs.get_mut(&self.req) {
+                    r.stream.open = self.hole;
+                }
+            });
+            Response { status: 200, headers: vec![], body: vec![] }
+        }
+    }
+
+    type Slot = fn(&mut super::Streams) -> &mut Option<u64>;
+
+    /// `ticket` is what `slot` waits on. False: the host doesn't know the
+    /// request, so it's over, and so is its work.
+    fn ask(req: u64, ticket: u64, waker: &Waker, slot: Slot) -> bool {
+        core(|c| match c.reqs.get_mut(&req) {
+            Some(r) if ticket != 0 => {
+                r.stream.used = true;
+                *slot(&mut r.stream) = Some(ticket);
+                c.tickets.insert(ticket, Ticket::For(waker.clone()));
+                true
+            }
+            _ => {
+                c.over = true;
+                false
+            }
+        })
+    }
+
+    /// What `slot`'s ticket came back with. (Nothing, if the request's
+    /// streams have ended: its client is as good as gone.)
+    fn back(req: u64, cx: &Context<'_>, slot: Slot) -> Poll<Vec<u8>> {
+        let now = host::monotonic_ms();
+        core(|c| {
+            let Some(r) = c.reqs.get_mut(&req) else { return Poll::Ready(vec![GONE]) };
+            let Some(ticket) = *slot(&mut r.stream) else { return Poll::Ready(vec![GONE]) };
+            if let Some(Ticket::For(waker)) = c.tickets.get_mut(&ticket) {
+                waker.clone_from(cx.waker());
+                return Poll::Pending;
+            }
+            *slot(&mut r.stream) = None;
+            r.started = now;
+            match c.tickets.remove(&ticket) {
+                Some(Ticket::Back(data)) => Poll::Ready(data),
+                _ => Poll::Ready(vec![GONE]),
+            }
+        })
+    }
+}
+
 /// Generates the exports the host calls for an event cell (`alloc`,
 /// `on_request`, `on_event`) around your function, `async fn(Request<'_>)
 /// -> Response`. With a second function, `fn(Request) -> Response` as
@@ -657,6 +889,10 @@ mod host {
         fn pg_open_async(req: u64, ptr: *const u8, len: u32) -> u64;
         fn pg_query_async(req: u64, handle: u64, ptr: *const u8, len: u32) -> u64;
         fn pg_close_async(req: u64, handle: u64) -> u32;
+        fn body_read_async(req: u64, cap: u32) -> u64;
+        fn answer_start_async(req: u64, ptr: *const u8, len: u32) -> u32;
+        fn answer_write_async(req: u64, ptr: *const u8, len: u32) -> u64;
+        fn answer_cut_async(req: u64) -> u32;
         #[link_name = "ev_read"]
         fn ev_read_(ptr: *mut u8, cap: u32) -> u32;
     }
@@ -683,6 +919,10 @@ mod host {
     pub fn cancel(req: u64, ticket: u64) {
         unsafe { cancel_async(req, ticket) };
     }
+    /// Whether the host still has request `req`. (No ticket is 0.)
+    pub fn knows(req: u64) -> bool {
+        unsafe { cancel_async(req, 0) == 1 }
+    }
     pub fn send(req: u64, msg: &str) -> bool {
         unsafe { send_async(req, msg.as_ptr(), msg.len() as u32) == 1 }
     }
@@ -694,6 +934,18 @@ mod host {
     }
     pub fn pg_close(req: u64, handle: u64) {
         unsafe { pg_close_async(req, handle) };
+    }
+    pub fn body_read(req: u64, cap: u32) -> u64 {
+        unsafe { body_read_async(req, cap) }
+    }
+    pub fn answer_start(req: u64, head: &[u8]) {
+        unsafe { answer_start_async(req, head.as_ptr(), head.len() as u32) };
+    }
+    pub fn answer_write(req: u64, b: &[u8]) -> u64 {
+        unsafe { answer_write_async(req, b.as_ptr(), b.len() as u32) }
+    }
+    pub fn answer_cut(req: u64) {
+        unsafe { answer_cut_async(req) };
     }
     /// The data that came with this event, `len` bytes.
     pub fn ev_read(len: u32) -> Vec<u8> {
@@ -713,7 +965,7 @@ mod host {
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 mod host {
     fn none() -> ! {
-        unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
+        unreachable!("combd-sdk calls the host: build for wasm32-wasip1")
     }
     pub fn timeout() -> Option<String> {
         none()
@@ -733,6 +985,9 @@ mod host {
     pub fn cancel(_: u64, _: u64) {
         none()
     }
+    pub fn knows(_: u64) -> bool {
+        none()
+    }
     pub fn send(_: u64, _: &str) -> bool {
         none()
     }
@@ -743,6 +998,18 @@ mod host {
         none()
     }
     pub fn pg_close(_: u64, _: u64) {
+        none()
+    }
+    pub fn body_read(_: u64, _: u32) -> u64 {
+        none()
+    }
+    pub fn answer_start(_: u64, _: &[u8]) {
+        none()
+    }
+    pub fn answer_write(_: u64, _: &[u8]) -> u64 {
+        none()
+    }
+    pub fn answer_cut(_: u64) {
         none()
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
@@ -811,6 +1078,9 @@ mod host {
     pub fn cancel(req: u64, ticket: u64) {
         note(req, format!("cancel {ticket}"));
     }
+    pub fn knows(req: u64) -> bool {
+        FAKE.with(|f| !f.borrow().gone.contains(&req))
+    }
     pub fn send(req: u64, msg: &str) -> bool {
         note(req, format!("send {msg}"))
     }
@@ -822,6 +1092,18 @@ mod host {
     }
     pub fn pg_close(req: u64, handle: u64) {
         note(req, format!("close {handle}"));
+    }
+    pub fn body_read(req: u64, _: u32) -> u64 {
+        ticket(req, "read".into())
+    }
+    pub fn answer_start(req: u64, head: &[u8]) {
+        note(req, format!("start {}", String::from_utf8_lossy(head)));
+    }
+    pub fn answer_write(req: u64, b: &[u8]) -> u64 {
+        ticket(req, if b.len() < 100 { format!("write {}", String::from_utf8_lossy(b)) } else { format!("write of {}", b.len()) })
+    }
+    pub fn answer_cut(req: u64) {
+        note(req, "cut".into());
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
         FAKE.with(|f| f.borrow().data.clone())
@@ -835,7 +1117,7 @@ mod host {
 mod tests {
     use super::host::FAKE;
     use super::*;
-    use crate::json;
+    use crate::{json, Response};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -1063,6 +1345,122 @@ mod tests {
         assert_eq!(said(), ["1 respond 200 too large: a statement or a message is at most 1 MB {\"error\":\"too much at once: 16 MB of statements, messages, and answers\"}"]);
         on_request(2, async { "x".repeat(17 << 20) });
         assert_eq!(said(), ["2 respond 500 {\"error\":\"the answer is too large\"}"]);
+    }
+
+    #[test]
+    fn a_stream_reads_and_writes_and_ends() {
+        on_request(1, async {
+            let mut a = stream::start(Response::text(200, "hi")).await;
+            while let Ok(Some(b)) = stream::read().await {
+                a.write(&b).await.unwrap();
+            }
+            a.write(&[]).await.unwrap();
+            a.done().into_answer()
+        });
+        assert_eq!(said(), ["1 start 200\ncontent-type: text/plain; charset=utf-8\n\n", "1 write hi"]);
+        done(1, "\0");
+        done(2, "\0some");
+        done(3, "\0");
+        done(4, "\x01");
+        assert_eq!(said(), ["1 read", "1 write some", "1 read", "1 respond 200 "]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    /// A read or a write that's dropped halfway: its bytes aren't lost, and
+    /// nothing goes ahead of them.
+    #[test]
+    fn a_stream_loses_nothing_that_was_dropped() {
+        on_request(1, async {
+            poll_once(stream::read()).await;
+            sleep(1).await;
+            let first = stream::read().await;
+            let mut a = stream::start(Response { status: 200, headers: vec![], body: vec![] }).await;
+            poll_once(a.write(b"one")).await;
+            a.write(b"two").await.unwrap();
+            format!("200 {first:?}{}", a.done().status)
+        });
+        done(1, "\0abc"); // while it sleeps
+        done(2, "");
+        assert_eq!(said(), ["1 read", "1 timer 1", "1 start 200 ", "1 write one"]);
+        done(3, "\0");
+        assert_eq!(said(), ["1 write two"]);
+        done(4, "\0");
+        assert_eq!(said(), ["1 respond 200 Ok(Some([97, 98, 99]))200"]);
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    /// Ended any way but `done`, an answer that began is cut; and what it
+    /// still waited for is let go.
+    #[test]
+    fn a_stream_left_open_is_cut() {
+        on_request(1, async {
+            let mut a = stream::start(Response { status: 200, headers: vec![], body: vec![] }).await;
+            poll_once(stream::read()).await;
+            poll_once(a.write(b"some")).await;
+            "500 no"
+        });
+        assert_eq!(said(), ["1 start 200 ", "1 read", "1 write some", "1 cut", "1 cancel 1", "1 cancel 2", "1 respond 500 no"]);
+        assert_eq!(held(), (0, 0, 0));
+        // The client is gone: every write says so, and it's asked no more.
+        on_request(2, async {
+            let mut a = stream::start(Response { status: 200, headers: vec![], body: vec![] }).await;
+            let all = (a.write(b"x").await, a.write(b"y").await, stream::read().await);
+            assert_eq!(all, (Err(stream::Gone), Err(stream::Gone), Err(stream::Gone)));
+            "200 "
+        });
+        done(3, "\x02");
+        done(4, "\x02");
+        assert_eq!(said()[1..], ["2 write x", "2 read", "2 cut", "2 respond 200 "]);
+        // Work that outlives the answer finds its streams over.
+        on_request(3, async {
+            spawn(async {
+                sleep(1).await;
+                poll_once(stream::read()).await;
+            });
+            "200 "
+        });
+        done(5, "");
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    /// More than one callback may hand over goes in several.
+    #[test]
+    fn a_stream_writes_more_than_fits() {
+        on_request(1, async {
+            assert!(spend(MAX_ASKED));
+            let mut a = stream::start(Response { status: 200, headers: vec![], body: vec![] }).await;
+            a.write(&vec![b'x'; 300_000]).await.unwrap();
+            a.done().into_answer()
+        });
+        assert_eq!(said(), ["1 start 200 ", "1 timer 0"]);
+        (1..=3).for_each(|t| done(t, "\0"));
+        assert_eq!(said(), ["1 write of 262144", "1 write of 37856", "1 respond 200 "]);
+    }
+
+    /// A stream goes on past the time a request has, while it waits on its
+    /// client or keeps moving; and it doesn't keep others past theirs.
+    #[test]
+    fn a_stream_lasts_as_long_as_it_moves() {
+        let at = |now: u64| {
+            FAKE.with(|f| f.borrow_mut().now = now);
+            on_request(1000 + now, async { "200 " });
+            held().2
+        };
+        on_request(1, async {
+            stream::read().await.unwrap();
+            sleep(1).await;
+            "200 "
+        });
+        on_request(2, async {
+            sleep(1).await;
+            "200 "
+        });
+        assert_eq!(at(60_000), 2);
+        assert_eq!(at(60_001), 1, "the second goes, the stream waits on");
+        assert_eq!(at(600_000), 1);
+        done(1, "\0x");
+        assert_eq!(at(660_000), 1);
+        assert_eq!(at(660_001), 0, "it did nothing for as long as a request may");
     }
 
     #[test]

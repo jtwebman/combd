@@ -210,11 +210,13 @@ pub struct Code<P> {
     pub progs: Vec<Arc<P>>,
     /// By `App::tenants` index.
     pub environ: Vec<Arc<Vec<Vec<u8>>>>,
+    /// By `App::procs` index: where its cells print.
+    pub logs: Vec<Arc<crate::applog::Log>>,
 }
 
 impl<P> Code<P> {
     pub fn empty() -> Code<P> {
-        Code { progs: vec![], environ: vec![] }
+        Code { progs: vec![], environ: vec![], logs: vec![] }
     }
 
     /// For `app`, a later `App` than this was made for: its new programs
@@ -225,7 +227,9 @@ impl<P> Code<P> {
         for p in &app.progs[progs.len().min(app.progs.len())..] {
             progs.push(get(p).map_err(|e| format!("{}: {e}", p.what))?);
         }
-        Ok(Code { progs, environ: app.tenants.iter().map(|t| t.environ.clone()).collect() })
+        let mut logs = self.logs.clone();
+        logs.extend(app.procs[logs.len().min(app.procs.len())..].iter().map(|p| crate::applog::Log::new(&app.tenants[p.tenant].key(), &p.name)));
+        Ok(Code { progs, environ: app.tenants.iter().map(|t| t.environ.clone()).collect(), logs })
     }
 }
 
@@ -259,7 +263,11 @@ pub(crate) fn said<E: Engine>(cell: &mut Cell<E>) -> String {
     if out.is_empty() {
         return String::new();
     }
-    let tail = String::from_utf8_lossy(&out[out.len().saturating_sub(500)..]).trim().replace('\n', " | ");
+    let mut tail = String::new();
+    for l in out[out.len().saturating_sub(500)..].trim_ascii().split(|&b| b == b'\n') {
+        tail.push_str(if tail.is_empty() { "" } else { " | " });
+        crate::applog::clean(l, &mut tail);
+    }
     format!(" ({tail})")
 }
 
@@ -289,6 +297,26 @@ struct EvReq {
     start: Instant,
     /// Its caller wants it stopped (`CellLoop::stop`).
     stopped: bool,
+}
+
+impl EvReq {
+    /// Its stream's key (`CellLoop::flows`), if it has one to use: once it's
+    /// answered, it's over.
+    fn stream(&self) -> Option<u64> {
+        match self.origin {
+            Origin::Token(k) if !self.responded => Some(k),
+            _ => None,
+        }
+    }
+}
+
+/// What an event cell's callback did with a stream.
+enum FlowDo {
+    Want(u64, Want),
+    Start(Vec<u8>),
+    Cut,
+    /// It cancelled this ticket (maybe not a stream's).
+    Forget(u64),
 }
 
 enum EvCall {
@@ -368,11 +396,13 @@ pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc
     if let Some(pages) = app.procs[proc].memory_pages {
         vm.cap_memory(pages).map_err(std::io::Error::other)?;
     }
-    let mut st = HostState { environ: environ.clone(), ..HostState::default() };
+    let log = code.logs.get(proc).cloned();
+    let mut st = HostState { environ: environ.clone(), log: log.clone(), ..HostState::default() };
     // An engine that runs host calls itself (compiled) has its own state:
     // its env vars go there too, or it sees none.
     if let Some(h) = vm.host_state() {
         h.environ = environ.clone();
+        h.log = log.clone();
     }
     crate::init(&mut vm, &mut st).map_err(std::io::Error::other)?;
     Ok(Cell { vm, st, proc })
@@ -381,14 +411,16 @@ pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc
 /// A cell again, from what `CellVm::freeze` kept. It doesn't run the
 /// module's initializer: that would undo the state it just got back.
 fn thawed<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc: usize, environ: &Arc<Vec<Vec<u8>>>, frozen: &[u8]) -> std::io::Result<Cell<E>> {
+    let log = code.logs.get(proc).cloned();
     let mut vm = eng.thaw(&code.progs[app.procs[proc].prog], frozen).map_err(std::io::Error::other)?;
     if let Some(pages) = app.procs[proc].memory_pages {
         vm.cap_memory(pages).map_err(std::io::Error::other)?;
     }
     if let Some(h) = vm.host_state() {
         h.environ = environ.clone();
+        h.log = log.clone();
     }
-    Ok(Cell { vm, st: HostState { environ: environ.clone(), ..HostState::default() }, proc })
+    Ok(Cell { vm, st: HostState { environ: environ.clone(), log, ..HostState::default() }, proc })
 }
 
 /// A request in flight.
@@ -455,20 +487,37 @@ struct Flow<E: Engine> {
     started: bool,
     /// The client is gone.
     gone: bool,
-    crashed: bool,
-    /// Its cell, waiting.
-    wait: Option<(Waiter<E>, Want)>,
+    /// It crashed, or said so itself: its answer isn't whole.
+    cut: bool,
+    /// Who waits for the next of the body, at most this many bytes.
+    read: Option<(FlowTo<E>, usize)>,
+    /// Who waits for these bytes to go, and how many of them have.
+    write: Option<(FlowTo<E>, Vec<u8>, usize)>,
 }
 
-/// What a stream's cell waits to do.
+/// Who waits on a stream: a cell that's paused, or an event cell's ticket.
+enum FlowTo<E: Engine> {
+    Cell(Waiter<E>),
+    Ev(CallTo),
+}
+
 enum Want {
     Read(usize),
-    /// These bytes, of which this many have gone.
-    Write(Vec<u8>, usize),
+    Write(Vec<u8>),
+}
+
+/// How it went.
+enum Went {
+    Read(Vec<u8>),
+    Wrote(usize),
+    End,
+    Gone,
 }
 
 /// A stream call's -1.
 const GONE: u64 = u32::MAX as u64;
+/// The same, to an event cell.
+const GONE_EV: u8 = 2;
 
 /// A Durable Object in memory.
 struct Object<E: Engine> {
@@ -847,6 +896,7 @@ impl<E: Engine> CellLoop<'_, E> {
             self.fire_alarms();
         }
         if self.last_sweep.elapsed() >= TICK {
+            crate::applog::tick();
             self.many_late();
             if fleet {
                 self.fleet_sweep();
@@ -982,12 +1032,15 @@ impl<E: Engine> CellLoop<'_, E> {
         match origin {
             Origin::Token(token) => {
                 self.cancelled.remove(&token);
-                match self.flows.remove(&token) {
-                    // Its answer went as it was written: this is its end. A
-                    // crash cuts it off, so the client can tell.
-                    Some(f) if f.started => self.up(Up::AnswerEnd { token, end: if f.crashed { stream::End::Cut } else { stream::End::Whole } }),
-                    _ => self.up(Up::Answer { token, reply }),
+                let Some(f) = self.flows.remove(&token) else { return self.up(Up::Answer { token, reply }) };
+                // An event cell may answer with some of it still to go.
+                let end = if f.cut || f.write.is_some() { stream::End::Cut } else { stream::End::Whole };
+                for to in f.read.map(|r| r.0).into_iter().chain(f.write.map(|w| w.0)) {
+                    self.flow_tell(to, Went::Gone);
                 }
+                // Its answer went as it was written: this is its end. A
+                // crash cuts it off, so the client can tell.
+                self.up(if f.started { Up::AnswerEnd { token, end } } else { Up::Answer { token, reply } })
             }
             Origin::Alarm { .. } | Origin::Fleet(_) | Origin::Ev | Origin::Discard | Origin::Tick => Ok(()),
             // Never: the node hands the cells tokens.
@@ -1076,6 +1129,7 @@ impl<E: Engine> CellLoop<'_, E> {
             self.pg_close(h);
         }
         let mut cell = t.cell;
+        cell.host().end_line();
         let Some(inst) = self.ev.get_mut(i).and_then(Option::as_mut) else { return };
         if let Some(trap) = trap {
             eprintln!("event cell trapped: {trap}{}", said(&mut cell));
@@ -1090,8 +1144,10 @@ impl<E: Engine> CellLoop<'_, E> {
         // Open tickets, capped per instance: each callback may ask for
         // 10,000 things, timers included, and each timer's callback for
         // 10,000 more. Past the cap it's broken, or an attack: it crashes.
+        // (Those that are back wait in its queue, and count too: they may
+        // come back faster than it takes them.)
         let asks = actions.iter().filter(|a| matches!(a, EvAction::Async { .. })).count();
-        if inst.tickets.len() + asks > MAX_EV_TICKETS {
+        if inst.tickets.len() + inst.queue.len() + asks > MAX_EV_TICKETS {
             eprintln!("event cell: over {MAX_EV_TICKETS} things in flight: crashed");
             return self.ev_crash(i);
         }
@@ -1100,6 +1156,9 @@ impl<E: Engine> CellLoop<'_, E> {
             q.open = q.open.saturating_sub(1);
         }
         let (gen, mut replies, mut ops, mut closes, mut sends) = (inst.gen, vec![], vec![], vec![], vec![]);
+        // Its streams' part, in order, and all before the answers: those end
+        // them. (What comes after its own answer finds no stream.)
+        let mut flows = vec![];
         let from = inst.proc;
         sends.extend(plain.into_iter().filter_map(|o| if let WsOut::Message(m) = o { Some(m) } else { None }));
         for a in actions {
@@ -1114,9 +1173,19 @@ impl<E: Engine> CellLoop<'_, E> {
                     if let Some(q) = inst.reqs.get_mut(&req) {
                         q.open += 1;
                         inst.tickets.insert(ticket, req);
-                        ops.push((req, ticket, op));
+                        let want = match op {
+                            AsyncOp::BodyRead(cap) => Want::Read(cap),
+                            AsyncOp::AnswerWrite(b) => Want::Write(b),
+                            op => {
+                                ops.push((req, ticket, op));
+                                continue;
+                            }
+                        };
+                        flows.push((q.stream(), FlowDo::Want(ticket, want)));
                     }
                 }
+                EvAction::Start(req, head) => flows.extend(inst.reqs.get(&req).map(|q| (q.stream(), FlowDo::Start(head)))),
+                EvAction::Cut(req) => flows.extend(inst.reqs.get(&req).map(|q| (q.stream(), FlowDo::Cut))),
                 EvAction::Cancel(req, ticket) => {
                     // Its own requests' only. One that's back already (its
                     // event waits its turn) isn't in `tickets` any more.
@@ -1125,6 +1194,7 @@ impl<E: Engine> CellLoop<'_, E> {
                         ops.retain(|&(_, t, _)| t != ticket);
                         if let Some(q) = inst.reqs.get_mut(&req) {
                             q.open = q.open.saturating_sub(1);
+                            flows.push((q.stream(), FlowDo::Forget(ticket)));
                         }
                     }
                 }
@@ -1137,6 +1207,18 @@ impl<E: Engine> CellLoop<'_, E> {
                         }
                     }
                 }
+            }
+        }
+        for (token, what) in flows {
+            let to = |ticket| CallTo::Ev(i, gen, ticket);
+            match (what, token) {
+                (FlowDo::Want(ticket, want), _) => self.flow_want(token, FlowTo::Ev(to(ticket)), want),
+                (FlowDo::Start(head), Some(k)) => {
+                    self.flow_start(k, head);
+                }
+                (FlowDo::Cut, Some(k)) => self.flow_cut(k),
+                (FlowDo::Forget(ticket), Some(k)) => self.flow_forget(k, to(ticket)),
+                _ => {}
             }
         }
         for (origin, reply) in replies {
@@ -1174,6 +1256,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 DbAsk::QueryOn(h, r)
             }
+            AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => unreachable!("a stream's: `ev_finish` did it"),
         };
         let _ = self.up(Up::Db { to, proc, ask });
     }
@@ -1234,6 +1317,7 @@ impl<E: Engine> CellLoop<'_, E> {
         eprintln!("event cell crashed, with {} requests in flight", inst.reqs.len());
         for q in inst.reqs.into_values() {
             if !q.responded {
+                self.flow_crashed(q.origin);
                 let _ = self.answer(q.origin, Reply::new(500, "{\"error\":\"the cell crashed\"}"));
             }
             for h in q.handles {
@@ -1256,6 +1340,11 @@ impl<E: Engine> CellLoop<'_, E> {
             let mut late = vec![];
             let mut over = vec![];
             for (&id, q) in inst.reqs.iter_mut() {
+                // What a stream waits for its client isn't the request's
+                // time: the node gives up on a client that does nothing.
+                if q.stream().and_then(|k| self.flows.get(&k)).is_some_and(|f| f.read.is_some() || f.write.is_some()) {
+                    q.start = now;
+                }
                 if !q.responded && (q.stopped || q.start.elapsed() > answer_in) {
                     q.responded = true;
                     late.push(q.origin);
@@ -1275,6 +1364,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 closes.extend(inst.reqs.remove(&id).unwrap().handles);
             }
             for origin in late {
+                self.flow_crashed(origin);
                 let _ = self.answer(origin, Reply::new(504, "{\"error\":\"the cell didn't answer in time\"}"));
             }
             for h in closes {
@@ -1466,60 +1556,126 @@ impl<E: Engine> CellLoop<'_, E> {
             Some((Origin::Token(k), _, None, _)) => k,
             _ => return self.db_resume(w, GONE, vec![]),
         };
-        // Not a stream's (no `stream_mb`, or a `call`), or called out of order.
-        let Some(f) = self.flows.get_mut(&token) else { return self.db_resume(w, GONE, vec![]) };
         let want = match op {
-            DbOp::BodyRead(cap) if cap > 0 => Want::Read(cap),
-            DbOp::AnswerWrite(b) if f.started => Want::Write(b, 0),
-            DbOp::AnswerStart(head) if !f.started && !f.gone => {
-                f.started = true;
-                let mut reply = Reply::from_cell(head);
-                reply.body.clear();
-                let _ = self.up(Up::AnswerStart { token, reply });
-                return self.db_resume(w, 0, vec![]);
+            DbOp::BodyRead(cap) => Want::Read(cap),
+            DbOp::AnswerWrite(b) => Want::Write(b),
+            DbOp::AnswerStart(head) => {
+                let ok = self.flow_start(token, head);
+                return self.db_resume(w, if ok { 0 } else { GONE }, vec![]);
             }
             _ => return self.db_resume(w, GONE, vec![]),
         };
-        f.wait = Some((w, want));
-        self.flow_go(token);
+        self.flow_want(Some(token), FlowTo::Cell(w), want);
     }
 
-    /// Something changed for a stream: if what its cell waits for can be
-    /// done now, do it, and the cell goes on.
+    /// A stream's answer begins. False: there's no stream, or nobody there.
+    fn flow_start(&mut self, token: u64, head: Vec<u8>) -> bool {
+        let Some(f) = self.flows.get_mut(&token).filter(|f| !f.started && !f.gone) else { return false };
+        f.started = true;
+        let mut reply = Reply::from_cell(head);
+        reply.body.clear();
+        let _ = self.up(Up::AnswerStart { token, reply });
+        true
+    }
+
+    /// `to` waits for `want`, until `flow_go` finds it can be done.
+    fn flow_want(&mut self, token: Option<u64>, to: FlowTo<E>, want: Want) {
+        let flow = token.and_then(|k| Some((k, self.flows.get_mut(&k)?)));
+        let k = match (flow, want) {
+            (Some((k, f)), Want::Read(cap)) if cap > 0 && f.read.is_none() => {
+                f.read = Some((to, cap));
+                k
+            }
+            (Some((k, f)), Want::Write(b)) if f.started && !f.cut && f.write.is_none() => {
+                f.write = Some((to, b, 0));
+                k
+            }
+            // Not a stream's (no `stream_mb`, or a `call`), or called out of
+            // order.
+            _ => return self.flow_tell(to, Went::Gone),
+        };
+        self.flow_go(k);
+    }
+
+    /// Something changed for a stream: what's waited for and can be done
+    /// now is done.
     fn flow_go(&mut self, token: u64) {
         let Some(f) = self.flows.get_mut(&token) else { return };
-        let Some((w, want)) = f.wait.take() else { return };
-        if f.gone {
-            return self.db_resume(w, GONE, vec![]);
-        }
-        match want {
-            Want::Read(cap) => match f.rx.read(cap) {
-                stream::Got::Bytes(b, told) => {
-                    if told > 0 {
-                        let _ = self.up(Up::BodyMore { token, n: told });
-                    }
-                    self.db_resume(w, b.len() as u64, b);
-                }
-                stream::Got::Wait => f.wait = Some((w, Want::Read(cap))),
-                stream::Got::End(e) => self.db_resume(w, if e == stream::End::Whole { 0 } else { GONE }, vec![]),
-            },
-            Want::Write(b, sent) => {
-                let n = f.tx.take(b.len() - sent);
-                let all = sent + n == b.len();
-                let bytes = b[sent..sent + n].to_vec();
-                let len = b.len() as u64;
-                if !all {
-                    f.wait = Some((w, Want::Write(b, sent + n)));
+        let (mut ups, mut told) = (vec![], vec![]);
+        if let Some((to, cap)) = f.read.take() {
+            match f.rx.read(cap) {
+                _ if f.gone => told.push((to, Went::Gone)),
+                stream::Got::Bytes(b, n) => {
                     if n > 0 {
-                        let _ = self.up(Up::AnswerBytes { token, bytes });
+                        ups.push(Up::BodyMore { token, n });
                     }
-                    return;
+                    told.push((to, Went::Read(b)));
                 }
-                if n > 0 {
-                    let _ = self.up(Up::AnswerBytes { token, bytes });
-                }
-                self.db_resume(w, len, vec![]);
+                stream::Got::Wait => f.read = Some((to, cap)),
+                stream::Got::End(e) => told.push((to, if e == stream::End::Whole { Went::End } else { Went::Gone })),
             }
+        }
+        if let Some((to, b, sent)) = f.write.take() {
+            let n = if f.gone { 0 } else { f.tx.take(b.len() - sent) };
+            if n > 0 {
+                ups.push(Up::AnswerBytes { token, bytes: b[sent..sent + n].to_vec() });
+            }
+            if f.gone {
+                told.push((to, Went::Gone));
+            } else if sent + n == b.len() {
+                told.push((to, Went::Wrote(b.len())));
+            } else {
+                f.write = Some((to, b, sent + n));
+            }
+        }
+        self.ups.extend(ups);
+        for (to, went) in told {
+            self.flow_tell(to, went);
+        }
+    }
+
+    fn flow_tell(&mut self, to: FlowTo<E>, went: Went) {
+        match to {
+            FlowTo::Cell(w) => {
+                let (value, out) = match went {
+                    Went::Read(b) => (b.len() as u64, b),
+                    Went::Wrote(n) => (n as u64, vec![]),
+                    Went::End => (0, vec![]),
+                    Went::Gone => (GONE, vec![]),
+                };
+                self.db_resume(w, value, out);
+            }
+            FlowTo::Ev(to) => self.defer(to, match went {
+                Went::Read(b) => [&[0], &b[..]].concat(),
+                Went::Wrote(_) => vec![0],
+                Went::End => vec![1],
+                Went::Gone => vec![GONE_EV],
+            }),
+        }
+    }
+
+    /// A stream's answer won't be whole.
+    fn flow_cut(&mut self, token: u64) {
+        if let Some(f) = self.flows.get_mut(&token) {
+            f.cut = true;
+        }
+    }
+
+    fn flow_crashed(&mut self, origin: Origin) {
+        if let Origin::Token(k) = origin {
+            self.flow_cut(k);
+        }
+    }
+
+    /// An event cell cancelled `ticket`. A read takes nothing, so its bytes
+    /// are the next one's. The rest of a write never goes.
+    fn flow_forget(&mut self, token: u64, ticket: CallTo) {
+        let Some(f) = self.flows.get_mut(&token) else { return };
+        if matches!(f.read, Some((FlowTo::Ev(t), _)) if t == ticket) {
+            f.read = None;
+        }
+        if matches!(f.write, Some((FlowTo::Ev(t), ..)) if t == ticket) {
+            (f.write, f.cut) = (None, true);
         }
     }
 
@@ -1591,11 +1747,7 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             Err(why) => {
                 eprintln!("a CPU worker's job failed: {why}{said}");
-                if let Origin::Token(k) = j.origin {
-                    if let Some(f) = self.flows.get_mut(&k) {
-                        f.crashed = true;
-                    }
-                }
+                self.flow_crashed(j.origin);
                 Reply::new(500, format!("{{\"error\":{why:?}}}"))
             }
         };
@@ -1997,6 +2149,7 @@ impl<E: Engine> CellLoop<'_, E> {
             return self.finish_outlived(t);
         }
         let Task { mut cell, obj, origin, ws_open, ws_drop, pg, more, .. } = t;
+        cell.host().end_line();
         // A batch: an answer each, in order. A count that's off fails them all.
         let (answer, rest) = if more.is_empty() {
             (answer, vec![])
@@ -2047,11 +2200,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 Err(trap) => {
                     // Let it crash: this cell is dropped; the pool makes a fresh one when needed.
                     eprintln!("cell trapped: {trap}{}", said(&mut cell));
-                    if let Origin::Token(k) = origin {
-                        if let Some(f) = self.flows.get_mut(&k) {
-                            f.crashed = true;
-                        }
-                    }
+                    self.flow_crashed(origin);
                     Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
             }, vec![]));
@@ -2584,13 +2733,8 @@ impl<E: Engine> CellLoop<'_, E> {
     /// The cells' side of `run_cell`.
     fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq, stream: bool) -> std::io::Result<()> {
         if self.app.procs[p].stream_max > 0 {
-            // ponytail: a waiting cell is parked, so only a plain worker
-            // streams; event cells need tickets for it.
-            if self.ev_mode[p] {
-                return self.answer(origin, Reply::new(500, "{\"error\":\"stream_mb: an event module can't stream yet\"}"));
-            }
             if let (Origin::Token(k), true) = (origin, stream) {
-                self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, crashed: false, wait: None });
+                self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, cut: false, read: None, write: None });
             }
         }
         if let Some(cfg) = self.app.procs[p].cpu {
@@ -3278,6 +3422,168 @@ pub(crate) mod tests {
         });
     }
 
+    /// A stream may go on for as long as its client does: only the time the
+    /// handler does nothing counts. Then it's cut off, never ended as whole,
+    /// and so is one that's stopped.
+    #[test]
+    fn an_async_stream_has_its_time_only_while_it_does_nothing() {
+        for stopped in [false, true] {
+            driven(None, "stream_mb = 1", |c, _| {
+                let proc = c.app.procs.iter().position(|p| p.name == "worker").unwrap();
+                let origin = Origin::Token(7);
+                let late = |c: &mut L| {
+                    c.ev[0].as_mut().unwrap().reqs.values_mut().for_each(|q| q.start = Instant::now() - Duration::from_secs(31));
+                    c.ev_tick();
+                    turn(c)
+                };
+                c.on_down(Down::Worker { origin, proc, req: "api POST /echo".into(), stream: true });
+                assert!(matches!(&turn(c)[..], [Up::AnswerStart { token: 7, .. }]));
+                assert!(late(c).is_empty(), "it waits for more of the body");
+                // More than the client takes: then it waits for that.
+                let mut wrote = 0;
+                while wrote < stream::WINDOW {
+                    c.on_down(Down::Body { token: 7, bytes: vec![1; 16 << 10] });
+                    wrote += turn(c).iter().map(|u| if let Up::AnswerBytes { bytes, .. } = u { bytes.len() } else { 0 }).sum::<usize>();
+                }
+                c.on_down(Down::Body { token: 7, bytes: vec![1; 9] });
+                assert!(turn(c).is_empty() && late(c).is_empty(), "it waits for its client");
+                assert!(c.flows[&7].write.is_some());
+                if stopped {
+                    c.on_down(Down::Stop(vec![(origin, String::new())]));
+                    let ups = turn(c);
+                    assert!(matches!(&ups[..], [Up::AnswerEnd { token: 7, end: stream::End::Cut }]), "{ups:?}");
+                } else {
+                    // Its client is gone: it's told, and it's done.
+                    c.on_down(Down::Cancel(7));
+                    let ups = turn(c);
+                    assert!(matches!(&ups[..], [Up::AnswerEnd { token: 7, .. }]), "{ups:?}");
+                }
+                assert!(c.flows.is_empty() && c.ev[0].as_ref().unwrap().reqs.is_empty());
+                // One that does something else for too long, its answer begun.
+                c.on_down(Down::Worker { origin: Origin::Token(8), proc, req: "api GET /dawdle".into(), stream: true });
+                turn(c);
+                let ups = late(c);
+                assert!(matches!(&ups[..], [Up::AnswerEnd { token: 8, end: stream::End::Cut }]), "{ups:?}");
+                assert!(c.flows.is_empty());
+            });
+        }
+    }
+
+    /// The stream calls themselves, used as the SDK never would: out of
+    /// order, two at once, after the answer, and where there's no stream.
+    #[test]
+    fn async_stream_calls_out_of_order_are_told_so() {
+        // `on_request` does `BODY`; `on_event` notes each ticket's first
+        // byte, and answers with them once there are three.
+        let module = |body: &str| {
+            wat::parse_str(r#"(module
+                (import "combd" "body_read_async" (func $read (param i64 i32) (result i64)))
+                (import "combd" "answer_start_async" (func $start (param i64 i32 i32) (result i32)))
+                (import "combd" "answer_write_async" (func $write (param i64 i32 i32) (result i64)))
+                (import "combd" "cancel_async" (func $cancel (param i64 i64) (result i32)))
+                (import "combd" "respond" (func $respond (param i64 i32 i32) (result i32)))
+                (import "combd" "ev_read" (func $ev (param i32 i32) (result i32)))
+                (memory (export "memory") 20)
+                (data (i32.const 0) "200 ")
+                (global $n (mut i32) (i32.const 0))
+                (global $r (mut i64) (i64.const 0))
+                (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+                (func (export "on_request") (param $r i64) (param i32 i32)
+                  (global.set $r (local.get $r)) BODY)
+                (func (export "on_event") (param i64 i32)
+                  (drop (call $ev (i32.const 512) (i32.const 1)))
+                  (i32.store8 (i32.add (i32.const 4) (global.get $n)) (i32.add (i32.const 48) (i32.load8_u (i32.const 512))))
+                  (global.set $n (i32.add (global.get $n) (i32.const 1)))
+                  (if (i32.eq (global.get $n) (i32.const 3)) (then (drop (call $respond (global.get $r) (i32.const 0) (i32.const 7)))))))"#.replace("BODY", body)).unwrap()
+        };
+        let run = |body: &str, f: &dyn Fn(&mut L, Vec<Up>)| {
+            let toml = "[app]\nname = \"x\"\n[http.w]\nmodule = \"m\"\nroutes = [\"/*\"]\nstream_mb = 1\n[http.plain]\nmodule = \"m\"\nroutes = [\"/p\"]\n[durable.object]\nmodule = \"m\"\nroutes = [\"/o/:id\"]\nmax_concurrent = 2\n";
+            driven_app(&crate::interp::Interp { max_pages: 64 }, None, toml, &[("m", module(body))], |c| {
+                let proc = c.app.procs.iter().position(|p| p.name == "w").unwrap();
+                c.on_down(Down::Worker { origin: Origin::Token(1), proc, req: "api GET /".into(), stream: true });
+                let ups = turn(c);
+                f(c, ups);
+                assert!(c.flows.is_empty() && c.ev.iter().flatten().all(|e| e.reqs.is_empty() && e.tickets.is_empty()));
+            });
+        };
+        let answer = |ups: &[Up]| match ups {
+            [Up::Answer { reply, .. }] => String::from_utf8_lossy(&reply.body).into_owned(),
+            _ => panic!("{ups:?}"),
+        };
+        // A write with no answer begun, a read into nothing, and a second
+        // read while one waits.
+        let odd = "(drop (call $write (local.get $r) (i32.const 0) (i32.const 1))) (drop (call $read (local.get $r) (i32.const 0)))
+            (drop (call $read (local.get $r) (i32.const 9))) (drop (call $read (local.get $r) (i32.const 9)))";
+        run(odd, &|_, ups| assert_eq!(answer(&ups), "222"));
+        // The same with no stream to its request, and in an object.
+        run(odd, &|c, _| {
+            let proc = c.app.procs.iter().position(|p| p.name == "plain").unwrap();
+            c.on_down(Down::Worker { origin: Origin::Token(2), proc, req: "api GET /".into(), stream: false });
+            assert_eq!(answer(&turn(c)), "222");
+            let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
+            let name = c.app.object_name(proc, "o");
+            // (Its answer waits for its commit, so only what it said is seen.)
+            let ups = ask(c, &name, Origin::Token(3), "do GET /");
+            assert!(ups.iter().all(|u| !matches!(u, Up::AnswerStart { .. } | Up::AnswerBytes { .. })), "{ups:?}");
+            assert_eq!(answer(&ups), "222");
+        });
+        // It answers with some of a write still to go: that's cut off. And
+        // what it writes after its answer goes nowhere.
+        let begun = "(drop (call $start (local.get $r) (i32.const 0) (i32.const 4)))";
+        let big = "(drop (call $write (local.get $r) (i32.const 0) (i32.const 300000)))";
+        let end = "(drop (call $respond (local.get $r) (i32.const 0) (i32.const 4)))";
+        let sent = |ups: &[Up]| ups.iter().map(|u| if let Up::AnswerBytes { bytes, .. } = u { bytes.len() } else { 0 }).sum::<usize>();
+        run(&format!("{begun}{big}{end}"), &|_, ups| {
+            assert!(matches!(ups.last(), Some(Up::AnswerEnd { end: stream::End::Cut, .. })) && sent(&ups) == stream::WINDOW, "{ups:?}");
+        });
+        run(&format!("{begun}{end}{big}"), &|_, ups| {
+            assert!(matches!(ups.last(), Some(Up::AnswerEnd { end: stream::End::Whole, .. })) && sent(&ups) == 0, "{ups:?}");
+        });
+        // A read it cancels takes nothing from the next. A write it cancels
+        // leaves a hole.
+        let forget = "(drop (call $cancel (local.get $r) (call $read (local.get $r) (i32.const 9))))";
+        run(&format!("{forget}(drop (call $read (local.get $r) (i32.const 9)))"), &|c, ups| {
+            assert!(ups.is_empty());
+            c.on_down(Down::Body { token: 1, bytes: b"abc".to_vec() });
+            turn(c);
+            assert!(c.flows[&1].read.is_none() && c.flows[&1].rx.held() == 0, "the second read has them");
+            c.on_down(Down::Stop(vec![(Origin::Token(1), String::new())]));
+            turn(c);
+        });
+        run(&format!("{begun}(drop (call $cancel (local.get $r) (call $write (local.get $r) (i32.const 0) (i32.const 300000)))){end}"), &|_, ups| {
+            assert!(matches!(ups.last(), Some(Up::AnswerEnd { end: stream::End::Cut, .. })), "{ups:?}");
+        });
+    }
+
+    /// Each event asks for three more that come back at once: with no end to
+    /// them, the instance is stopped, not once memory is full.
+    #[test]
+    fn events_that_multiply_are_stopped() {
+        let wasm = wat::parse_str(r#"(module
+            (import "combd" "body_read_async" (func $read (param i64 i32) (result i64)))
+            (memory (export "memory") 1)
+            (global $r (mut i64) (i64.const 0))
+            (func $three (drop (call $read (global.get $r) (i32.const 0))) (drop (call $read (global.get $r) (i32.const 0))) (drop (call $read (global.get $r) (i32.const 0))))
+            (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+            (func (export "on_request") (param $r i64) (param i32 i32) (global.set $r (local.get $r)) (call $three))
+            (func (export "on_event") (param i64 i32) (call $three)))"#).unwrap();
+        for (path, kind) in [("/", ""), ("/o/a", "do ")] {
+            let toml = "[app]\nname = \"x\"\n[http.w]\nmodule = \"m\"\nroutes = [\"/*\"]\n[durable.object]\nmodule = \"m\"\nroutes = [\"/o/:id\"]\nmax_concurrent = 2\n";
+            driven_app(&crate::interp::Interp { max_pages: 64 }, None, toml, &[("m", wasm.clone())], |c| {
+                let ups = if kind.is_empty() {
+                    let proc = c.app.procs.iter().position(|p| p.name == "w").unwrap();
+                    c.on_down(Down::Worker { origin: Origin::Token(1), proc, req: format!("api GET {path}").into(), stream: false });
+                    turn(c)
+                } else {
+                    let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
+                    let name = c.app.object_name(proc, "a");
+                    ask(c, &name, Origin::Token(1), "do GET /")
+                };
+                assert!(matches!(&ups[..], [Up::Answer { reply, .. }] if reply.status == 500), "{ups:?}");
+            });
+        }
+    }
+
     /// A cell that waits has `timeout_ms` to answer, if that's over 30 s.
     #[test]
     fn a_waiting_request_has_its_process_time() {
@@ -3366,6 +3672,8 @@ pub(crate) mod tests {
 mod many;
 #[cfg(test)]
 mod stops;
+#[cfg(test)]
+mod streams;
 
 /// This build: a hash of the running binary. A child of another build (the
 /// binary changed under a running node) won't run.

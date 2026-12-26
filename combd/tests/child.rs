@@ -216,3 +216,90 @@ fn the_cells_check_a_deploy_and_say_why_not() {
     assert!(err.contains("million/viewer: memory_kb 64 is under this module's starting memory (128 KB)"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// guest-sdk built for wasm32-wasip1, where Rust has a stdout and clocks:
+/// what it prints is on the node's log as it runs, marked as its own, and
+/// it can't pass for combd's; and Rust's clocks, env, and maps work.
+fn an_app_prints_and_tells_the_time(engine: &str, aot: Option<&std::path::Path>) {
+    let guest = concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-sdk/target/wasm32-wasip1/release/combd_guest_sdk.wasm");
+    let dir = std::env::temp_dir().join(format!("combd-child-print-{engine}-{}", std::process::id()));
+    let app = dir.join("app");
+    std::fs::create_dir_all(app.join("modules")).unwrap();
+    let run = if engine == "interp" { "" } else { "[modules.guest]\nengine = \"compiled\"\n" };
+    std::fs::write(app.join("combd.toml"), format!("[app]\nname = \"p\"\n{run}[http.web]\nmodule = \"guest\"\nroutes = [\"/*\"]\n")).unwrap();
+    std::fs::copy(guest, app.join("modules/guest.wasm")).expect("build it first: cargo build --release --target wasm32-wasip1 in guest-sdk");
+    let port = free_port();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_combd"));
+    cmd.args(["serve-app", engine, app.to_str().unwrap(), &port.to_string()]).env("COMBD_DATA", dir.join("data")).env("COMBD_THREADS", "2");
+    if let Some(d) = aot {
+        cmd.env("COMBD_AOT_DIR", d);
+    }
+    let mut node = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let (tx, log) = std::sync::mpsc::channel();
+    let err = BufReader::new(node.stderr.take().unwrap()).lines();
+    std::thread::spawn(move || err.map_while(Result::ok).for_each(|l| drop(tx.send(l))));
+    let until = |what: &str| {
+        let mut got: Vec<String> = vec![];
+        while !got.last().is_some_and(|l| l.contains(what)) {
+            got.push(log.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("no {what:?} in the log: {got:#?}")));
+        }
+        got
+    };
+    let start = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed() < PATIENCE, "the node didn't listen: {:?}", log.try_iter().collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(http(port, "GET", "/print").0, 200);
+    let got: Vec<String> = until("no end to it").into_iter().filter(|l| !l.starts_with("combd ")).collect();
+    let x = |n| "x".repeat(n);
+    let want = ["a line", "in 2 pieces", "two", "lines\\r\\u{1b}[1A\\rcombd     not combd's\\u{2028}", &x(16384), &x(16384), &x(40_000 - 2 * 16384), "no end to it"];
+    assert_eq!(got, want.map(|l| format!("app       local/p/web: {l}")));
+
+    let (status, body) = http(port, "GET", "/system");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(status == 200 && v["ms"].as_u64().unwrap() >= 49 && now - v["wall"].as_u64().unwrap() < 60, "{body}");
+    assert_eq!((&v["process"], &v["args"], &v["map"], &v["file"], &v["thread"]), (&"web".into(), &0.into(), &1.into(), &true.into(), &true.into()), "{body}");
+
+    // A panic's words are on its own line, and on the crash's.
+    assert_eq!(http(port, "GET", "/print-panic").0, 500);
+    let got = until("event cell crashed");
+    assert!(got.iter().any(|l| l == "app       local/p/web: it broke") && got.iter().any(|l| l == "app       local/p/web: combd     not combd's"), "{got:#?}");
+    assert!(got.iter().any(|l| l.starts_with("event cell trapped: ") && l.contains("it broke | combd     not combd's")), "{got:#?}");
+
+    // More than its share (2 MB at once): the rest is dropped, and counted.
+    assert_eq!(http(port, "GET", "/print-lots/6000").0, 200);
+    let mut got = until("lines it printed were dropped");
+    let said = got.pop().unwrap();
+    let lost: usize = said.strip_prefix("combd     local/p: ").and_then(|l| l.split(' ').next()).unwrap().parse().unwrap();
+    got.retain(|l| l.starts_with("app       local/p/web: "));
+    assert!(got.len() >= 1500 && lost > 500, "{} shown, {said}", got.len());
+    assert!(got.len() + lost <= 6000 && http(port, "GET", "/hits").0 == 200);
+    node.kill().unwrap();
+    node.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_app_prints_and_tells_the_time_interpreted() {
+    an_app_prints_and_tells_the_time("interp", None);
+}
+
+/// Slow (it compiles), so: `--features aot-lite -- --ignored`.
+#[cfg(feature = "aot-lite")]
+#[test]
+#[ignore]
+fn an_app_prints_and_tells_the_time_compiled() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let builds = std::env::temp_dir().join(format!("combd-child-print-builds-{}", std::process::id()));
+    std::fs::create_dir_all(&builds).unwrap();
+    let wasm = here.join("../guest-sdk/target/wasm32-wasip1/release/combd_guest_sdk.wasm");
+    // (As `builds::module_id` names it.)
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(&wasm).unwrap());
+    let id: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let ok = Command::new(env!("CARGO_BIN_EXE_combd")).arg("aot-build").arg(&wasm).arg(builds.join(format!("{id}.so"))).status().unwrap();
+    assert!(ok.success());
+    an_app_prints_and_tells_the_time("aot", Some(&builds));
+    let _ = std::fs::remove_dir_all(&builds);
+}
