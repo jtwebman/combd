@@ -93,7 +93,9 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
    - Left for later: a handler of its own for `CRON` in `combd_axum::serve!`. It comes to the router as a request to `/`, which an app may have a route for already.
    - Left for later: reqwest 0.13, a client's certificate (for a fetch, and for a pool), HTTP/2 to the outside.
 6. **Move the test app**, and say how many lines changed and why. Done on the branch `0.2.1` (`examples/orders`), but for its live feed. Then the guide, and the list of what can't move.
-7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source.
+7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source. The bucket is built on the branch `0.2.1` and not yet run on a real one: plan.md has the commands ("A fleet's bucket on Google Cloud Storage"). The other two are designed there, with questions for JT, and not built.
+
+Left out of 0.2.1, so it isn't lost: **a pool's settings aren't in the messages between nodes.** During an update, a node on 0.2.0 may lend a connection that it made without the pool's new `ca`. Updating every node before the setting is used covers it, and the docs say so. A hash of the settings in those messages would close it: a node that has other settings says no.
 
 After it: native processes, then traces over OTLP.
 

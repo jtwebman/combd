@@ -35,6 +35,13 @@
   every request, and a `WATCH` belongs to the request that made it.
   Subscribing, clusters, and `SELECT` give an error that says what to use.
   `sdk/redis` and `examples/scores`.
+- A fleet's bucket can be on Google Cloud Storage, with an HMAC key. Google's
+  conditions on a write go by an object's generation, and it slows down more
+  than one write a second to one object, so combd speaks its own form of the
+  API there. S3 and R2 work as before. It's tested on a server that follows
+  Google's documents, and not yet on a real bucket.
+- A listing of the bucket that says there's more, but not from where, is an
+  error. It was taken for the whole list.
 - `redis::resp` in `combd-sdk`, and a session's `resp`: commands and answers in
   Redis's own protocol, for a library that speaks it. The same commands are
   allowed, and the same limits hold.

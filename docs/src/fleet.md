@@ -32,7 +32,8 @@ Replace each `<...>` with your own value.
    ```
 
    A node refuses a bucket that fails it. For S3, use its endpoint and
-   region in place of R2's.
+   region in place of R2's. For Google, see
+   [Google Cloud Storage](#google-cloud-storage).
 
 4. **Make the fleet's keys** on your own machine, once, in a folder you
    keep private:
@@ -184,6 +185,47 @@ combd admin-token 'acme/*:*'      # a token for your CI, and the line for the no
 Each node gets `ca.pem` and its own `node<N>.pem` and `node<N>.key`. Keep
 `ca.key` off the nodes. combd refuses a master key file that others may
 read, so `chmod 600` it.
+
+### Google Cloud Storage
+
+Make the bucket yourself, near the nodes. combd doesn't make one on Google.
+Then make a service account for the fleet, let it use this bucket only, and
+make an HMAC key for it:
+
+```sh
+gcloud storage buckets create gs://<bucket> --location=us-east1 \
+  --uniform-bucket-level-access --soft-delete-duration=0
+gcloud iam service-accounts create combd-fleet
+gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+  --member=serviceAccount:combd-fleet@<project>.iam.gserviceaccount.com \
+  --role=roles/storage.objectUser
+gcloud storage hmac create combd-fleet@<project>.iam.gserviceaccount.com
+```
+
+The last one prints the key's `accessId` and `secret`. A new key can take a
+minute to work. The nodes then need:
+
+```sh
+COMBD_S3=https://storage.googleapis.com
+COMBD_S3_BUCKET=<bucket>
+COMBD_S3_KEY=<accessId>
+COMBD_S3_SECRET=<secret>
+```
+
+- **Turn soft delete off**, as above. Google keeps what's deleted or
+  overwritten for 7 days unless told not to, and bills for it. combd writes and
+  deletes all the time.
+- **Don't add a retention policy or object holds.** combd has to overwrite and
+  delete.
+- **Keep the bucket private.** Google may cache a public object, and a node
+  would read an old one.
+- Google takes about one write a second to one object. combd waits and tries
+  again when it's told to slow down. So an object that moves to another node
+  within a second or two of its start can take a few seconds more. The first
+  start takes longer too, as the bucket's test writes to one object many times.
+
+This is new in 0.2.1. It's tested on a server that follows Google's documents,
+and not yet on a real bucket.
 
 ## Starting a node
 
@@ -451,10 +493,10 @@ otherwise.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `COMBD_S3` | none | The bucket's endpoint, `https://...`, or `http://` for a local one. Setting it makes a fleet node. |
+| `COMBD_S3` | none | The bucket's endpoint, `https://...`, or `http://` for a local one. `https://storage.googleapis.com` is [Google's](#google-cloud-storage). Setting it makes a fleet node. |
 | `COMBD_S3_BUCKET` | `combd` | The bucket. |
-| `COMBD_S3_KEY`, `COMBD_S3_SECRET` | none | Its credentials. |
-| `COMBD_S3_REGION` | `us-east-1` | Its region. R2 uses `auto`. |
+| `COMBD_S3_KEY`, `COMBD_S3_SECRET` | none | Its credentials. On Google, an HMAC key. |
+| `COMBD_S3_REGION` | `us-east-1` | Its region. R2 uses `auto`. Google takes any. |
 | `COMBD_POOL_ALLOW` | none | Addresses a Postgres or Redis pool may reach that it otherwise can't, like a Postgres on the node itself: `127.0.0.1/32` ([Postgres](postgres.md#where-a-pool-may-connect)). `COMBD_PG_ALLOW`, its old name, works too. |
 | `COMBD_FETCH_ALLOW` | none | Private networks that apps may reach over HTTP if their manifest names them too: `10.0.0.0/8` ([HTTP requests](fetch.md#private-networks)). |
 | `COMBD_SIDECARS` | none | Services beside this node, and which apps may use each: `recommender=http://127.0.0.1:9000 acme/shop; ...` ([Sidecars](fetch.md#sidecars)). |

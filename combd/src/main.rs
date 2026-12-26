@@ -64,6 +64,8 @@ mod spectest;
 mod fuzz;
 mod fuzz_host;
 mod fuzz_ipc;
+#[cfg(test)]
+mod gcs_test;
 mod http;
 mod interp;
 mod jobs;
