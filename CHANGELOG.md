@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1 (not released)
+
+- What an app prints (stdout and stderr) goes to combd's log as it runs, a
+  line at a time, marked with its app and process. 256 KB a second for each
+  app on a node, and the log says how many lines were dropped. Before, it
+  showed only beside a crash.
+- `combd new` makes apps for `wasm32-wasip1`, where Rust's clocks and
+  `println!` work, and crates that use them. `combd build` builds for the
+  target an app's `Cargo.toml` names (`[package.metadata.combd] target`).
+  An app that names none builds for `wasm32-unknown-unknown`, as before.
+  You need the new target for a new app: `rustup target add wasm32-wasip1`.
+- Opening a file on `wasm32-wasip1` is an error. Before, it ended the cell.
+
 ## 0.2.0 (2026-12-24)
 
 - Bodies are bytes. A request's body reaches a module as it came if the

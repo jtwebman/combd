@@ -188,6 +188,7 @@ impl<E: Engine> CellLoop<'_, E> {
     /// safe. Then the next.
     pub(super) fn many_finish(&mut self, t: Task<E>, trap: Option<String>) {
         let Task { mut cell, obj, ws_drop, ev, .. } = t;
+        cell.host().end_line();
         let name = obj.expect("an object's");
         // (Dropped while this ran, and maybe back.)
         let Some(o) = self.objects.get_mut(&name).filter(|o| o.many.as_ref().is_some_and(|m| Some(m.gen as usize) == ev)) else { return };

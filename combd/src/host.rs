@@ -18,8 +18,11 @@ pub struct HostState {
     pub counter: i64,
     /// The app's env vars (`NAME=value`), for WASI's `environ_get`.
     pub environ: Arc<Vec<Vec<u8>>>,
-    /// stdout and stderr, capped at `MAX_OUT`.
+    /// The last of stdout and stderr (at most `MAX_OUT`), for a crash's line.
     pub out: Vec<u8>,
+    /// Where they go as they're written (`applog.rs`), and a line not whole yet.
+    pub log: Option<Arc<crate::applog::Log>>,
+    pub line: Vec<u8>,
     /// A Durable Object's storage. Cells without it get an error from `sql`.
     pub db: Option<Arc<Mutex<Db>>>,
     /// Its id, as its callers write it (`object_id`).
@@ -66,6 +69,13 @@ pub struct HostState {
 /// import, one of combd's own directly (`builtin.rs`; not while it holds
 /// `db`'s lock).
 impl HostState {
+    /// It returned, or crashed: what it left without a newline is a line.
+    pub fn end_line(&mut self) {
+        if let Some(log) = &self.log {
+            crate::applog::end(log, &mut self.line);
+        }
+    }
+
     pub fn set_alarm(&mut self, at: Option<i64>) -> Result<(), String> {
         let db = self.db.as_ref().ok_or("alarm_set: this cell has no storage")?;
         db.lock().unwrap().set_alarm(at).map_err(|e| format!("alarm_set: {e}"))?;
@@ -579,13 +589,19 @@ fn wasi_run(name: &str, a: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> u64
             let Some(iovs) = mem.read(arg(1), arg(2) * 8) else { return EFAULT };
             let mut total = 0u32;
             for iov in iovs.chunks_exact(8) {
-                // Copy only what still fits under the cap: the cell's fuel
-                // doesn't pay for host time, and a buffer can be all of memory.
-                let room = MAX_OUT.saturating_sub(st.out.len()) as u32;
-                let len = u32_at(iov, 4);
-                let Some(bytes) = mem.read(u32_at(iov, 0), len.min(room)) else { return EFAULT };
+                // At most `MAX_OUT / 2` a call, as WASI allows (the caller
+                // writes the rest with another): the cell's fuel doesn't pay
+                // for host time, and a buffer can be all of memory.
+                let len = u32_at(iov, 4).min((MAX_OUT / 2) as u32 - total);
+                let Some(bytes) = mem.read(u32_at(iov, 0), len) else { return EFAULT };
+                if st.out.len() + bytes.len() > MAX_OUT {
+                    st.out.drain(..st.out.len() - MAX_OUT / 2);
+                }
                 st.out.extend_from_slice(&bytes);
-                total = total.saturating_add(len);
+                if let Some(log) = &st.log {
+                    crate::applog::print(log, &mut st.line, &bytes);
+                }
+                total += len;
             }
             put(mem, arg(3), &total.to_le_bytes())
         }
@@ -638,6 +654,9 @@ fn wasi_run(name: &str, a: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> u64
             OK
         }
         "sched_yield" => OK,
+        // No folder was opened for it. (Said another way, as "not
+        // supported", libc's first look at any file ends the program.)
+        "fd_prestat_get" | "fd_prestat_dir_name" => EBADF,
         "args_get" => OK,
         n if n.starts_with("path_") => ENOTCAPABLE,
         _ => ENOSYS,

@@ -47,6 +47,37 @@ async fn worker(req: Request<'_>) -> Response {
             ok(json!({ "tasks": tasks, "tickets": tickets, "reqs": reqs, "later": LATER.get() }))
         }
         ("POST", "bytes") => reversed(req),
+        // For wasm32-wasip1 (elsewhere Rust prints nothing, and its clocks
+        // panic): what an app prints, and what it asks the system.
+        ("GET", "print") => {
+            println!("a line");
+            eprint!("in ");
+            eprintln!("{} pieces", 2);
+            println!("two\nlines\r\x1b[1A\rcombd     not combd's\u{2028}");
+            println!("{}", "x".repeat(40_000));
+            print!("no end to it");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            ok(json!({}))
+        }
+        ("GET", "print-lots") => {
+            (0..num(1)).for_each(|i| println!("{i} {}", "y".repeat(1000)));
+            ok(json!({}))
+        }
+        ("GET", "print-panic") => panic!("it broke\ncombd     not combd's"),
+        ("GET", "system") => {
+            let (t, wall) = (std::time::Instant::now(), std::time::SystemTime::now());
+            task::sleep(50).await;
+            let map: std::collections::HashMap<_, _> = [("a", 1)].into();
+            ok(json!({
+                "ms": t.elapsed().as_millis() as u64,
+                "wall": wall.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+                "process": std::env::var("COMBD_PROCESS").ok(),
+                "args": std::env::args().count(),
+                "map": map["a"],
+                "file": std::fs::read("/etc/passwd").is_err(),
+                "thread": std::thread::Builder::new().spawn(|| ()).is_err(),
+            }))
+        }
         // Waits, then leaves a mark, `/mark/<ms>/<k>`.
         ("POST", "mark") => {
             let k = path[2].to_string();

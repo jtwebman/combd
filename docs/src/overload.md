@@ -116,7 +116,9 @@ What a cell may use:
 - **Memory.** `memory_kb` per process, if set.
 - **SQL.** At most 100 ms a statement, 2 MB a value, and 1 GB an
   object's database.
-- **Output.** stdout and stderr are kept up to 64 KB a request.
+- **Output.** An app prints up to 256 KB a second to combd's
+  [log](stats.md#what-apps-print) on each node, and 2 MB at once after a
+  quiet time. Lines past that are dropped and counted.
 - **Sends.** A request may queue 16 MB of WebSocket messages and `send`s
   in all.
 

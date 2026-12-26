@@ -204,6 +204,7 @@ fn job<E: Engine>(eng: &E, cpu: &Cpu<E::Program>, a: Ask<E::Program>) -> Ran {
             }
         }
     })();
+    cell.host().end_line();
     let out = if answer.is_ok() { std::mem::take(&mut cell.host().ws_out) } else { vec![] };
     let said = if answer.is_err() { said(&mut cell) } else { String::new() };
     (answer, said, out, (begun.elapsed() - waited).as_nanos() as u64)

@@ -21,6 +21,7 @@ mod builds;
 mod builtin;
 mod aot_gen;
 mod app;
+mod applog;
 mod catalog;
 mod cells;
 mod click;

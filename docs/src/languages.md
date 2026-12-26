@@ -8,7 +8,7 @@ compiles to Wasm can write a module against the ABI below.
 
 | Language | Toolchain | Status |
 |---|---|---|
-| Rust | `wasm32-unknown-unknown` | Apps, with `combd-sdk`. |
+| Rust | `wasm32-wasip1`, or `wasm32-unknown-unknown` | Apps, with `combd-sdk`. |
 | C | `zig cc -target wasm32-wasi -mexec-model=reactor` | The test cell. |
 | Zig | `zig build-exe -target wasm32-wasi -fno-entry -rdynamic` | The test cell. |
 | Go | TinyGo, `-target=wasip1 -buildmode=c-shared` | The test cell. |
@@ -83,8 +83,9 @@ Imports from the `combd` module. A call that waits, like Postgres or
 
 A small slice of WASI preview 1, from `wasi_snapshot_preview1`:
 
-- `fd_write` to stdout and stderr only, into a 64 KB buffer that combd
-  logs when a cell crashes.
+- `fd_write` to stdout and stderr only. Each line goes to combd's
+  [log](stats.md#what-apps-print) as it's written. The end of it is also in
+  a crash's own line. One call takes at most 32 KB and says how much it took.
 - `fd_read`. Stdin is always empty.
 - `clock_time_get` and `clock_res_get`, rounded to 1 ms on purpose.
 - `random_get`.

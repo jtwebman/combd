@@ -210,11 +210,13 @@ pub struct Code<P> {
     pub progs: Vec<Arc<P>>,
     /// By `App::tenants` index.
     pub environ: Vec<Arc<Vec<Vec<u8>>>>,
+    /// By `App::procs` index: where its cells print.
+    pub logs: Vec<Arc<crate::applog::Log>>,
 }
 
 impl<P> Code<P> {
     pub fn empty() -> Code<P> {
-        Code { progs: vec![], environ: vec![] }
+        Code { progs: vec![], environ: vec![], logs: vec![] }
     }
 
     /// For `app`, a later `App` than this was made for: its new programs
@@ -225,7 +227,9 @@ impl<P> Code<P> {
         for p in &app.progs[progs.len().min(app.progs.len())..] {
             progs.push(get(p).map_err(|e| format!("{}: {e}", p.what))?);
         }
-        Ok(Code { progs, environ: app.tenants.iter().map(|t| t.environ.clone()).collect() })
+        let mut logs = self.logs.clone();
+        logs.extend(app.procs[logs.len().min(app.procs.len())..].iter().map(|p| crate::applog::Log::new(&app.tenants[p.tenant].key(), &p.name)));
+        Ok(Code { progs, environ: app.tenants.iter().map(|t| t.environ.clone()).collect(), logs })
     }
 }
 
@@ -259,7 +263,11 @@ pub(crate) fn said<E: Engine>(cell: &mut Cell<E>) -> String {
     if out.is_empty() {
         return String::new();
     }
-    let tail = String::from_utf8_lossy(&out[out.len().saturating_sub(500)..]).trim().replace('\n', " | ");
+    let mut tail = String::new();
+    for l in out[out.len().saturating_sub(500)..].trim_ascii().split(|&b| b == b'\n') {
+        tail.push_str(if tail.is_empty() { "" } else { " | " });
+        crate::applog::clean(l, &mut tail);
+    }
     format!(" ({tail})")
 }
 
@@ -368,11 +376,13 @@ pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc
     if let Some(pages) = app.procs[proc].memory_pages {
         vm.cap_memory(pages).map_err(std::io::Error::other)?;
     }
-    let mut st = HostState { environ: environ.clone(), ..HostState::default() };
+    let log = code.logs.get(proc).cloned();
+    let mut st = HostState { environ: environ.clone(), log: log.clone(), ..HostState::default() };
     // An engine that runs host calls itself (compiled) has its own state:
     // its env vars go there too, or it sees none.
     if let Some(h) = vm.host_state() {
         h.environ = environ.clone();
+        h.log = log.clone();
     }
     crate::init(&mut vm, &mut st).map_err(std::io::Error::other)?;
     Ok(Cell { vm, st, proc })
@@ -381,14 +391,16 @@ pub(crate) fn fresh<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc
 /// A cell again, from what `CellVm::freeze` kept. It doesn't run the
 /// module's initializer: that would undo the state it just got back.
 fn thawed<E: Engine>(eng: &E, app: &App, code: &Code<E::Program>, proc: usize, environ: &Arc<Vec<Vec<u8>>>, frozen: &[u8]) -> std::io::Result<Cell<E>> {
+    let log = code.logs.get(proc).cloned();
     let mut vm = eng.thaw(&code.progs[app.procs[proc].prog], frozen).map_err(std::io::Error::other)?;
     if let Some(pages) = app.procs[proc].memory_pages {
         vm.cap_memory(pages).map_err(std::io::Error::other)?;
     }
     if let Some(h) = vm.host_state() {
         h.environ = environ.clone();
+        h.log = log.clone();
     }
-    Ok(Cell { vm, st: HostState { environ: environ.clone(), ..HostState::default() }, proc })
+    Ok(Cell { vm, st: HostState { environ: environ.clone(), log, ..HostState::default() }, proc })
 }
 
 /// A request in flight.
@@ -847,6 +859,7 @@ impl<E: Engine> CellLoop<'_, E> {
             self.fire_alarms();
         }
         if self.last_sweep.elapsed() >= TICK {
+            crate::applog::tick();
             self.many_late();
             if fleet {
                 self.fleet_sweep();
@@ -1076,6 +1089,7 @@ impl<E: Engine> CellLoop<'_, E> {
             self.pg_close(h);
         }
         let mut cell = t.cell;
+        cell.host().end_line();
         let Some(inst) = self.ev.get_mut(i).and_then(Option::as_mut) else { return };
         if let Some(trap) = trap {
             eprintln!("event cell trapped: {trap}{}", said(&mut cell));
@@ -1997,6 +2011,7 @@ impl<E: Engine> CellLoop<'_, E> {
             return self.finish_outlived(t);
         }
         let Task { mut cell, obj, origin, ws_open, ws_drop, pg, more, .. } = t;
+        cell.host().end_line();
         // A batch: an answer each, in order. A count that's off fails them all.
         let (answer, rest) = if more.is_empty() {
             (answer, vec![])
