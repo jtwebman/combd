@@ -500,7 +500,7 @@ pub mod db {
 /// Postgres, as [`crate::pg`], letting other requests run while it works.
 pub mod pg {
     use super::{ask, current, host};
-    use crate::pg::{answer, request, Error, Param, Rows};
+    use crate::pg::{answer, answers, host::*, request, shape, Error, Param, Rows, Shape};
     use crate::sql::{rows, statement};
     use crate::Value;
     use std::future::Future;
@@ -514,7 +514,19 @@ pub mod pg {
 
     /// The same, in Postgres's own bytes, as [`crate::pg::exec`].
     pub fn exec(db: &str, q: &str, params: &[Param]) -> impl Future<Output = Result<Rows, Error>> + 'static {
-        run(0, request(db, q, params))
+        run(0, request(RUN, db, q, params))
+    }
+
+    /// What a statement takes and gives, without running it. `types`: the
+    /// ones you'll give its parameters, as far as you know them (0: whatever
+    /// the statement wants there).
+    pub fn describe(db: &str, q: &str, types: &[u32]) -> impl Future<Output = Result<Shape, Error>> + 'static {
+        let work = run(0, asked(db, q, types));
+        async move { work.await.map(shape) }
+    }
+
+    fn asked(db: &str, q: &str, types: &[u32]) -> Vec<u8> {
+        request(DESCRIBE, db, q, &types.iter().map(|&oid| Param { oid, bytes: None }).collect::<Vec<_>>())
     }
 
     async fn run(handle: u64, msg: Vec<u8>) -> Result<Rows, Error> {
@@ -561,7 +573,31 @@ pub mod pg {
 
         /// The same, in Postgres's own bytes, as [`crate::pg::exec`].
         pub async fn exec(&mut self, q: &str, params: &[Param]) -> Result<Rows, Error> {
-            run(self.handle, request("", q, params)).await
+            run(self.handle, request(RUN, "", q, params)).await
+        }
+
+        /// The same, a page of about 1 MB at a time, for a result of any
+        /// size: while `more` is true, [`next`](Session::next) has the rest.
+        /// The database waits meanwhile. Another statement ends it.
+        pub async fn pages(&mut self, q: &str, params: &[Param]) -> Result<Rows, Error> {
+            run(self.handle, request(PAGES, "", q, params)).await
+        }
+
+        /// The next page.
+        pub async fn next(&mut self) -> Result<Rows, Error> {
+            run(self.handle, request(NEXT, "", "", &[])).await
+        }
+
+        /// Many statements, `;` between them, with no parameters: a
+        /// migration, say. An answer for each, its values as text. They're
+        /// one transaction, unless it has a `BEGIN` or `COMMIT` of its own.
+        pub async fn script(&mut self, q: &str) -> Result<Vec<Rows>, Error> {
+            answers(run(self.handle, request(SCRIPT, "", q, &[])).await?)
+        }
+
+        /// As [`describe`], on this connection.
+        pub async fn describe(&mut self, q: &str, types: &[u32]) -> Result<Shape, Error> {
+            run(self.handle, asked("", q, types)).await.map(shape)
         }
 
         pub(crate) fn handle(&self) -> u64 {

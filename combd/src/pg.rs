@@ -1468,7 +1468,7 @@ impl Target {
                 })?;
                 loop {
                     match connect(&rt, &pg, tls) {
-                        Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false, notes })),
+                        Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::default(), broken: false, notes })),
                         Err(e) => {
                             let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
                             if !again(full, "postgres", why(&e)) {
@@ -1486,7 +1486,8 @@ impl Link {
     /// Its session, transaction, and locks are gone.
     fn broken(&self) -> bool {
         match self {
-            Link::Pg(p) => p.broken,
+            // (Or it's in the middle of a result nobody will read.)
+            Link::Pg(p) => p.broken || p.stmts.open.is_some(),
             Link::Redis(c) => c.broken,
         }
     }
@@ -1522,7 +1523,7 @@ impl Link {
         let answer = if dirty {
             // The reset, then the statement, sent back to back: the
             // server runs them in order, so it starts clean.
-            let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req)));
+            let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req, leased)));
             if r.is_err() {
                 p.broken = true;
                 pgstmt::refuse(req, LOST)
@@ -1530,9 +1531,9 @@ impl Link {
                 a
             }
         } else {
-            p.rt.block_on(run(&p.client, &mut p.stmts, req))
+            p.rt.block_on(run(&p.client, &mut p.stmts, req, leased))
         };
-        p.broken |= p.client.is_closed();
+        p.broken |= p.client.is_closed() || p.stmts.lost;
         answer
     }
 }

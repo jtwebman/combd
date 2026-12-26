@@ -1,7 +1,9 @@
 //! One statement on a pool member's connection (`pg.rs`), in either of the
 //! two ways a cell asks:
 //! - In Postgres's own bytes (`combd_sdk::pg::exec`): they go through as they
-//!   are, each value with its length. Nothing here reads one.
+//!   are, each value with its length. Nothing here reads one. It can also ask
+//!   what a statement takes and gives (`describe`), and on a session, for a
+//!   script of many statements, or a result in pages.
 //! - As JSON, `{"q": sql, "p": [params]}`: parameters go to Postgres as text,
 //!   which it reads for any type, and its answer is written out as
 //!   `{"changes": n, "rows": [[...]]}`. What JSON has no word for is text:
@@ -20,14 +22,29 @@ use std::collections::HashMap;
 use std::future::Future;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{private::BytesMut, Format, FromSql, IsNull, Kind, ToSql, Type};
-use tokio_postgres::{Client, Statement};
+use tokio_postgres::{Client, RowStream, SimpleQueryMessage, Statement};
 
 /// A member's prepared statements, by their SQL (and the types they were
 /// asked for with, in binary): a statement it has seen before skips the
 /// prepare (a round trip, a third of a pooled statement's). Apps run the same
 /// few statements over and over.
-pub type Stmts = HashMap<Vec<u8>, Statement>;
+#[derive(Default)]
+pub struct Stmts {
+    all: HashMap<Vec<u8>, Statement>,
+    /// A result being read in pages: the rest of it is still to come on the
+    /// connection, which waits.
+    pub open: Option<Open>,
+    /// The server is out of step with us (it waits for a `COPY`'s data).
+    pub lost: bool,
+}
 const MAX_STMTS: usize = 256;
+
+pub struct Open {
+    rows: std::pin::Pin<Box<RowStream>>,
+    stmt: Statement,
+}
+/// A page ends with the row that takes it past this.
+const PAGE: usize = 1 << 20;
 
 type Boxed = Box<dyn std::error::Error + Sync + Send>;
 
@@ -84,17 +101,37 @@ fn stale(e: &tokio_postgres::Error) -> bool {
     e.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) || (e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) && e.as_db_error().is_some_and(|d| d.message().contains("cached plan")))
 }
 
-/// One statement, and its answer as the cell gets it.
-pub async fn run(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Vec<u8> {
+/// The error, and whether the server still waits for something: the client
+/// has no other name for that.
+fn failed(stmts: &mut Stmts, e: tokio_postgres::Error) -> Error {
+    stmts.lost |= e.as_db_error().is_none() && e.to_string().starts_with("unexpected message");
+    err(e)
+}
+
+/// One statement, and its answer as the cell gets it. `leased`: the caller
+/// has the connection to itself.
+pub async fn run(c: &Client, stmts: &mut Stmts, req: &[u8], leased: bool) -> Vec<u8> {
     let binary = host::is(req);
-    let r = if binary { exec_binary(c, stmts, req).await } else { exec_json(c, stmts, req).await };
+    let r = if binary { exec_binary(c, stmts, req, leased).await } else { exec_json(c, stmts, req).await };
     r.unwrap_or_else(|e| tell(binary, &e))
 }
 
-async fn exec_binary(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>, Error> {
+async fn exec_binary(c: &Client, stmts: &mut Stmts, req: &[u8], leased: bool) -> Result<Vec<u8>, Error> {
     let r = host::request(req).ok_or_else(|| said("bad request"))?;
+    let how = match r.kind {
+        host::RUN => How::Binary,
+        host::DESCRIBE => return describe(c, stmts, r.key, r.q, &r.oids).await,
+        host::SCRIPT | host::PAGES | host::NEXT if !leased => return Err(said("only a session can do that: open one")),
+        host::SCRIPT => return script(c, stmts, r.q).await,
+        host::NEXT => {
+            let open = stmts.open.take().ok_or_else(|| said("no result is open on this session"))?;
+            return page(stmts, open).await.map_err(|e| failed(stmts, e))?;
+        }
+        host::PAGES => How::Pages,
+        k => return Err(said(format!("no request {k}: this node may be older than the cell"))),
+    };
     let args: Vec<Arg> = r.values.iter().map(|v| Arg { v: v.map(Cow::Borrowed), format: Format::Binary }).collect();
-    exec(c, stmts, r.key, r.q, &r.oids, true, |_| Ok(Cow::Borrowed(&args))).await
+    exec(c, stmts, r.key, r.q, &r.oids, how, |_| Ok(Cow::Borrowed(&args))).await
 }
 
 async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>, Error> {
@@ -108,7 +145,7 @@ async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>,
     let ask: Ask = serde_json::from_slice(req).map_err(|e| said(format!("bad request: {e}")))?;
     let q = ask.q.ok_or_else(|| said("missing q"))?;
     let ps: Vec<&RawValue> = ask.p.map_or(Ok(vec![]), |p| serde_json::from_str(p.get())).map_err(|_| said("p must be an array"))?;
-    exec(c, stmts, q.as_bytes(), &q, &[], false, |types| {
+    exec(c, stmts, q.as_bytes(), &q, &[], How::Json, |types| {
         if types.len() != ps.len() {
             return Ok(Cow::Owned(ps.iter().map(|_| Arg { v: None, format: Format::Text }).collect())); // counted below
         }
@@ -120,34 +157,115 @@ async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>,
 
 /// Prepare `q` (or find it), and run it with what `args` makes of its
 /// parameters' types.
-async fn exec<'a>(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32], binary: bool, args: impl Fn(&[Type]) -> Result<Cow<'a, [Arg<'a>]>, Error>) -> Result<Vec<u8>, Error> {
+async fn exec<'a>(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32], how: How, args: impl Fn(&[Type]) -> Result<Cow<'a, [Arg<'a>]>, Error>) -> Result<Vec<u8>, Error> {
+    // The rest of a result nobody asked for. (The client reads past it.)
+    stmts.open = None;
     // Twice at most: a cached statement gone stale is prepared again, once.
     let mut again = true;
     loop {
-        let cached = stmts.get(key).cloned();
-        let stmt = match &cached {
-            Some(s) => s.clone(),
-            None => {
-                let s = prepare(c, q, oids).await?;
-                if stmts.len() >= MAX_STMTS {
-                    stmts.clear();
-                }
-                stmts.insert(key.into(), s.clone());
-                s
-            }
-        };
+        let cached = stmts.all.contains_key(key);
+        let stmt = find(c, stmts, key, q, oids).await?;
         let args = args(stmt.params())?;
         if stmt.params().len() != args.len() {
             return Err(said(format!("the statement takes {} parameters, got {}", stmt.params().len(), args.len())));
         }
-        match rows(c, &stmt, &args, binary).await {
-            Err(e) if again && cached.is_some() && stale(&e) => {
+        let r = match how {
+            How::Pages => match c.query_raw(&stmt, &*args).await {
+                Ok(rows) => page(stmts, Open { rows: Box::pin(rows), stmt }).await,
+                Err(e) => Err(e),
+            },
+            _ => rows(c, &stmt, &args, matches!(how, How::Binary)).await,
+        };
+        match r {
+            Err(e) if again && cached && stale(&e) => {
                 again = false;
-                stmts.remove(key);
+                stmts.all.remove(key);
             }
-            r => return r.map_err(err)?,
+            r => return r.map_err(|e| failed(stmts, e))?,
         }
     }
+}
+
+/// How an answer's rows are written.
+enum How {
+    Json,
+    Binary,
+    Pages,
+}
+
+/// Its prepared statement, made now if it's new.
+async fn find(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) -> Result<Statement, Error> {
+    if let Some(s) = stmts.all.get(key) {
+        return Ok(s.clone());
+    }
+    let s = prepare(c, q, oids).await?;
+    if stmts.all.len() >= MAX_STMTS {
+        stmts.all.clear();
+    }
+    stmts.all.insert(key.into(), s.clone());
+    Ok(s)
+}
+
+/// What a statement takes and gives, without running it: an answer with no
+/// rows, whose first `changes` columns are its parameters. Always asked
+/// anew, since a table may have changed since it was prepared.
+async fn describe(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) -> Result<Vec<u8>, Error> {
+    stmts.open = None;
+    stmts.all.remove(key);
+    let s = find(c, stmts, key, q, oids).await?;
+    let params = s.params().iter().map(|t| ("", t.oid(), t.name()));
+    let all: Vec<_> = params.chain(s.columns().iter().map(|c| (c.name(), c.type_().oid(), c.type_().name()))).collect();
+    let mut out = host::answer(all.into_iter());
+    host::changes(&mut out, s.params().len() as u64);
+    Ok(out)
+}
+
+/// Statements with `;` between them and no parameters, as `psql` sends a
+/// file: one row for each, which is its own answer, with its values as text.
+async fn script(c: &Client, stmts: &mut Stmts, q: &str) -> Result<Vec<u8>, Error> {
+    use futures_util::TryStreamExt;
+    stmts.open = None;
+    let all = c.simple_query_raw(q).await.map_err(err)?;
+    let mut all = std::pin::pin!(all);
+    let mut out = host::answer([("answer", 17, "bytea")].into_iter());
+    let (mut one, mut big) = (host::answer([].into_iter()), false);
+    while let Some(m) = all.try_next().await.map_err(|e| failed(stmts, e))? {
+        match m {
+            _ if big => {}
+            SimpleQueryMessage::RowDescription(cols) => one = host::answer(cols.iter().map(|c| (c.name(), 25, "text"))),
+            SimpleQueryMessage::Row(r) => (0..r.len()).for_each(|i| host::push(&mut one, r.try_get(i).ok().flatten().map(str::as_bytes))),
+            SimpleQueryMessage::CommandComplete(n) => {
+                host::changes(&mut one, n);
+                host::push(&mut out, Some(&std::mem::replace(&mut one, host::answer([].into_iter()))));
+            }
+            _ => {}
+        }
+        big = out.len() + one.len() > MAX_ANSWER;
+    }
+    if big { Err(too_large()) } else { Ok(out) }
+}
+
+/// The next rows of `open`, about `PAGE` of them. It stays open if there are
+/// more.
+async fn page(stmts: &mut Stmts, mut open: Open) -> Result<Result<Vec<u8>, Error>, tokio_postgres::Error> {
+    use futures_util::TryStreamExt;
+    let cols = open.stmt.columns();
+    let mut out = host::answer(cols.iter().map(|c| (c.name(), c.type_().oid(), c.type_().name())));
+    while let Some(row) = open.rows.try_next().await? {
+        for i in 0..cols.len() {
+            host::push(&mut out, row.try_get::<_, Option<Raw>>(i)?.map(|r| r.0));
+        }
+        if out.len() > MAX_ANSWER {
+            return Ok(Err(too_large()));
+        }
+        if out.len() > PAGE {
+            host::more(&mut out);
+            stmts.open = Some(open);
+            return Ok(Ok(out));
+        }
+    }
+    host::changes(&mut out, open.rows.rows_affected().unwrap_or(0));
+    Ok(Ok(out))
 }
 
 /// The most times a prepare may wait on the server. The client asks it what
@@ -495,10 +613,10 @@ mod tests {
         fn at(url: &str) -> Result<Db, tokio_postgres::Error> {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let c = crate::pg::connect(&rt, &url.parse().unwrap(), &crate::s3::tls_config())?.0;
-            Ok(Db { rt, c, stmts: Stmts::new() })
+            Ok(Db { rt, c, stmts: Stmts::default() })
         }
         fn run(&mut self, req: &[u8]) -> Vec<u8> {
-            self.rt.block_on(run(&self.c, &mut self.stmts, req))
+            self.rt.block_on(run(&self.c, &mut self.stmts, req, true))
         }
         fn bin(&mut self, q: &str, p: &[Param]) -> Result<Rows, Error> {
             host::told(self.run(&host::ask("", q, p)))
@@ -703,7 +821,7 @@ mod tests {
             assert_eq!(db.bin(q, &[(1i64 << 40).into()]).unwrap().get(0, 0), Ok(1i64 << 40));
             assert_eq!(db.bin(q, &[9i16.into()]).unwrap().get(0, 0), Ok(9i64));
         }
-        assert_eq!(db.stmts.len(), 3);
+        assert_eq!(db.stmts.all.len(), 3);
         // Not said: refused, not read as something else.
         let e = db.bin(q, &[Param { oid: 0, bytes: 7i32.to_pg() }]).unwrap_err();
         assert_eq!(e.code.as_deref(), Some("08P01"), "{e:?}");
@@ -715,6 +833,74 @@ mod tests {
         assert_eq!(db.bin("UPDATE n SET v = 0", &[]).unwrap().changes, 7);
         assert!(db.bin("SELECT $1::int8", &[]).unwrap_err().message.contains("takes 1 parameters, got 0"));
         assert_eq!(host::told(db.run(&[1, 2, 3])).unwrap_err().message, "bad request");
+    }
+
+    #[test]
+    fn describes_scripts_and_pages() {
+        let Some(mut db) = Db::new("COMBD_PG_TEST") else { return };
+        let mut ask = |kind, q: &str, p: &[Param]| host::told(db.run(&host::asks(kind, q, p)));
+        // A script: an answer each, all or nothing.
+        let r = ask(host::SCRIPT, "CREATE TEMP TABLE t (id int, note text); INSERT INTO t VALUES (1, 'a;b'), (2, NULL); SELECT * FROM t; ;", &[]).unwrap();
+        let each: Vec<Rows> = (0..r.len()).map(|i| host::told(r.raw(i, 0).unwrap().to_vec()).unwrap()).collect();
+        assert_eq!(each.iter().map(|r| (r.changes, r.columns.len(), r.len())).collect::<Vec<_>>(), [(0, 0, 0), (2, 0, 0), (2, 2, 2)]);
+        assert_eq!((each[2].raw(0, 1), each[2].raw(1, 0), each[2].raw(1, 1)), (Some(&b"a;b"[..]), Some(&b"2"[..]), None));
+        assert_eq!(ask(host::SCRIPT, "DELETE FROM t; SELECT 1/0", &[]).unwrap_err().code.as_deref(), Some("22012"));
+        assert_eq!(ask(host::RUN, "SELECT count(*) FROM t", &[]).unwrap().get(0, 0), Ok(2i64));
+        // What a statement takes and gives, and nothing run.
+        let q = "INSERT INTO t VALUES ($1, $2) RETURNING id, note";
+        let what = |r: &Rows| (r.changes, r.len(), r.columns.iter().map(|c| (c.name.clone(), c.oid)).collect::<Vec<_>>());
+        let col = |n: &str, o| (n.to_string(), o);
+        assert_eq!(what(&ask(host::DESCRIBE, q, &[]).unwrap()), (2, 0, vec![col("", 23), col("", 25), col("id", 23), col("note", 25)]));
+        assert_eq!(ask(host::RUN, "SELECT count(*) FROM t", &[]).unwrap().get(0, 0), Ok(2i64));
+        // It isn't answered from before the table changed.
+        assert_eq!(ask(host::DESCRIBE, "SELECT * FROM t", &[]).unwrap().columns.len(), 2);
+        ask(host::RUN, "ALTER TABLE t ADD at date", &[]).unwrap();
+        assert_eq!(ask(host::DESCRIBE, "SELECT * FROM t", &[]).unwrap().columns.len(), 3);
+        // Pages: 40 MB of rows, over the limit for one answer.
+        let q = "SELECT i, repeat('x', 100000) FROM generate_series(1, $1) i";
+        let mut r = ask(host::PAGES, q, &[400i32.into()]).unwrap();
+        let (mut n, mut pages) = (0, 1);
+        loop {
+            for i in 0..r.len() {
+                n += 1;
+                assert_eq!(r.get(i, 0), Ok(n));
+            }
+            if !r.more {
+                break;
+            }
+            r = ask(host::NEXT, "", &[]).unwrap();
+            pages += 1;
+        }
+        assert_eq!((n, r.changes, pages), (400, 400, 37));
+        assert!(ask(host::NEXT, "", &[]).unwrap_err().message.contains("no result is open"));
+        // Left half-read, the next statement still gets its own answer.
+        assert!(ask(host::PAGES, q, &[100i32.into()]).unwrap().more);
+        assert_eq!(ask(host::RUN, "SELECT 7", &[]).unwrap().get(0, 0), Ok(7));
+        assert!(ask(host::NEXT, "", &[]).is_err());
+        // An error on a later page is that, and ends it.
+        assert!(ask(host::PAGES, "SELECT 100 / (300 - i), repeat('x', 10000) FROM generate_series(1, 300) i", &[]).unwrap().more);
+        let e = std::iter::repeat_with(|| ask(host::NEXT, "", &[])).find_map(Result::err).unwrap();
+        assert_eq!(e.code.as_deref(), Some("22012"));
+        assert_eq!(ask(host::PAGES, "SELECT repeat('x', 17000000)", &[]), Err(too_large()));
+        assert!(ask(9, "SELECT 1", &[]).unwrap_err().message.contains("no request 9"));
+        // Off a session, only a description.
+        for (kind, ok) in [(host::DESCRIBE, true), (host::SCRIPT, false), (host::PAGES, false), (host::NEXT, false)] {
+            let b = db.rt.block_on(run(&db.c, &mut db.stmts, &host::asks(kind, "SELECT 1", &[]), false));
+            assert_eq!(host::told(b).is_ok(), ok, "{kind}");
+        }
+    }
+
+    /// `COPY` wants data we never send: the connection would answer each
+    /// statement with the one before's.
+    #[test]
+    fn a_copy_ends_the_connection() {
+        for kind in [host::RUN, host::PAGES, host::SCRIPT] {
+            let Some(mut db) = Db::new("COMBD_PG_TEST") else { return };
+            db.bin("CREATE TEMP TABLE c (id int)", &[]).unwrap();
+            assert!(!db.stmts.lost);
+            assert!(host::told(db.run(&host::asks(kind, "COPY c FROM STDIN", &[]))).is_err());
+            assert!(db.stmts.lost, "{kind}");
+        }
     }
 
     #[test]

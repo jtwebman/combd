@@ -2188,6 +2188,60 @@ and secret, so one that can't be read is refused before it's kept.
 - A private key pasted in with the certificate. It's refused.
 - The CA changes while the pool is up. The pool starts again with it.
 
+## sqlx on combd's pools (0.2.1, piece 5; designed 2026-12-25)
+
+Code written for sqlx should run in a cell with as few changed lines as
+possible, and act as it does elsewhere.
+
+**Tried first: a driver of ours under sqlx's core.** It doesn't fit.
+- sqlx-core's pool needs a runtime for its time limits and its tasks. With
+  none it panics, and `begin` and `&pool` are the pool's. The two runtimes it
+  knows, tokio's network and async-std, don't build for `wasm32-wasip1`.
+- `Pool`, `Transaction`, and `Acquire` are tied to a driver's connection, and
+  the derives name `sqlx::postgres` types. So a driver of ours would need its
+  own pool, transactions, arguments, rows, and every type again.
+
+**What fits: all of sqlx, unchanged, on a connection that isn't one.** sqlx
+0.8.6 with its own Postgres driver, pool, macros, and migrations builds for
+`wasm32-wasip1` if three crates below it are swapped with Cargo's `[patch]`:
+`async-std` (time limits and tasks, now combd's), `async-io` (the socket),
+and `home` (one function). The socket is a small Postgres server inside the
+cell. It reads what sqlx's driver writes, asks the node over `pg_query`, and
+answers in Postgres's own messages. No line of sqlx is copied or changed. It
+lives in `sdk/sqlx`.
+
+**Its connections cost nothing.** One takes a pool connection only while it
+runs a statement. `BEGIN` leases one, until `COMMIT` or `ROLLBACK`, and so
+does a statement that changes the session (`SET`, a temp table, an advisory
+lock), until sqlx gives its connection back. So a hundred instances with a
+pool each don't use up the database.
+
+**The node learns three things,** on the same `pg_query`, for any app:
+- Describe a statement: its parameters' types and its columns. sqlx asks
+  that of every statement before it binds. The answer is kept per instance.
+- Run a script, several statements with no parameters. Migrations need it.
+- On a session, give a result in pages, so it isn't held to 16 MB. The rows
+  wait in the connection until the app asks. No cursor, no second statement.
+
+**What can go wrong, each with a test:**
+- It looks like sqlx but acts differently. One suite runs natively against
+  real sqlx on tokio, and in a cell, on the same Postgres, and the results
+  must be the same. What differs is listed in the docs.
+- A transaction dropped halfway isn't rolled back, or its connection goes to
+  someone else before it is. A failed statement in one is forgotten.
+- What a statement left in the session (a `SET`, a lock) reaches the next.
+- A table changes under a cached description: the rows would be read as the
+  wrong types. It's an error, and that connection isn't used again.
+- A result over 16 MB outside a transaction. The statement is run again, on
+  a session, so it must be one that can't write: in a read-only transaction.
+- A page left unread (the client hung up on an export) keeps a connection
+  busy with rows nobody wants. That connection is closed.
+- A request ends, and its lease with it, while sqlx still keeps the
+  connection for the next one.
+- `LISTEN` and `COPY`, which would wait forever. They're refused at once.
+- An answer or a statement that makes the server in the cell loop or panic.
+  Both sides are the app's own, so it could only hurt itself, but it says so.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

@@ -17,12 +17,17 @@
 //! In a `cell_async!` handler, use [`crate::task::pg`]. A type that isn't
 //! here goes as its bytes: [`Param`], [`Rows::raw`].
 //!
-//! The format, all numbers big-endian. A request: `1`, the pool (its length
+//! The format, all numbers big-endian. A request: `1`, what it asks (`0`: run
+//! the statement. `1`: only what it takes and gives. On a session, `2`: run a
+//! script, `3`: run it and answer in pages, `4`: the next page), the pool (its length
 //! as a u32, and it), the statement (the same), how many parameters (u32),
 //! each one's type (u32), each one's value (its length as an i32, -1 for
 //! NULL, and it). An answer: `1`, `0`, how many rows changed (u64), how many
 //! columns (u32), each one's name, type (u32), and type's name, then each
-//! row's values, as the parameters'. Or an error: `1`, `1`, and each field of
+//! row's values, as the parameters'. (`1`, `2`: there are more pages. A
+//! statement's parameters come as columns, before its own: how many is in
+//! place of the changes. A script's answer has a row for each statement, one
+//! value, which is its answer.) Or an error: `1`, `1`, and each field of
 //! [`Error`] in order, as a value.
 
 use super::Value;
@@ -40,7 +45,7 @@ pub fn query(db: &str, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, Str
 
 /// The same, in Postgres's own bytes, with everything it says of an error.
 pub fn exec(db: &str, q: &str, params: &[Param]) -> Result<Rows, Error> {
-    let msg = request(db, q, params);
+    let msg = request(host::RUN, db, q, params);
     // The host's own limit. Over it, it would crash the cell.
     if msg.len() > 1 << 20 {
         return Err(Error::said("too large: a statement is at most 1 MB"));
@@ -100,6 +105,8 @@ pub struct Rows {
     pub columns: Vec<Column>,
     /// How many rows it returned, or changed.
     pub changes: u64,
+    /// There's another page of them ([`crate::task::pg::Session::next`]).
+    pub more: bool,
     buf: Vec<u8>,
     /// Each value: where it starts in `buf`, and its length (-1: NULL).
     at: Vec<(u32, i32)>,
@@ -195,8 +202,8 @@ fn text(b: &mut &[u8]) -> Option<String> {
 }
 
 /// A statement for `pg_query`. (`db` is empty for one on a session.)
-pub(crate) fn request(db: &str, q: &str, params: &[Param]) -> Vec<u8> {
-    let mut out = vec![1];
+pub(crate) fn request(kind: u8, db: &str, q: &str, params: &[Param]) -> Vec<u8> {
+    let mut out = vec![1, kind];
     put(&mut out, Some(db.as_bytes()));
     put(&mut out, Some(q.as_bytes()));
     out.extend((params.len() as u32).to_be_bytes());
@@ -225,7 +232,8 @@ pub(crate) fn answer(b: Vec<u8>) -> Result<Rows, Error> {
 
 fn read(buf: Vec<u8>) -> Option<Result<Rows, Error>> {
     let b = &mut buf.get(1..)?;
-    if int::<1>(b)? != [0] {
+    let [kind] = int(b)?;
+    if !matches!(kind, 0 | 2) {
         let mut f = || Some(value(b)?.map(|v| String::from_utf8_lossy(v).into_owned()));
         return Some(Err(Error { code: f()?, message: f()?.unwrap_or_default(), detail: f()?, hint: f()?, constraint: f()?, table: f()?, column: f()? }));
     }
@@ -242,7 +250,26 @@ fn read(buf: Vec<u8>) -> Option<Result<Rows, Error>> {
     if columns.is_empty() && !at.is_empty() || !columns.is_empty() && at.len() % columns.len() != 0 {
         return None;
     }
-    Some(Ok(Rows { columns, changes, buf, at }))
+    Some(Ok(Rows { columns, changes, more: kind == 2, buf, at }))
+}
+
+/// What a statement takes and gives ([`crate::task::pg::describe`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shape {
+    /// Its parameters' types, by number.
+    pub params: Vec<u32>,
+    pub columns: Vec<Column>,
+}
+
+pub(crate) fn shape(r: Rows) -> Shape {
+    let mut columns = r.columns;
+    let own = columns.split_off(columns.len().min(r.changes as usize));
+    Shape { params: columns.iter().map(|c| c.oid).collect(), columns: own }
+}
+
+/// A script's answers, one a statement.
+pub(crate) fn answers(r: Rows) -> Result<Vec<Rows>, Error> {
+    (0..r.len()).map(|i| answer(r.raw(i, 0).unwrap_or_default().to_vec())).collect()
 }
 
 /// The host's side of the format, for combd itself.
@@ -250,7 +277,14 @@ fn read(buf: Vec<u8>) -> Option<Result<Rows, Error>> {
 pub mod host {
     use super::{int, put, take, value, Error};
 
+    pub const RUN: u8 = 0;
+    pub const DESCRIBE: u8 = 1;
+    pub const SCRIPT: u8 = 2;
+    pub const PAGES: u8 = 3;
+    pub const NEXT: u8 = 4;
+
     pub struct Request<'a> {
+        pub kind: u8,
         pub db: &'a [u8],
         pub q: &'a str,
         /// The statement and its types as they came: what it's cached by.
@@ -266,11 +300,12 @@ pub mod host {
 
     /// The pool a request names.
     pub fn db(b: &[u8]) -> Option<&str> {
-        std::str::from_utf8(value(&mut b.get(1..)?)??).ok()
+        std::str::from_utf8(value(&mut b.get(2..)?)??).ok()
     }
 
     pub fn request(b: &[u8]) -> Option<Request<'_>> {
-        let b = &mut b.get(1..)?;
+        let kind = *b.get(1)?;
+        let b = &mut b.get(2..)?;
         let db = value(b)??;
         let from = *b;
         let q = std::str::from_utf8(value(b)??).ok()?;
@@ -278,7 +313,7 @@ pub mod host {
         let oids = take(b, n.checked_mul(4)?)?.chunks_exact(4).map(|o| u32::from_be_bytes(o.try_into().unwrap())).collect();
         let key = &from[..from.len() - b.len()];
         let values = (0..n).map(|_| value(b)).collect::<Option<_>>()?;
-        b.is_empty().then_some(Request { db, q, key, oids, values })
+        b.is_empty().then_some(Request { kind, db, q, key, oids, values })
     }
 
     /// An answer with no rows yet: `changes` is set at its end.
@@ -291,6 +326,11 @@ pub mod host {
             put(&mut out, Some(type_name.as_bytes()));
         }
         out
+    }
+
+    /// It's a page, and not the last.
+    pub fn more(out: &mut [u8]) {
+        out[1] = 2;
     }
 
     pub fn changes(out: &mut [u8], n: u64) {
@@ -311,7 +351,10 @@ pub mod host {
 
     /// For combd's tests and fuzzers: the cell's side.
     pub fn ask(db: &str, q: &str, params: &[super::Param]) -> Vec<u8> {
-        super::request(db, q, params)
+        super::request(RUN, db, q, params)
+    }
+    pub fn asks(kind: u8, q: &str, params: &[super::Param]) -> Vec<u8> {
+        super::request(kind, "", q, params)
     }
     pub fn told(b: Vec<u8>) -> Result<super::Rows, Error> {
         super::answer(b)
@@ -790,13 +833,13 @@ mod tests {
     #[test]
     fn requests_and_answers_read_as_written() {
         let params = [7i64.into(), None::<String>.into(), Param::untyped("happy")];
-        let b = request("main", "SELECT $1", &params);
+        let b = request(host::RUN, "main", "SELECT $1", &params);
         assert_eq!(host::db(&b), Some("main"));
         let r = host::request(&b).unwrap();
         assert_eq!((r.q, &r.oids[..], r.values.len()), ("SELECT $1", &[20, 25, 0][..], 3));
         assert_eq!((r.values[1], r.values[2]), (None, Some(&b"happy"[..])));
         // Other types, or another statement: another key. Other values: the same.
-        let key = |q: &str, p: &[Param]| host::request(&request("x", q, p)).unwrap().key.to_vec();
+        let key = |q: &str, p: &[Param]| host::request(&request(host::RUN, "x", q, p)).unwrap().key.to_vec();
         assert_eq!(r.key, key("SELECT $1", &[8i64.into(), "a".into(), Param::untyped("b")]));
         assert_ne!(r.key, key("SELECT $1", &[8i32.into(), "a".into(), Param::untyped("b")]));
         assert_ne!(key("SELECT 1", &[]), key("SELECT 2", &[]));
@@ -810,6 +853,18 @@ mod tests {
         assert_eq!((rows.len(), rows.changes, rows.get(0, 0), rows.get::<Option<&str>>(0, 1), rows.get(1, 1)), (2, 2, Ok(9i64), Ok(None), Ok("")));
         assert!(rows.get::<i64>(2, 0).is_err() && rows.get::<i64>(0, 2).is_err() && rows.raw(0, 2).is_none());
         assert_eq!(rows.get::<i64>(0, 1).unwrap_err(), "column \"n\" (text): it's NULL: read it as an Option");
+
+        // A page says there's more, and a description which are parameters.
+        host::more(&mut a);
+        assert!(answer(a.clone()).unwrap().more && !rows.more);
+        let what = shape(Rows { changes: 1, ..rows.clone() });
+        assert_eq!((&what.params[..], &what.columns[..]), (&[20][..], &rows.columns[1..]));
+        assert_eq!(shape(Rows { changes: u64::MAX, ..rows.clone() }).columns, []);
+        let mut all = host::answer([("answer", 17, "bytea")].into_iter());
+        host::push(&mut all, Some(&host::answer([].into_iter())));
+        assert_eq!(answers(answer(all.clone()).unwrap()).unwrap(), [Rows::default()].map(|r| Rows { buf: host::answer([].into_iter()), ..r }));
+        host::push(&mut all, None);
+        assert!(answers(answer(all).unwrap()).is_err());
 
         let e = Error { code: Some("23505".into()), message: "duplicate".into(), constraint: Some("t_pkey".into()), ..Error::default() };
         assert_eq!(answer(host::error(&e)), Err(e.clone()));
