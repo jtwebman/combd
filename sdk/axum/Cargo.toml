@@ -1,0 +1,19 @@
+[package]
+name = "combd-axum"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "Serves an axum Router from a combd cell"
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+combd-sdk = { path = "../rust" }
+http-body = "1"
+tokio = { version = "1", features = ["sync"] }
+tower-service = "0.3"
+
+[patch.crates-io]
+tokio = { path = "tokio" }

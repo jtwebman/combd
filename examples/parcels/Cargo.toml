@@ -1,0 +1,48 @@
+[package]
+name = "parcels"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: it builds for wasm32 on its own.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+axum = "0.8"
+combd-axum = { path = "../../sdk/axum" }
+futures-util = { version = "0.3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["limit", "timeout", "trace"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# In a cell, sqlx has a combd pool under it.
+[target.'cfg(target_family = "wasm")'.dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-async-std", "postgres", "derive", "macros", "migrate"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "derive", "macros", "migrate"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+# What axum and sqlx have under them, for a cell. They are as they are.
+[patch.crates-io]
+tokio = { path = "../../sdk/axum/tokio" }
+async-io = { path = "../../sdk/sqlx/async-io" }
+async-std = { path = "../../sdk/sqlx/async-std" }
+home = { path = "../../sdk/sqlx/home" }
+
+[package.metadata.combd]
+target = "wasm32-wasip1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

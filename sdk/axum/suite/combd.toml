@@ -1,0 +1,18 @@
+# The suite's router twice: with streams, and with whole bodies.
+[app]
+name = "suite"
+domains = ["suite.localhost"]
+
+[modules.axum-suite]
+engine = "interpreted"
+
+[http.web]
+module = "axum-suite"
+routes = ["/*"]
+stream_mb = 100
+max_concurrent = 1000
+
+[http.whole]
+module = "axum-suite"
+routes = ["/whole/*"]
+max_concurrent = 1000
