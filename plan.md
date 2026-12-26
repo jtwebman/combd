@@ -2163,6 +2163,76 @@ line, the same checks.
 `cells/streams.rs` plays all of it in any order, a few seeds with the tests
 and `COMBD_STREAMS=<n>` of them for a release.
 
+## A fetch that streams (0.2.1, piece 4; designed 2026-12-25)
+
+A `fetch` is whole today: 10 MB each way, a connection for each, and one that
+nobody waits for any more runs on to its time. Four steps: it stops when it's
+dropped, it streams both ways, connections are kept, and bodies pass between
+a client and a fetch without the cell.
+
+**One thread for each fetch, as now, but it never blocks on the socket.** The
+socket doesn't block, and the thread sleeps in a poll that the socket or a
+message from the loop wakes. So the code still reads from top to bottom
+(connect, TLS, send, read, redirect), one slow server holds up only its own
+thread, and any wait can be cut short: a stop, a body's next bytes, more room.
+One loop for all would hold more than 256 at once, which nobody has asked for,
+and one TLS handshake would hold up the rest. A whole fetch and a stream run
+the same code, so every check is there once.
+
+**On the line** a streaming fetch is a stream like a client's, the other way
+round: the same windows (256 KB each way) and the same messages, with an
+id the cells pick, marked by its top bit. New are `FetchOpen`, `FetchStop`,
+and `Fetched` (the answer's head).
+
+**For cells:** `fetch_open` gives a handle, then `fetch_write`, `fetch_end`,
+`fetch_answer`, `fetch_read`, `fetch_close`, and `pipe_body` and
+`pipe_answer`. Each has an `_async` form with the request first, whose data
+starts with the byte that `body_read_async`'s has. A handle is one request's,
+as a Postgres handle is, and closes when the request ends.
+
+**Time.** A whole fetch has `timeout_ms` in all, as now. A stream has it for
+each wait on the server: to connect, for the answer's head, for the next
+bytes. What the cell or its client takes isn't counted.
+
+**Connections are kept** for one app, one process's list (the very list: a
+deploy brings new ones), one scheme, host and port, one CA, one sidecar. The
+address is checked when it's made. It's kept for 4 s idle, less if the server
+says so (Node and Apache close after 5), and 60 s in all, so a change in DNS
+is followed within a minute. At most 8 for an app and 128 on a node.
+
+**A pipe** runs in the cells' process, from one stream's window to the other's.
+The bytes never enter the cell's memory, and the cell may be done and gone.
+(They do cross the line twice. Handing the two sockets to each other in the
+node would save that, and needs a way to take back what's already on the line.)
+
+**What can go wrong, each with a test:**
+- A fetch nobody waits for goes on: cancelled, its request over, stopped, or
+  out of time, its cell crashed, its object gone, the cells' process dead.
+  Not a list of places to remember: each turn, the cells look whether the one
+  who waits for each fetch is still there.
+- An answer that breaks off looks whole, or a request body does that we
+  stopped sending. A body without a length is chunked, and only a whole one
+  gets its last chunk. One with a length that ends short, or runs over, fails.
+- One request gets another's answer on a kept connection: an answer before
+  its request, bytes after an answer, `100` and `103`, a HEAD, 204 and 304,
+  trailers, lengths that disagree or repeat. Only a connection whose request
+  went out whole and whose answer was read to its end, with nothing after it,
+  is kept, and it must be silent when it's taken.
+- A kept connection crosses from one app to another, one list to another, one
+  CA or host to another.
+- A request goes twice. A kept connection that turns out dead is replaced
+  only if not one byte of the request went out. Else it fails, and says it
+  was sent.
+- A redirect whose body can't be sent again. A body that was streamed is
+  gone, so a redirect that wants it (or any but a 303) is an error.
+- A private address gets in on a new path. All go through one function.
+- A slow server or client holds up others, or holds more than its windows.
+- The cells' process lies: more than a window, a second end, an id that
+  isn't there. As for a client's stream.
+- A cell uses another request's handle, or one that's closed.
+- The client goes away while its request's fetch is at work. A stream
+  stops. A whole one goes on, as the request does: it may be a payment.
+
 ## Postgres in binary (0.2.1, piece 1; designed 2026-12-25)
 
 A row is JSON today, so the pool reads every value and the app reads it
