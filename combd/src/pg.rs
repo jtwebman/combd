@@ -1839,6 +1839,14 @@ mod tls_tests {
             assert!(wide.allows(ip(s)), "{s}");
         }
         assert!(no_metadata(&"postgres://u@localhost/db".parse().unwrap()).is_ok() && no_metadata(&"host=/tmp user=u".parse().unwrap()).is_ok());
+        // On one node too, before it connects to any of its addresses.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pg = format!("host=a,b hostaddr=127.0.0.1,169.254.169.254 port={} user=u connect_timeout=1", l.local_addr().unwrap().port()).parse().unwrap();
+        let came = Arc::new(AtomicBool::new(false));
+        let saw = came.clone();
+        std::thread::spawn(move || l.incoming().for_each(|_| saw.store(true, Relaxed)));
+        assert!(Target::Pg(Box::new(pg), crate::s3::tls_config()).open(None, 0).is_err());
+        assert!(!came.load(Relaxed), "nobody connected");
         let pin = |e: &Egress, url: &str| e.pin(&url.parse().unwrap());
         for url in ["postgres://u@localhost/db", "postgres://u@169.254.169.254/db", "postgres://u@db.example.com/db?hostaddr=127.0.0.1", "host=/tmp user=u"] {
             assert!(pin(&none, url).is_err(), "{url}");
