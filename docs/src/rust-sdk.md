@@ -131,10 +131,34 @@ answer.done()
 
 `read` gives up to 64 KB, `None` at the end, and `Err(Gone)` if the upload
 was cut off: what came isn't all of it. `read_all(max)` reads a body that
-should be small. They're for `cell!`, not `cell_async!`.
+should be small.
+
+In an [async handler](#async-handlers-task), use `task::stream`, with
+`.await`. Other requests go on while this one's client is slow:
+
+```rust
+let mut answer = task::stream::start(Response::text(200, "")).await;
+while let Ok(Some(bytes)) = task::stream::read().await {
+    if answer.write(&bytes).await.is_err() {
+        break; // the client is gone
+    }
+}
+answer.done()
+```
+
+- You can read and write at once, with `task::join`. Read from one place at a
+  time.
+- A `read` that's dropped before it's done loses nothing. The next one gets
+  its bytes.
+- A `write` that's dropped before it's done may leave some bytes out. Then,
+  and if the handler returns anything but `done()`, the connection breaks
+  off, so the client knows the answer isn't whole.
+- `answer.write(&[]).await` waits until all you wrote has gone.
 
 [`examples/files`](https://github.com/jtwebman/combd/tree/main/examples/files)
 checks uploads and makes a download of any size.
+[`examples/live`](https://github.com/jtwebman/combd/tree/main/examples/live)
+keeps an answer open for everyone who's watching a page.
 
 ## `sql`
 

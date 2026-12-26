@@ -11,6 +11,15 @@
   target an app's `Cargo.toml` names (`[package.metadata.combd] target`).
   An app that names none builds for `wasm32-unknown-unknown`, as before.
   You need the new target for a new app: `rustup target add wasm32-wasip1`.
+- Async handlers stream (`cell_async!` with `stream_mb`): request and answer
+  bodies as they come and go, many at once on an instance, and a slow client
+  holds up none of the others. A stream may last as long as its client keeps
+  up. In `combd-sdk`: `task::stream`, and `examples/live`. The calls:
+  `body_read_async`, `answer_start_async`, `answer_write_async`, and
+  `answer_cut_async`. Before, every request to such a process got a 500.
+- Fixed: an async handler could ask for things that came back at once faster
+  than it took them, and fill the node's memory. They count towards the
+  10,000 an instance may have in flight now, past which it crashes.
 - Opening a file on `wasm32-wasip1` is an error. Before, it ended the cell.
 
 ## 0.2.0 (2026-12-24)

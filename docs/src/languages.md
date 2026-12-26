@@ -120,6 +120,21 @@ of an object too, but for those that wait.
   its place is free.
 - `pg_close_async(req, handle)` and `send_async(req, ptr, len)` don't wait.
 
+With [`stream_mb`](processes.md#streams), bodies are streams:
+
+- `body_read_async(req, cap)` and `answer_write_async(req, ptr, len)`, up to
+  1 MiB at once, each return a ticket. A request can have one of each at a
+  time. The first byte of a ticket's data says how it went. 0: it's done, and
+  a read's bytes follow. 1: that was all of the body. 2: the client is gone,
+  or the call came out of order.
+- `answer_start_async(req, ptr, len)` sends the status and headers now,
+  written as an answer is, with no body. `respond` then ends the answer, and
+  what it's given is ignored.
+- `answer_cut_async(req)` says the answer won't be whole, so its end breaks
+  the connection off. So does `respond` while a write waits, and
+  `cancel_async` on one. A read that's cancelled leaves its bytes for the
+  next.
+
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a
 whole one in Rust, by hand. The SDK does this for an
 [`async` handler](rust-sdk.md#async-handlers-task).

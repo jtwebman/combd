@@ -382,6 +382,39 @@ fn the_quotes_example() {
     assert_eq!(get(port, "/api/nope").0, 404);
 }
 
+/// examples/live: answers that go on, two of them on one instance, and a
+/// text that comes back as it's sent.
+#[test]
+fn the_live_example() {
+    use std::io::{BufRead, BufReader, Write};
+    let (port, _data) = app("examples/live", "live", None);
+    let ask = |what: &str| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "{what}").unwrap();
+        s
+    };
+    assert!(http(port, "GET", "/", "").1.contains("EventSource"));
+    let watch = || {
+        let mut lines = BufReader::new(ask("GET /events HTTP/1.1\r\nhost: a\r\n\r\n")).lines().map(|l| l.unwrap());
+        assert!(lines.by_ref().take_while(|l| !l.is_empty()).any(|l| l == "content-type: text/event-stream"));
+        lines
+    };
+    // Until its news says `n` watch.
+    let until = |lines: &mut dyn Iterator<Item = String>, n: u32| lines.take(100).any(|l| l.starts_with("data: ") && l.contains(&format!("\"watching\":{n}")));
+    let mut one = watch();
+    assert!(until(&mut one, 1));
+    let mut two = watch();
+    assert!(until(&mut two, 2) && until(&mut one, 2));
+    drop(two);
+    assert!(until(&mut one, 1), "it hears that the other left");
+    let mut s = ask("POST /shout HTTP/1.0\r\nhost: a\r\ncontent-length: 11\r\n\r\nhello");
+    s.write_all(b" there").unwrap();
+    let mut all = String::new();
+    std::io::Read::read_to_string(&mut s, &mut all).unwrap();
+    assert!(all.ends_with("\r\n\r\nHELLO THERE"), "{all}");
+}
+
 /// examples/jobs: one that's done, one that fails twice first, and one that
 /// never works out. A job handed in again is the same job.
 #[test]
