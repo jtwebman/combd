@@ -2632,8 +2632,9 @@ would ask for "nothing is there". An answer to a read or a write that has no
 generation is an error too.
 
 It's Google's by its host's name (`*.googleapis.com`). A wrong guess isn't
-unsafe. A Google bucket spoken to as S3, or the other way round, fails the
-start test.
+unsafe. A bucket that ignores the conditions it's asked with fails the start
+test, so Google's spoken to as S3 is refused if it ignores `If-Match` on a
+write, and is safe if it doesn't.
 
 **A 429 or a 503.** On Google only, `send` tries again up to 3 times, after
 about 1, 2, and 4 seconds, each give or take half. A 412 after such a try is
@@ -2672,6 +2673,8 @@ its place can't be changed later, and it would keep what's deleted for a week.
 does what the pages above say, unless it says otherwise):
 - A bucket ignores conditions, or its compare and its write aren't one step,
   or it doesn't say the generation: refused, also when it slows writers down.
+  So is one that ignores them only in the race and turns the other writers
+  away, which looks like one winner to a test that doesn't ask again.
 - Google is spoken to as S3, whose conditions it may ignore: refused.
 - A write is sent again after a 429, a 503, or no answer, and "someone else
   won" turns into "I won", or the other way round. Every pair of what came
@@ -2689,6 +2692,62 @@ does what the pages above say, unless it says otherwise):
   answers lost.
 - A fleet doesn't work at one write a second for each object. The whole test
   suite runs on that server (`serve_google`).
+
+**As built.** `s3.rs`, with no new crate and no change in any caller. Each
+safeguard was taken out in turn, and a test failed each time. The whole suite
+ran on the server that takes one write a second to an object, the fleet tests
+too (takeovers, moves, the catalog, builds, alarms): all of it passes there,
+with about 1,500 writes slowed down. A real binary hasn't run on it, since only
+a test build can be told that a local server is Google's.
+
+**What only a real bucket can show.** Google's pages don't say that the answer
+to a write has `x-goog-generation`, how many writes in a burst it lets through,
+or whether it answers 429 before it looks at the condition. If a write doesn't
+say its generation, the start test refuses the bucket, so a wrong guess stops a
+fleet and doesn't break one. To run once there's a project and a bucket, on a
+machine that's logged in to that project:
+
+```sh
+P=<project> B=<bucket> SA=combd-test@$P.iam.gserviceaccount.com
+gcloud storage buckets create gs://$B --project=$P --location=us-east1 \
+  --uniform-bucket-level-access --soft-delete-duration=0
+gcloud iam service-accounts create combd-test --project=$P
+gcloud storage buckets add-iam-policy-binding gs://$B \
+  --member=serviceAccount:$SA --role=roles/storage.objectUser
+gcloud storage hmac create $SA --project=$P        # accessId and secret
+
+# From here on, only the bucket's key. In combd/, after a minute:
+export COMBD_S3=https://storage.googleapis.com COMBD_S3_BUCKET=$B
+export COMBD_S3_KEY=<accessId> COMBD_S3_SECRET=<secret>
+
+# 1. The start test, by a real binary, ten times: it passes each time, and how long.
+cargo build --release
+for i in 1 2 3 4 5 6 7 8 9 10; do time ./target/release/combd bucket-check || break; done
+# 2. A write says its generation, old ones are refused, 20 quick writes to one
+#    object, a delete is seen at once, a list goes past a page, and a wrong
+#    secret is an error.
+cargo test --release --bin combd -- --ignored googles_own --nocapture
+# 3. How long a call takes, on a kept connection and a fresh one.
+cargo test --release --bin combd -- --ignored bucket_round_trips --nocapture
+
+# 4. Spoken to as S3, what does it do with If-Match on a write? Only to know:
+#    combd never sends it. 200 means that it's ignored, 412 that it isn't.
+curl -s -o /dev/null -D - -X PUT --aws-sigv4 aws:amz:auto:s3 \
+  --user "$COMBD_S3_KEY:$COMBD_S3_SECRET" -H 'If-Match: "nope"' -d x \
+  $COMBD_S3/$B/_combd/as-s3
+
+# Afterwards
+gcloud storage rm --recursive gs://$B
+gcloud storage hmac update <accessId> --deactivate --project=$P
+gcloud storage hmac delete <accessId> --project=$P
+gcloud iam service-accounts delete $SA --project=$P
+```
+
+5. Then three nodes on that bucket, set up as in `docs/src/fleet.md`, and:
+   an app deployed, an object written on one node and read through another, a
+   node killed in the middle of writes with none lost, a node stopped cleanly
+   so its objects move at once, and a day at rest, to see what the bucket costs
+   and that `bucket:` errors don't pile up in the log.
 
 **Known, and the same as on S3.** A delete that got no answer may still arrive
 later. If the same key was written again in between, it's gone. The keys that

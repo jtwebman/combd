@@ -167,7 +167,8 @@ pub fn take_keys() {
 }
 
 /// Google's own hosts: `storage.googleapis.com`, and its regional ones. A
-/// wrong guess either way isn't unsafe: the storage test refuses the bucket.
+/// wrong guess either way isn't unsafe: a bucket whose conditions mean
+/// nothing, asked that way, is refused by the storage test.
 fn is_google(host: &str) -> bool {
     host.split(':').next().unwrap_or_default().to_ascii_lowercase().ends_with(".googleapis.com")
 }
@@ -198,9 +199,10 @@ impl S3 {
         })
     }
 
-    /// `SLOW`, and less for the tests' own server.
+    /// `SLOW`, and less for the tests' own server, unless it's as slow as
+    /// Google (`serve_google`).
     fn slow(&self) -> Duration {
-        if cfg!(test) && !is_google(&self.host) {
+        if cfg!(test) && !is_google(&self.host) && std::env::var("COMBD_TEST_GOOGLE").is_err() {
             Duration::from_millis(50)
         } else {
             SLOW

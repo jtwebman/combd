@@ -174,7 +174,8 @@ impl Google {
             return no(s, "SlowDown");
         }
         let blind = self.wrong == Wrong::IgnoresInTheRace && body.starts_with(b"racer");
-        let every = if blind { Duration::from_secs(1) } else { self.every };
+        let raced = st.objects.get(&name).is_some_and(|o| o.body.starts_with(b"racer"));
+        let every = if !blind { self.every } else if raced { Duration::from_secs(1) } else { Duration::ZERO };
         if fault.is_none() && st.last.get(&name).is_some_and(|t| t.elapsed() < every) {
             return no(429, "SlowDown");
         }
@@ -276,28 +277,34 @@ fn date(t: Instant) -> String {
     format!("Sat, {:02} {mon} {y} {:02}:{:02}:{:02} GMT", d + 1, s / 3600, s % 3600 / 60, s % 60)
 }
 
-/// The signature, worked out from what came, as Google's pages say to.
+/// The signature, worked out from what came, as Google's pages say to: its
+/// own kind with `x-goog-*` headers, or Amazon's with `x-amz-*`.
 fn signed(method: &str, target: &str, hs: &Heads, body: &[u8]) -> Result<(), String> {
-    // Another server's names in a request signed with Google's: not both.
-    if let Some((k, _)) = hs.iter().find(|(k, _)| k.starts_with("x-amz-")) {
-        return Err(format!("{k} with a GOOG4 signature"));
-    }
     let auth = head(hs, "authorization").ok_or("no signature")?;
-    let auth = auth.strip_prefix("GOOG4-HMAC-SHA256 Credential=").ok_or("not Google's kind of signature")?;
+    let (alg, auth) = auth.split_once(" Credential=").ok_or("no credential")?;
+    let (prefix, service, kind, ours, other) = match alg {
+        "GOOG4-HMAC-SHA256" => ("GOOG4", "storage", "goog4_request", "x-goog-", "x-amz-"),
+        "AWS4-HMAC-SHA256" => ("AWS4", "s3", "aws4_request", "x-amz-", "x-goog-"),
+        _ => return Err(format!("{alg}?")),
+    };
+    // One kind's names in a request signed as the other.
+    if let Some((k, _)) = hs.iter().find(|(k, _)| k.starts_with(other)) {
+        return Err(format!("{k} with {alg}"));
+    }
     let mut parts = auth.split(", ");
     let (id, scope) = parts.next().and_then(|c| c.split_once('/')).ok_or("no scope")?;
     let names = parts.next().and_then(|p| p.strip_prefix("SignedHeaders=")).ok_or("no headers")?;
     let sig = parts.next().and_then(|p| p.strip_prefix("Signature=")).ok_or("no signature")?;
-    let at = head(hs, "x-goog-date").ok_or("no x-goog-date")?;
-    let [day, place, "storage", "goog4_request"] = scope.split('/').collect::<Vec<_>>()[..] else { return Err(format!("scope {scope}")) };
-    if id != KEY || !at.starts_with(day) {
-        return Err("another key, or another day".into());
+    let at = head(hs, &format!("{ours}date")).ok_or("no date")?;
+    let [day, place, s, k] = scope.split('/').collect::<Vec<_>>()[..] else { return Err(format!("scope {scope}")) };
+    if (s, k) != (service, kind) || id != KEY || !at.starts_with(day) {
+        return Err("another scope, key, or day".into());
     }
     let list: Vec<&str> = names.split(';').collect();
-    if !list.is_sorted() || !list.contains(&"host") || hs.iter().any(|(k, _)| k.starts_with("x-goog-") && !list.contains(&k.as_str())) {
+    if !list.is_sorted() || !list.contains(&"host") || hs.iter().any(|(k, _)| k.starts_with(ours) && !list.contains(&k.as_str())) {
         return Err(format!("signed headers {names}"));
     }
-    let payload = head(hs, "x-goog-content-sha256").ok_or("no hash")?;
+    let payload = head(hs, &format!("{ours}content-sha256")).ok_or("no hash")?;
     if payload != hex(&Sha256::digest(body)) {
         return Err("another body".into());
     }
@@ -310,19 +317,20 @@ fn signed(method: &str, target: &str, hs: &Heads, body: &[u8]) -> Result<(), Str
         canon += &format!("{n}:{}\n", head(hs, n).ok_or("a signed header that isn't there")?);
     }
     canon += &format!("\n{names}\n{payload}");
-    let mut k = format!("GOOG4{SECRET}").into_bytes();
-    for p in [day, place, "storage", "goog4_request"] {
+    let mut k = format!("{prefix}{SECRET}").into_bytes();
+    for p in [day, place, service, kind] {
         k = hmac(&k, p);
     }
-    let want = hex(&hmac(&k, &format!("GOOG4-HMAC-SHA256\n{at}\n{scope}\n{}", hex(&Sha256::digest(canon.as_bytes())))));
+    let want = hex(&hmac(&k, &format!("{alg}\n{at}\n{scope}\n{}", hex(&Sha256::digest(canon.as_bytes())))));
     if want == sig { Ok(()) } else { Err("SignatureDoesNotMatch".into()) }
 }
 
 const FAST: Duration = Duration::from_millis(40);
 
 /// The storage test passes, though the server takes one write to an object
-/// at a time and slows the rest down. A client that speaks S3 to it (its
-/// host wasn't known for Google's) is refused, never let through.
+/// at a time and slows the rest down. Spoken to as S3 (its host wasn't known
+/// for Google's), its answers are good but for the conditions, which mean
+/// nothing there: refused.
 #[test]
 fn a_google_bucket_passes_the_storage_test_and_only_as_googles() {
     let g = Google::start(0, Wrong::Nothing, FAST);
@@ -330,8 +338,10 @@ fn a_google_bucket_passes_the_storage_test_and_only_as_googles() {
     b.check().unwrap();
     assert!(g.said(429) > 0, "the race was slowed down: {:?}", g.state.lock().unwrap().said);
     assert_eq!(g.said(403), 0);
-    let e = S3 { google: false, bucket: "other".into(), ..g.client() }.check().unwrap_err();
-    assert!(e.contains("403"), "{e}");
+    let g = Google::start(0, Wrong::Nothing, Duration::ZERO);
+    let e = S3 { google: false, ..g.client() }.check().unwrap_err();
+    assert!(e.contains("overwrote an existing"), "{e}");
+    assert_eq!(g.said(403), 1, "its key may not make buckets, and its signature is good");
 }
 
 /// A bucket that ignores conditions, one whose compare and write aren't one
