@@ -61,6 +61,8 @@ const MAX_ASK: usize = 1 << 20;
 const MAX_ASKED: usize = (16 << 20) - (64 << 10);
 /// Tasks on one instance (`spawn` in a loop).
 const MAX_TASKS: usize = 10_000;
+/// How often a request's tasks are dropped, with what that spawned.
+const MAX_ROUNDS: u32 = 100;
 
 type Work = Pin<Box<dyn Future<Output = ()>>>;
 
@@ -222,13 +224,25 @@ impl Core {
 
 /// A request the host has dropped: its tasks go, and nothing's coming for it.
 fn drop_request(req: u64) {
-    let gone: Vec<Task> = core(|c| {
-        let ids: Vec<u64> = c.tasks.iter().filter(|(_, t)| t.req == req).map(|(&id, _)| id).collect();
-        ids.iter().filter_map(|id| c.tasks.remove(id)).collect()
-    });
+    let tasks = || -> Vec<Task> {
+        core(|c| {
+            let ids: Vec<u64> = c.tasks.iter().filter(|(_, t)| t.req == req).map(|(&id, _)| id).collect();
+            ids.iter().filter_map(|id| c.tasks.remove(id)).collect()
+        })
+    };
     // (What a drop runs may look at which request it's in.)
     core(|c| c.req = req);
-    drop(gone);
+    // A drop may spawn (sqlx gives a connection back so), and that task goes
+    // too: what it waits for may never come.
+    for _ in 0..MAX_ROUNDS {
+        let gone = tasks();
+        if gone.is_empty() {
+            break;
+        }
+        drop(gone);
+    }
+    // One that spawns itself again each time is only forgotten.
+    std::mem::forget(tasks());
     core(|c| {
         c.req = 0;
         c.tickets.retain(|_, t| !matches!(t, Ticket::Late(r, _) if *r == req));
@@ -1699,6 +1713,40 @@ mod tests {
         FAKE.with(|f| f.borrow_mut().now = 60_001);
         on_request(4, async { "200 " });
         assert_eq!((gone.get(), held()), (2, (0, 0, 0)));
+    }
+
+    /// What a drop spawns goes too, as when sqlx gives a connection back.
+    #[test]
+    fn a_dropped_requests_drops_leave_nothing() {
+        struct Again(Rc<Cell<u32>>, u32);
+        impl Drop for Again {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+                if self.1 > 0 {
+                    let next = Again(self.0.clone(), self.1 - 1);
+                    spawn(async move {
+                        let _next = next;
+                        std::future::pending().await
+                    });
+                }
+            }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let mut now = 0;
+        // The last spawns another each time it's dropped, for ever.
+        for (req, more, want) in [(1, 0, 1), (2, 3, 4), (3, u32::MAX, MAX_ROUNDS)] {
+            drops.set(0);
+            let held_by = Again(drops.clone(), more);
+            on_request(req, async move {
+                let _held = held_by;
+                sleep(1).await;
+                "200 "
+            });
+            now += 60_001;
+            FAKE.with(|f| f.borrow_mut().now = now);
+            on_request(100 + req, async { "200 " });
+            assert_eq!((drops.get(), held()), (want, (0, 0, 0)));
+        }
     }
 
     #[test]
