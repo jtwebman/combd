@@ -148,7 +148,9 @@ says. Neither the key nor a token is in a log or an error.
   time, in the order Google gives them. For the order they were published in,
   turn on message ordering in the subscription. When one fails, those after it
   with its key wait, and come again with it. So with a dead-letter topic, their
-  `attempts` go up too. Messages without a key go at once.
+  `attempts` go up too. When Google gives an earlier one again, those after it
+  are done again too, also what was done or at work. So the last one your
+  consumer gets is the newest. Messages without a key go at once.
 - **A message can still come twice**, even from a subscription that delivers
   exactly once. That happens when the consumer did its work but its answer got
   lost. Keep the `id` of what's done. [`examples/sales`](https://github.com/jtwebman/combd/tree/main/examples/sales)

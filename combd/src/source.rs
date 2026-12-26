@@ -182,6 +182,8 @@ struct Item {
 
 /// A call at work.
 struct Out {
+    /// `None` too for one of Google's that's to be done again, whatever comes
+    /// of this call.
     entry: Option<String>,
     key: Option<String>,
     bytes: usize,
@@ -300,15 +302,19 @@ impl Feed {
             st.fails = 0;
             st.acks.extend(out.entry);
         } else {
-            // A channel's is gone, and so is a `missed` nobody took.
-            st.missed |= out.entry.is_none();
-            if let (Some(id), Take::Google(_)) = (out.entry, &self.cfg.take) {
-                st.lost.push(id);
-                // They come again after it, in order.
-                if out.key.is_some() {
-                    let behind = st.unwait("", out.key.as_deref());
-                    st.lost.extend(behind);
+            match (out.entry, &self.cfg.take) {
+                (Some(id), Take::Google(_)) => {
+                    st.lost.push(id);
+                    // They come again after it, in order.
+                    if out.key.is_some() {
+                        let behind = st.unwait("", out.key.as_deref());
+                        st.lost.extend(behind);
+                    }
                 }
+                // It waits here again already.
+                (None, Take::Google(_)) => {}
+                // A channel's is gone, and so is a `missed` nobody took.
+                (entry, _) => st.missed |= entry.is_none(),
             }
             // (Several that fail together are one failure.)
             if now >= st.paused {
@@ -392,15 +398,6 @@ impl Feed {
         let mut st = self.st();
         st.bytes += call.len();
         st.waiting.push_back(Item { entry: Some(e.id), key: None, call });
-        self.tell(st);
-    }
-
-    /// One of Google's: the first of these that isn't too big.
-    fn push_held(&self, id: String, key: Option<String>, bodies: [Json; 3]) {
-        let Some(call) = bodies.into_iter().find_map(|b| self.cfg.call(b)) else { return };
-        let mut st = self.st();
-        st.bytes += call.len();
-        st.waiting.push_back(Item { entry: Some(id), key, call });
         self.tell(st);
     }
 

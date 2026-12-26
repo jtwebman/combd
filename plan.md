@@ -2917,6 +2917,15 @@ consumer = "worker"
   call.
 - When one of a key's messages fails, those that wait behind it must be given
   back with it. Google sends them all again from the first that isn't done.
+- When Google gives a key's messages again, what's here of them doesn't count
+  any more. What's done or at work at the start of the new batch isn't done
+  again. From the first that is, all of them are, in the batch's order: also one
+  that's at work, whose call then counts for nothing, one that's done and not
+  told yet, and one that failed. Otherwise the consumer sees 1, 2, 1 and keeps
+  an old value. They're not given back for that, so there's nothing to go round
+  in: each batch is worked through as it came.
+- One that's refused as a batch is taken in comes again, and those behind it
+  with its key wait for it. They may wait until their 30 seconds are over.
 - With exactly-once delivery, Google refuses a whole request for one
   acknowledgment ID that isn't good any more. Then they're said one at a time.
 - "Refused, unless the owner listed it" was for `"host"`. An app's own key opens
@@ -2933,6 +2942,12 @@ sources have a fetcher of their own: a pull that waits takes a place, and 256 of
 them would have used up what all apps on a node may fetch. Each of 19 safeguards was
 taken out in turn, and a test failed each time.
 
+Four answers over 1 MB may come at once on a node, and such a place is free
+again when its answer is here, though the messages still wait in memory. Holding
+it until they're done was looked at and left. Four slow consumers would then keep
+every other source's big answers away. If one waits for another source's work,
+neither goes on until a time runs out.
+
 **What can go wrong, and its test** (`combd/src/tests/pubsub.rs`, on a server
 that does what Google's pages say; `tests/sources.rs` for whole nodes):
 
@@ -2944,7 +2959,9 @@ that does what Google's pages say; `tests/sources.rs` for whole nodes):
 | The node dies, or the source moves | `what_a_dead_reader_held_comes_again`, `one_that_leaves_gives_back_what_it_hasnt_begun`, `a_source_outlives_its_node` |
 | An acknowledgment is lost, or refused | `an_acknowledgment_thats_lost_is_said_again`, `exactly_once_refuses_what_isnt_ours` |
 | `attempts` where Google doesn't count | `a_message_is_acknowledged_once_its_done`, `one_that_failed_comes_again` |
-| A key's messages out of order | `an_ordering_keys_messages_keep_their_order`, `a_batch_that_comes_again_keeps_its_order`, `a_batch_from_further_back_goes_first` |
+| A key's messages out of order | `an_ordering_keys_messages_keep_their_order`, `a_batch_that_comes_again_keeps_its_order`, `a_batch_thats_cut_short_keeps_its_order` |
+| An earlier one comes again, and an old one is done last | `a_batch_from_further_back_goes_first`, `whats_done_after_one_that_comes_again_is_done_again`, `whats_done_after_one_at_work_is_done_again` |
+| A new one goes before those that failed, or before one that's refused | `a_new_one_waits_for_those_that_failed`, `whats_behind_one_thats_refused_waits_for_it` |
 | An empty answer taken for "nothing left", or asked for without end | `an_empty_answer_is_only_that` |
 | More pulled than the consumer can take | `no_more_is_pulled_than_may_be_at_work` |
 | A bad key or a missing right looks like a quiet topic | `whats_wrong_is_said_and_no_secret_is`, `a_subscription_feeds_the_app` |

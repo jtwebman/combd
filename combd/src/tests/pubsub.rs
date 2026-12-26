@@ -41,6 +41,10 @@ pub struct St {
     /// How long a pull with nothing to give waits.
     waits: Duration,
     odd: VecDeque<Odd>,
+    /// Asked for this, it says nothing for now.
+    stuck: &'static str,
+    /// The next time this message is given, its ack ID is good for nothing.
+    refuses: Option<usize>,
     /// Good tokens. (All others get a 401.)
     tokens: BTreeSet<String>,
     ids: u64,
@@ -80,7 +84,7 @@ impl Google {
         let project = format!("test-{}", N.fetch_add(1, Relaxed));
         let at = format!("http://{}", l.local_addr().unwrap());
         STANDS_IN.lock().unwrap().insert(project.clone(), at.clone());
-        let st = St { all: vec![], deadline: Duration::from_secs(10), speed: 1, ordered: false, counts: false, once: false, waits: Duration::from_secs(2), odd: VecDeque::new(), tokens: BTreeSet::new(), ids: 0, asked: vec![], most: 0 };
+        let st = St { all: vec![], deadline: Duration::from_secs(10), speed: 1, ordered: false, counts: false, once: false, waits: Duration::from_secs(2), odd: VecDeque::new(), stuck: "", refuses: None, tokens: BTreeSet::new(), ids: 0, asked: vec![], most: 0 };
         let g = Arc::new(Google { sub: format!("projects/{project}/subscriptions/orders"), key, at, public, st: Mutex::new(st) });
         let me = g.clone();
         std::thread::spawn(move || {
@@ -158,6 +162,11 @@ impl Google {
         let v: Json = if what == "token" { body.into() } else { serde_json::from_str(body).unwrap() };
         let mut st = self.st();
         st.asked.push((what.clone(), v.clone()));
+        while st.stuck == what {
+            drop(st);
+            std::thread::sleep(Duration::from_millis(5));
+            st = self.st();
+        }
         if let Some(at) = st.odd.iter().position(|o| o.0 == what) {
             let (_, status, b) = st.odd.remove(at).unwrap();
             return (status, b.replace("SENT", if what == "token" { body } else { auth }));
@@ -277,7 +286,8 @@ impl St {
             self.ids += 1;
             m.tries += 1;
             let ack = format!("ack-{}", self.ids);
-            m.out = Some((ack.clone(), now + deadline));
+            let good = if self.refuses.take_if(|i| format!("m{}", *i + 1) == m.id).is_some() { "another's".into() } else { ack.clone() };
+            m.out = Some((good, now + deadline));
             let mut msg = json!({ "messageId": m.id, "publishTime": "2026-12-26T10:00:00.5Z" });
             if !m.data.is_empty() {
                 msg["data"] = m.data.as_str().into();
@@ -367,6 +377,15 @@ impl Reads {
             why.is_some()
         });
         why.unwrap()
+    }
+
+    /// The next so many messages, each done. Fewer, if no more come.
+    fn does(&self, n: usize) -> Vec<String> {
+        let one = |(token, m): (u64, Json)| {
+            self.answer(token, true);
+            m["message"].as_str().unwrap_or("not a message").to_string()
+        };
+        (0..n).map_while(|_| self.within(LONG.as_millis() as u64).map(one)).collect()
     }
 
     /// Told to go: it does, and well.
@@ -534,7 +553,13 @@ fn a_batch_that_comes_again_keeps_its_order() {
     eventually("they came again", || g.st().all.iter().all(|m| m.tries == 2));
     // The first is at work still, and the others wait once.
     assert_eq!(r.within(500), None);
+    // Once more, and the first is done just as they're taken in.
+    g.st().stuck = "modifyAckDeadline";
+    g.lapse();
+    eventually("they came once more", || g.st().all.iter().all(|m| m.tries == 3));
+    std::thread::sleep(Duration::from_millis(500));
     r.answer(one.0, true);
+    g.st().stuck = "";
     for want in ["2", "3"] {
         let (token, m) = r.next();
         assert_eq!(m["message"], want);
@@ -546,35 +571,160 @@ fn a_batch_that_comes_again_keeps_its_order() {
     r.leave();
 }
 
-/// Google forgets that the first was done, and gives all of them again while
-/// the third waits here: the first comes before it.
-#[test]
-fn a_batch_from_further_back_goes_first() {
+/// So many messages with one key, the first of them done, and Google doesn't
+/// know: it forgot, or (`once`) refused to hear it. The second is at work.
+fn first_isnt_known_done(n: usize, at_once: usize, once: bool) -> (Arc<Google>, Reads, u64) {
     let g = Google::new();
-    g.st().ordered = true;
-    g.st().odd.push_back(("acknowledge", 200, "{}".into()));
-    for m in ["1", "2", "3"] {
-        g.publish(m.as_bytes(), Json::Null, "k");
-    }
-    let r = reads(&g, 10);
+    (g.st().ordered, g.st().once) = (true, once);
+    (1..=n).for_each(|i| drop(g.publish(i.to_string().as_bytes(), Json::Null, "k")));
+    let r = reads(&g, at_once);
     let one = r.next();
+    if once {
+        g.st().all[0].out.as_mut().unwrap().0 = "another's".into();
+    } else {
+        g.st().odd.push_back(("acknowledge", 200, "{}".into()));
+    }
     r.answer(one.0, true);
     let two = r.next();
     assert_eq!((&one.1["message"], &two.1["message"]), (&json!("1"), &json!("2")));
     eventually("the first was said to be done", || g.asked("acknowledge").len() == 1);
-    // (Its place is free once Google has said yes, and another pull is out.)
+    // (Its place is free once Google has answered, and another pull is out.)
     std::thread::sleep(Duration::from_millis(500));
-    g.lapse();
-    eventually("they came again", || g.st().all.iter().all(|m| m.tries == 2));
-    std::thread::sleep(Duration::from_millis(500));
-    r.answer(two.0, true);
-    for want in ["1", "3"] {
+    (g, r, two.0)
+}
+
+/// Google gives all of them again, from the first, while the second is at
+/// work and the others wait here. They're all done again, the second too: or
+/// a consumer that keeps the last would end with the first.
+#[test]
+fn a_batch_from_further_back_goes_first() {
+    for (n, once, ok) in [(3, false, true), (2, false, true), (2, true, true), (2, false, false)] {
+        let (g, r, two) = first_isnt_known_done(n, 10, once);
+        g.lapse();
+        eventually("they came again", || g.st().all.iter().all(|m| m.tries == 2));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(r.within(100), None, "one of a key's at a time");
+        r.answer(two, ok);
         let (token, m) = r.next();
-        assert_eq!(m["message"], want);
+        assert_eq!(m["message"], "1", "{n} {once} {ok}");
+        // The second isn't said to be done, as it's still to be done again.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(g.done().is_empty());
         r.answer(token, true);
+        assert_eq!(r.does(n - 1), ["2", "3"][..n - 1], "{n} {once} {ok}");
+        eventually("all are done", || g.done().len() == n);
+        assert_eq!(r.within(300), None);
+        assert!(r.f.st().bytes == 0 && g.st().all.iter().all(|m| m.tries == 2));
+        r.leave();
     }
-    eventually("all are done", || g.done().len() == 3);
+}
+
+/// The same, with the second done and Google still to hear of it.
+#[test]
+fn whats_done_after_one_that_comes_again_is_done_again() {
+    let (g, r, two) = first_isnt_known_done(2, 10, false);
+    g.st().odd.push_back(("acknowledge", 503, "{}".into()));
+    r.answer(two, true);
+    assert_eq!(r.trouble(), "Google says 503");
+    g.lapse();
+    let (one, m) = r.next();
+    assert_eq!(m["message"], "1");
+    // It's not told any more: it's still to be done.
+    std::thread::sleep(WAIT * 2);
+    assert!(g.done().is_empty());
+    r.answer(one, true);
+    assert_eq!(r.does(1), ["2"]);
+    eventually("both are done", || g.done().len() == 2);
     r.leave();
+}
+
+/// The first is at work again, and the second is done and still to be told,
+/// when both come again: the second is done after it.
+#[test]
+fn whats_done_after_one_at_work_is_done_again() {
+    let (g, r, two) = first_isnt_known_done(2, 10, false);
+    // (So that the first can come alone.)
+    g.st().ordered = false;
+    g.st().odd.extend(vec![("acknowledge", 503, "{}".to_string()); 100]);
+    r.answer(two, true);
+    assert_eq!(r.trouble(), "Google says 503");
+    g.st().all[0].out.as_mut().unwrap().1 = Instant::now();
+    let (one, m) = r.next();
+    assert_eq!(m["message"], "1");
+    eventually("another pull is out", || g.asked("pull").len() == 3);
+    g.lapse();
+    eventually("both came again", || g.st().all[1].tries == 2);
+    std::thread::sleep(Duration::from_millis(500));
+    g.st().odd.clear();
+    r.answer(one, true);
+    assert_eq!(r.does(1), ["2"]);
+    eventually("both are done", || g.done().len() == 2);
+    r.leave();
+}
+
+/// The same, with room here for only the first. The second isn't given with
+/// it, so what it's acknowledged by is good no more, and it comes after.
+#[test]
+fn a_batch_thats_cut_short_keeps_its_order() {
+    let (g, r, two) = first_isnt_known_done(2, 2, false);
+    g.lapse();
+    eventually("the first came again", || g.st().all[0].tries == 2);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.st().all[1].tries, 1);
+    r.answer(two, true);
+    assert_eq!(r.does(2), ["1", "2"]);
+    eventually("both are done", || g.done().len() == 2);
+    r.leave();
+}
+
+/// The first fails just as Google gives all of them again, with one more: as
+/// they're taken in (`stuck`), or when it couldn't be told yet. The new one
+/// doesn't go before those that failed.
+#[test]
+fn a_new_one_waits_for_those_that_failed() {
+    for stuck in [true, false] {
+        let g = Google::new();
+        g.st().ordered = true;
+        (1..=3).for_each(|i| drop(g.publish(i.to_string().as_bytes(), Json::Null, "k")));
+        let r = reads(&g, 10);
+        let (one, _) = r.next();
+        eventually("another pull is out", || g.asked("pull").len() == 2);
+        g.publish(b"4", Json::Null, "k");
+        if stuck {
+            let held = g.asked("modifyAckDeadline").len();
+            g.st().stuck = "modifyAckDeadline";
+            g.lapse();
+            eventually("they're to be held", || g.asked("modifyAckDeadline").iter().skip(held).any(|a| a["ackIds"].as_array().unwrap().len() == 4));
+            r.answer(one, false);
+            g.st().stuck = "";
+        } else {
+            g.st().odd.push_back(("modifyAckDeadline", 503, "{}".into()));
+            r.answer(one, false);
+            assert_eq!(r.trouble(), "Google says 503");
+            g.lapse();
+        }
+        assert_eq!(r.does(4), ["1", "2", "3", "4"], "{stuck}");
+        eventually("all are done", || g.done().len() == 4);
+        r.leave();
+    }
+}
+
+/// Exactly once, and the first of a key's (or the second) is ours no more as
+/// they're taken in: those behind it wait for it, and nothing else does.
+#[test]
+fn whats_behind_one_thats_refused_waits_for_it() {
+    for bad in [0, 1] {
+        let g = Google::new();
+        (g.st().ordered, g.st().once, g.st().deadline) = (true, true, Duration::from_secs(2));
+        (1..=3).for_each(|i| drop(g.publish(i.to_string().as_bytes(), Json::Null, "k")));
+        g.publish(b"other", Json::Null, "");
+        g.st().refuses = Some(bad);
+        let r = reads(&g, 10);
+        let want = if bad == 0 { ["other", "1", "2", "3"] } else { ["1", "other", "2", "3"] };
+        assert_eq!(r.does(4), want);
+        eventually("all are done", || g.done().len() == 4);
+        r.leave();
+    }
 }
 
 /// An empty answer isn't "nothing left", and isn't asked for without end.
