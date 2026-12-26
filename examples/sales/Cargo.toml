@@ -13,6 +13,9 @@ crate-type = ["cdylib"]
 [dependencies]
 combd-sdk = { path = "../../sdk/rust" }
 
+[package.metadata.combd]
+target = "wasm32-wasip1"
+
 [profile.release]
 opt-level = "s"
 lto = true

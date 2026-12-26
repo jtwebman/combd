@@ -115,6 +115,9 @@ for r in 0..rows.len() {
 }
 ```
 
+`exec` fails with a `pg::Error`, and `get` with a `String`. A function that
+returns `Result<_, Box<dyn std::error::Error>>` takes both with `?`.
+
 | Rust | Postgres |
 |---|---|
 | `bool`, `i16`, `i32`, `i64`, `f32`, `f64` | `bool`, `int2`, `int4`, `int8`, `float4`, `float8` |
@@ -159,6 +162,8 @@ loop {
     page = db.next().await?;
 }
 ```
+
+`open` fails with a `String` too, so the same return type works here.
 
 A `SELECT` is read with a cursor, so nothing runs between two pages, and the
 time you take over one doesn't count towards `statement_timeout_ms`. The

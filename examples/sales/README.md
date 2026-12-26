@@ -7,6 +7,7 @@ You need a subscription, and a service account that may read it (the role
 Pub/Sub Subscriber, on that subscription and nothing else):
 
 ```sh
+cd examples/sales
 gcloud pubsub topics create sales
 gcloud pubsub subscriptions create sales --topic=sales --enable-message-ordering
 gcloud iam service-accounts create sales-reader
@@ -27,7 +28,7 @@ google-key = '''
 ```
 
 ```sh
-cd examples/sales
+rustup target add wasm32-wasip1                        # once
 combd dev                                              # http://sales.localhost:8080
 gcloud pubsub topics publish sales --message='{"customer": "ann", "cents": 1200}'
 curl http://sales.localhost:8080/api/customers/ann     # {"cents":1200,"sales":1}

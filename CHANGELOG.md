@@ -2,6 +2,8 @@
 
 ## 0.2.1 (not released yet)
 
+- Update every node before an app uses anything new here. A node on 0.2.0 can't
+  run such an app. A fleet with its bucket on Google can't go back to 0.2.0.
 - Postgres in its own bytes: `pg::exec`, `task::pg::exec`, and a session's
   `exec` in `combd-sdk` pass parameters and rows in Postgres's binary format.
   Every type goes through exact, and the node doesn't read the values.

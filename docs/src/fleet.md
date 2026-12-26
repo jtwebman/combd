@@ -22,8 +22,9 @@ Replace each `<...>` with your own value.
    [Quickstart](quickstart.md#1-install). You need it on your own machine
    to make keys and deploy, and the Linux binary on each node.
 
-3. **Make a bucket and check it.** Make an S3 or R2 bucket, and a key that
-   can read and write it. Then run the test every node runs at start:
+3. **Make a bucket and check it.** Make a bucket on S3, R2, or Google
+   Cloud Storage, and a key that can read and write it. Then run the test
+   every node runs at start:
 
    ```sh
    COMBD_S3=https://<account>.r2.cloudflarestorage.com COMBD_S3_BUCKET=<bucket> \
@@ -493,7 +494,8 @@ doesn't know gives an error. If it ran an earlier version of the app, it goes
 on with that one until it restarts.
 
 A node can go back from 0.2.1 to 0.2.0 on the same data. First take down the
-apps that use something new, or put back their earlier versions.
+apps that use something new, or put back their earlier versions. A fleet with its
+bucket on Google can't go back, because 0.2.0 doesn't know Google's buckets.
 
 ## Settings
 

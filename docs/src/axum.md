@@ -87,6 +87,9 @@ comes as a request to `/` with the method `CRON`, which nobody outside can
 send:
 
 ```rust
+use axum::http::{Method, StatusCode};
+use axum::routing::any;
+
 combd_axum::serve!(app().await.route("/", any(|method: Method| async move {
     if method.as_str() != "CRON" {
         return StatusCode::NOT_FOUND;
@@ -103,7 +106,7 @@ To run one more often than each minute, use a durable object with an
 With `stream_mb`, an upload is read as your handler asks for it, and an answer
 goes out as it's made. That's server-sent events too. A request can go on for as
 long as its client keeps up. An answer that sends nothing for 30 s is given up
-on, so use `Sse::keep_alive`.
+on, or for `timeout_ms` if that's longer. So use `Sse::keep_alive`.
 
 - An upload that's cut off gives an error from the body, as in axum.
 - When an answer's body fails, the connection breaks off, so the client knows
@@ -144,7 +147,7 @@ object, or a [topic](topics.md) for what all of them share.
 |---|---|---|
 | A panic in a handler | That connection breaks | A 500, for every request on the instance |
 | A client that goes away before the answer | The handler is dropped | It runs to its end |
-| An answer with an `etag`, whole, that the client has | A 200 | A 304 |
+| A whole answer with an `etag` that the client already has | A 200 | A 304 |
 | An answer with no `content-type` | It has none | `application/json`, or `application/octet-stream` for a stream |
 | An answer that streams | It has a `content-length` when axum knows it | It never has one |
 | The answer to a `HEAD` | Has a `content-length` | Doesn't |

@@ -14,7 +14,7 @@ for p in $pages; do cp "src/$p" "app/static/$p"; done
 {
     echo "# combd"
     echo
-    echo "> Durable Objects on your own machines. Each object is a Wasm cell with its own SQLite. Run one node, or a fleet over an S3 or R2 bucket. One binary."
+    echo "> Durable Objects on your own machines. Each object is a Wasm cell with its own SQLite. Run one node, or a fleet over a bucket on S3, R2, or Google Cloud Storage. One binary."
     echo
     echo "Each page below is plain markdown. llms-full.txt is all of them in one file. To set up a fleet, follow \"Set up a fleet, step by step\" in fleet.md."
     echo

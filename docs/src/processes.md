@@ -131,10 +131,10 @@ the connection closes after it.
 About 256 KB each way is held per request, however big the body. A client
 that sends or takes nothing for 30 s is given up on.
 
-[Event cells](#event-cells) stream too, with calls of their own
-([the ABI](languages.md#event-cells), or [`task::stream`](rust-sdk.md#streams-stream)
-in Rust), and that's what to use for answers that stay open, such as
-server-sent events: one instance has many, and a slow client holds up none of
+[Event cells](#event-cells) stream too, with calls of their own. In Rust that's
+[`task::stream`](rust-sdk.md#streams-stream). For other languages, see
+[the ABI](languages.md#event-cells). Use them for answers that stay open, such as
+server-sent events. One instance has many, and a slow client holds up none of
 the others. A stream may last as long as its client keeps up. Only time its
 handler spends on something else counts towards the 30 s (or `timeout_ms`) a
 request has.

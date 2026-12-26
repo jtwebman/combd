@@ -198,8 +198,8 @@ In an async handler, use `.open_async().await`, and `.await` on the rest.
   and neither is time spent waiting on the server counted as your handler's.
 - It stops when you drop it, when the request ends, and when the request's
   client hangs up. A client that closes only its sending side counts as gone.
-  (A `send` or `wait` goes on when a client leaves, as its request does. A
-  `wait` stops when you drop it.)
+  A `send` or `wait` goes on when a client leaves, as its request does. A
+  `wait` stops when you drop it.
 - A request may have 100 open at once. Each counts as one of the app's
   [requests at once](#limits) until it's closed.
 - [Durable objects](#in-a-durable-object) can't open one. Do it in a worker.
@@ -264,8 +264,8 @@ it takes to connect.
   than a minute, so a change in DNS is followed by then.
 - An app keeps 8 on a node at most, and a node 128.
 - A server that closes a connection without a word, just as your request
-  goes out on it, fails that request, with `sent` true. It's rare: most
-  servers wait longer than 4 seconds. One that always closes after an answer
+  goes out on it, fails that request, with `sent` true. It's rare, because
+  most servers wait longer than 4 seconds. One that always closes after an answer
   should say `connection: close`.
 
 ## Amazon SQS and SNS
@@ -299,7 +299,7 @@ meanwhile, and what it wrote before the `fetch` stays.
 Past a limit, a request fails at once with `Busy`.
 
 A body that comes as it goes counts as 512 KB in memory. An answer comes as
-it was sent: ask for `accept-encoding` only if you can unpack it.
+it was sent, so ask for `accept-encoding` only if you can unpack it.
 
 [`examples/preview`](https://github.com/jtwebman/combd/tree/main/examples/preview)
 fetches the title of any link.

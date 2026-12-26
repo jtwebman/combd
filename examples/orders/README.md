@@ -77,9 +77,10 @@ No handler changed, no query, and no middleware. `auth.rs`, `error.rs`,
 Before it builds:
 
 - **`Cargo.lock` keeps the old crates.** Run `cargo update tokio --precise
-  1.999.0` and `cargo update reqwest --precise 0.12.999` once. Until then the
-  build stops with `Only features sync,macros,io-util,rt,time are supported on
-  wasm`. `combd build` says what to run.
+  1.999.0`, `cargo update reqwest --precise 0.12.999`, and `cargo update home
+  --precise 0.5.12` once. Until then the build stops. For tokio the error is `Only
+  features sync,macros,io-util,rt,time are supported on wasm`. `combd build` says
+  what to run.
 - **sqlx's `runtime-tokio` doesn't build for a cell.** The error is about
   `tokio::fs` in `tokio-stream`, and never names sqlx. `combd build` does. The
   table above has the fix.

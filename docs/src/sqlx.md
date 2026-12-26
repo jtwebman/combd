@@ -26,6 +26,16 @@ target = "wasm32-wasip1"
 Those three are the crates under sqlx that open sockets and run tasks. combd
 has its own. Take them from the same place as `combd-sdk`, at the same version.
 
+If your app has a `Cargo.lock` already, run `cargo update home --precise 0.5.12`
+once. Without it, an old lock can keep the real `home`, which doesn't build for a
+cell. If your app used `runtime-async-std` before, the lock can keep the real ones
+of the other two as well. Then run these too, in this order:
+
+```sh
+cargo update async-std --precise 1.13.0
+cargo update async-io --precise 1.13.0
+```
+
 The URL's host is the pool's name in `combd.toml`:
 
 ```rust

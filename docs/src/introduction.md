@@ -10,8 +10,8 @@ database. You say which in the app's manifest, `combd.toml`, and combd
 routes requests to them.
 
 It is one binary. It runs on one machine, or on a fleet that shares a
-bucket you own on S3 or R2. The bucket decides who owns each
-object. There is no control plane or consensus cluster to run.
+bucket you own on S3, R2, or Google Cloud Storage. The bucket decides
+who owns each object. There is no control plane or consensus cluster to run.
 
 What it does:
 

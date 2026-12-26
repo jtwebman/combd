@@ -67,10 +67,10 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
   leads to one, and its own redirects lead nowhere else.
 - Certificates are always checked, against the public roots or the
   [CA the app names](fetch.md#a-private-ca) for that host. An app's CA is
-  trusted for that one host or pool of that app, and there no public root
-  is. As with any trusted root, the CA's own end date isn't checked, so
-  take one out of the setting once it shouldn't be trusted. Keys in headers don't follow a redirect
-  to another origin.
+  trusted only for that one host or pool of that app. No public root is
+  trusted there. As with any trusted root, the CA's own end date isn't
+  checked. So take a CA out of the setting once it shouldn't be trusted.
+- Keys in headers don't follow a redirect to another origin.
 - Requests, bytes, and time are capped per app and per node
   ([Limits](fetch.md#limits)).
 - A [Google Pub/Sub source](sources.md#google-pubsub) sends its key's token to

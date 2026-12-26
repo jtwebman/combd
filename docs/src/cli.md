@@ -52,7 +52,8 @@ the module, and the folder.
 
 Runs `cargo build --release` in `dir`, default `.`, for the WebAssembly
 target the app's `Cargo.toml` names, and copies the result to
-`modules/<package>.wasm`.
+`modules/<package>.wasm`. If the app has a `[lib]`, only that is built, so a
+`main.rs` can sit beside it.
 
 ```toml
 [package.metadata.combd]
