@@ -8,6 +8,8 @@ use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
 
+mod streams;
+
 thread_local! {
     static HITS: Cell<u64> = const { Cell::new(0) };
     static LATER: Cell<u64> = const { Cell::new(0) };
@@ -215,7 +217,7 @@ async fn worker(req: Request<'_>) -> Response {
         // The body's statements in one transaction; before the last, `n`
         // of these meet. A failure drops the session, which rolls it back.
         ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
-        _ => Response::text(404, "not found"),
+        _ => streams::worker(&req, path[0]).await,
     }
 }
 

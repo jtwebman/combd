@@ -105,7 +105,7 @@ struct Stretch {
     timers: Vec<(u64, u64)>,
     closes: Vec<u64>,
     /// Queries on handles the request doesn't have.
-    refused: Vec<(u64, u64)>,
+    refused: Vec<(u64, Vec<u8>)>,
     wrote: bool,
     /// When the object must next wake, and whether the index should hear.
     wake: Option<i64>,
@@ -227,7 +227,7 @@ impl<E: Engine> CellLoop<'_, E> {
         let o = self.objects.get_mut(name).unwrap();
         let m = o.many.as_mut().unwrap();
         let asks = actions.iter().filter(|a| matches!(a, EvAction::Async { .. })).count();
-        if m.tickets.len() + asks > MAX_EV_TICKETS {
+        if m.tickets.len() + m.queue.len() + asks > MAX_EV_TICKETS {
             return Err((format!("has over {MAX_EV_TICKETS} things in flight"), CRASHED));
         }
         let first = m.reqs.get(&m.running).is_some_and(|p| p.first);
@@ -260,6 +260,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 }
                 EvAction::Send(msg) => later.push(WsOut::Message(msg)),
+                EvAction::Start(..) | EvAction::Cut(_) => {}
                 EvAction::PgClose(req, h) => {
                     if let Some(p) = m.reqs.get_mut(&req).filter(|p| p.q.handles.contains(&h)) {
                         p.q.handles.retain(|&x| x != h);
@@ -293,7 +294,12 @@ impl<E: Engine> CellLoop<'_, E> {
                 AsyncOp::PgQuery(0, r) => WsOut::Db(to, DbAsk::Query(r)),
                 AsyncOp::PgQuery(h, r) if m.reqs[&req].q.handles.contains(&h) => WsOut::Db(to, DbAsk::QueryOn(h, r)),
                 AsyncOp::PgQuery(h, _) => {
-                    s.refused.push((ticket, h));
+                    s.refused.push((ticket, json_err(&format!("pg_query_async: no such handle {h}"))));
+                    continue;
+                }
+                // An object's bodies are whole: there's no stream.
+                AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => {
+                    s.refused.push((ticket, vec![GONE_EV]));
                     continue;
                 }
             });
@@ -420,8 +426,8 @@ impl<E: Engine> CellLoop<'_, E> {
         for (ticket, ms) in s.timers {
             self.ev_timers.push(Reverse((Instant::now() + Duration::from_millis(ms), MANY, gen, ticket)));
         }
-        for (ticket, h) in s.refused {
-            self.defer(CallTo::Ev(MANY, gen, ticket), json_err(&format!("pg_query_async: no such handle {h}")));
+        for (ticket, why) in s.refused {
+            self.defer(CallTo::Ev(MANY, gen, ticket), why);
         }
         for h in s.closes {
             self.pg_close(h);

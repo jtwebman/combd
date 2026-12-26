@@ -19,8 +19,8 @@
 //! cell!(handle);
 //! ```
 //!
-//! Each call waits, and the cell costs no CPU meanwhile. Not for
-//! `cell_async!`: its instance would hold up its other requests.
+//! Each call waits, and the cell costs no CPU meanwhile. A `cell_async!`
+//! handler has [`crate::task::stream`], which lets its other requests run.
 
 use crate::Response;
 
