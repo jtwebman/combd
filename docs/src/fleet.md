@@ -224,8 +224,8 @@ COMBD_S3_SECRET=<secret>
   within a second or two of its start can take a few seconds more. The first
   start takes longer too, as the bucket's test writes to one object many times.
 
-This is new in 0.2.1. It's tested on a server that follows Google's documents,
-and not yet on a real bucket.
+This is new in 0.2.1. It was tried on a real bucket with three nodes, one of
+them killed in the middle of writes, and none was lost.
 
 ## Starting a node
 

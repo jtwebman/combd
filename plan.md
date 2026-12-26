@@ -2743,11 +2743,18 @@ gcloud storage hmac delete <accessId> --project=$P
 gcloud iam service-accounts delete $SA --project=$P
 ```
 
-5. Then three nodes on that bucket, set up as in `docs/src/fleet.md`, and:
-   an app deployed, an object written on one node and read through another, a
-   node killed in the middle of writes with none lost, a node stopped cleanly
-   so its objects move at once, and a day at rest, to see what the bucket costs
-   and that `bucket:` errors don't pile up in the log.
+**What a real bucket showed (2026-12-26, us-east1, from a Mac in a home):**
+- The start test passed 5 times of 5, in 6 to 7 s. `googles_own` passed: a write
+  says its generation, and an old one is refused.
+- **Spoken to as S3, Google takes a write with a wrong `If-Match`: a 200.** So a
+  fleet there with S3's conditions would have two owners. The start test
+  refuses that, and `x-goog-if-generation-match` is the only way.
+- 20 writes to one object, one after another, took 7.7 s, and none was refused.
+- A call took 128 ms on a kept connection, 149 ms on a fresh one.
+- Three nodes, 12 objects written all the while through all of them, one node
+  killed with `kill -9`, one stopped, both back. With 2 peers: 4,999 writes
+  acknowledged. With none: 1,460. All were there. No node panicked.
+- Not tried: a day at rest, to see what the bucket costs.
 
 **Known, and the same as on S3.** A delete that got no answer may still arrive
 later. If the same key was written again in between, it's gone. The keys that
