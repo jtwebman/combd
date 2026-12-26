@@ -83,7 +83,7 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `pipe_answer(handle: u64) -> i32` | The rest of the fetch's answer, and its end, go to the client, after `answer_start`. It goes on when the cell is done. What can't be piped is -1, and the body it was for breaks off. |
 | `pg_open(ptr, len) -> u64` | Lease a Postgres connection with `{"db": "<pool>"}`. Returns a handle, or 0 with why in `pg_read`. |
 | `pg_query(handle: u64, ptr, len) -> u32` | One statement, `{"db", "q", "p"}`, on a handle, or pooled with handle 0. Returns the answer's length. A request can also be in [Postgres's own bytes](https://github.com/jtwebman/combd/blob/main/sdk/rust/src/pg.rs), and then the answer is too. |
-| `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. |
+| `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. A request can also be in [Redis's own protocol](https://github.com/jtwebman/combd/blob/main/sdk/rust/src/redis.rs), and then the answer is too. |
 | `pg_close(handle: u64) -> u32` | Done with a handle. It rolls back, releases its locks, and goes back. |
 | `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*`, `call`, `fetch`, or `fetch_*`, at most `cap` bytes. Returns how many. |
 

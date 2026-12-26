@@ -452,9 +452,9 @@ pub(crate) async fn ask_fetch(msg: Vec<u8>) -> Result<Vec<u8>, String> {
 
 /// A request on a pool that isn't SQL (`redis`): pooled, or on `on`'s own
 /// connection.
-pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
+pub(crate) async fn ask_pool<M: AsRef<[u8]> + Unpin>(msg: M, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
     let handle = on.map_or(0, |s| s.handle());
-    ask(msg, None, move |req, m| host::pg_query(req, handle, m.as_bytes())).await
+    ask(msg, None, move |req, m| host::pg_query(req, handle, m.as_ref())).await
 }
 
 /// Ask another process, as [`crate::call`] does, letting other requests run
@@ -470,6 +470,18 @@ pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
             Err(e) => crate::json!({ "error": e }),
         }
     }
+}
+
+/// Which request the running task is for: a number, new for each request of
+/// this instance. Tasks of two requests may share what the instance keeps,
+/// and [`stream`] is always the running one's.
+pub fn request() -> u64 {
+    current()
+}
+
+/// Is that [`request`] still running? What's kept for one that isn't can go.
+pub fn running(request: u64) -> bool {
+    core(|c| c.reqs.contains_key(&request))
 }
 
 /// Tell another process, without waiting. It goes out now, whatever comes

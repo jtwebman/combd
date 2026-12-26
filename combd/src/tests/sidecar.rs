@@ -72,7 +72,9 @@ fn serve(l: TcpListener, says: Vec<String>) -> Receiver<String> {
         for say in says {
             let Ok((mut s, _)) = l.accept() else { return };
             let _ = tx.send(heard(&mut s));
-            let _ = s.write_all(say.as_bytes());
+            // (It closes, so it says so: or the next request may be on its way
+            // on this one as it does.)
+            let _ = s.write_all(say.replacen("\r\n\r\n", "\r\nconnection: close\r\n\r\n", 1).as_bytes());
         }
     });
     rx

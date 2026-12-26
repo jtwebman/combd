@@ -1,0 +1,47 @@
+< commands not a command: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: unknown command 'NOPE', with args beginning with: "
+< commands no name: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: unknown command '', with args beginning with: "
+> commands not a command: "Client None timeout false dropped false refused false: combd's pool - Client: NOPE isn't allowed through a pool"
+> commands no name: "Client None timeout false dropped false refused false: empty command - Client"
+< commands CONFIG GET maxclients: array([bulk-string('"maxclients"'), bulk-string('"10000"')])
+< commands CLIENT GETNAME: nil
+> commands CONFIG GET maxclients: "Client None timeout false dropped false refused false: combd's pool - Client: CONFIG isn't allowed through a pool"
+> commands CLIENT GETNAME: "Client None timeout false dropped false refused false: combd's pool - Client: CLIENT isn't allowed through a pool"
+< commands INFO nothing: bulk-string('""')
+< commands DEBUG HELP: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."
+> commands INFO nothing: "Client None timeout false dropped false refused false: combd's pool - Client: INFO isn't allowed through a pool"
+> commands DEBUG HELP: "Client None timeout false dropped false refused false: combd's pool - Client: DEBUG isn't allowed through a pool"
+< transaction_errors each: Some([(1, "ResponseError: wrong number of arguments for 'get' command"), (3, "ResponseError: unknown command 'NOPE', with args beginning with: '1' ")])
+< transaction_errors refused as it's queued: "Server(ExecAbort) Some(\"EXECABORT\") timeout false dropped false refused false: Transaction aborted: [(Index 1, error: ResponseError: wrong number of arguments for 'get' command), (Index 3, error: ResponseError: unknown command 'NOPE', with args beginning with: '1' )]"
+> transaction_errors each: None
+> transaction_errors refused as it's queued: "Client None timeout false dropped false refused false: combd's pool - Client: NOPE isn't allowed through a pool"
+< multi_by_hand NOPE: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: unknown command 'NOPE', with args beginning with: "
+> multi_by_hand NOPE: "Client None timeout false dropped false refused false: combd's pool - Client: NOPE isn't allowed through a pool"
+< multi_by_hand NOPE: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: unknown command 'NOPE', with args beginning with: "
+> multi_by_hand NOPE: "Client None timeout false dropped false refused false: combd's pool - Client: NOPE isn't allowed through a pool"
+< multi_by_hand NOPE: "Server(ResponseError) Some(\"ERR\") timeout false dropped false refused false: ResponseError: unknown command 'NOPE', with args beginning with: "
+> multi_by_hand NOPE: "Client None timeout false dropped false refused false: combd's pool - Client: NOPE isn't allowed through a pool"
+< blocking another didn't: false
+> blocking another didn't: true
+< large 12 MB: ()
+< large 20 MB back: 4
+> large 12 MB: "Client None timeout false dropped false refused false: combd's pool - Client: too large: a request to Redis is at most 10 MB"
+> large 20 MB back: "Io None timeout false dropped true refused false: "
+< no_answer a server that isn't there: true
+< other_databases select: ok
+< other_databases and back: ok
+< subscribing pubsub: ()
+< subscribing monitor: ()
+< subscribing on a connection: "InvalidClientConfig None timeout false dropped false refused false: RESP3 is required for this command - InvalidClientConfig"
+> no_answer a server that isn't there: false
+> no_answer a command on it: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: no pool of this name for this process: denied: web isn't one of pool nobody.invalid's callers"
+> no_answer one that waits: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: no pool of this name for this process: denied: web isn't one of pool nobody.invalid's callers"
+> no_answer a watch: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: no pool of this name for this process: pg_open_async: name a database binding (\"db\")"
+> other_databases select: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: SELECT doesn't last: give each database a pool of its own, with its number in the pool's URL"
+> other_databases and back: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: SELECT doesn't last: give each database a pool of its own, with its number in the pool's URL"
+> subscribing pubsub: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: a cell can't subscribe: a source in combd.toml sends an app its messages (https://docs.combd.dev/sources.html)"
+> subscribing monitor: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: MONITOR isn't allowed through a pool"
+> subscribing on a connection: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: a cell can't subscribe: a source in combd.toml sends an app its messages (https://docs.combd.dev/sources.html)"
+< subscribing not async: ()
+> subscribing not async: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: use get_multiplexed_async_connection, in an async handler"
+< configs pushes: "InvalidClientConfig None timeout false dropped false refused false: Can only pass push sender to a connection using RESP3 - InvalidClientConfig"
+> configs pushes: "InvalidClientConfig None timeout false dropped false refused false: not in a combd cell - InvalidClientConfig: a cell can't subscribe: a source in combd.toml sends an app its messages (https://docs.combd.dev/sources.html)"

@@ -917,33 +917,6 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "reqwest"
 version = "0.12.28"
-dependencies = [
- "base64 0.22.1",
- "brotli-decompressor 5.0.3",
- "bytes",
- "combd-sdk",
- "cookie",
- "cookie_store",
- "encoding_rs",
- "flate2",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "mime",
- "percent-encoding",
- "reqwest 0.12.28 (git+https://github.com/seanmonstar/reqwest?tag=v0.12.28)",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "url",
-]
-
-[[package]]
-name = "reqwest"
-version = "0.12.28"
 source = "git+https://github.com/seanmonstar/reqwest?tag=v0.12.28#d97859910c357827ad5993d37ce750ad595f4fff"
 dependencies = [
  "base64 0.22.1",
@@ -987,6 +960,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "reqwest"
+version = "0.12.999"
+dependencies = [
+ "base64 0.22.1",
+ "brotli-decompressor 5.0.3",
+ "bytes",
+ "combd-sdk",
+ "cookie",
+ "cookie_store",
+ "encoding_rs",
+ "flate2",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "mime",
+ "percent-encoding",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "url",
+]
+
+[[package]]
 name = "reqwest-suite"
 version = "0.1.0"
 dependencies = [
@@ -994,7 +994,7 @@ dependencies = [
  "combd-sdk",
  "futures-util",
  "http",
- "reqwest 0.12.28",
+ "reqwest 0.12.999",
  "serde",
  "serde_json",
  "tokio",

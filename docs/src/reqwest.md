@@ -24,6 +24,8 @@ reqwest = { git = "https://github.com/jtwebman/combd" }
 target = "wasm32-wasip1"
 ```
 
+If your app has a `Cargo.lock` already, run `cargo update reqwest` once.
+
 Then name the hosts in `combd.toml`, as for any request to the outside:
 
 ```toml

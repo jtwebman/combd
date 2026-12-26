@@ -211,6 +211,53 @@ fn a_real_redis() {
     ask(&mut a, cmds(&[&["DEL", k]]), false);
 }
 
+/// Commands in Redis's protocol, and its answers as they came.
+fn resp(c: &mut Conn, cmds: &str, atomic: bool, leased: bool) -> Result<String, Json> {
+    let req = [&[1, 16 + atomic as u8, 0, 0, 0, 0][..], cmds.as_bytes()].concat();
+    let a = c.exec(&req, leased);
+    if a[0] == 1 { Ok(String::from_utf8(a[1..].to_vec()).unwrap()) } else { Err(serde_json::from_slice(&a).unwrap()) }
+}
+
+fn wire(all: &[&str]) -> String {
+    let mut out = vec![];
+    all.iter().for_each(|c| encode(&words(c), &mut out));
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn a_cell_may_speak_redis() {
+    let ok = b"+OK\r\n".to_vec();
+    let one = |says: &str| liar(vec![vec![ok.clone(), says.as_bytes().to_vec()]]);
+    for says in ["+OK\r\n", "$2\r\nOK\r\n", "-ERR no\r\n", "*2\r\n$-1\r\n*1\r\n:1\r\n", "$0\r\n\r\n"] {
+        assert_eq!(resp(&mut open(&one(says)), &wire(&["GET k"]), false, false), Ok(says.into()), "as it came");
+    }
+    // One that isn't whole is an error, and ends the connection.
+    let mut c = open(&one("$5\r\nab"));
+    assert!(resp(&mut c, &wire(&["GET k"]), false, false).unwrap_err()["sent"] == true && c.broken);
+    // What isn't commands goes nowhere, and what isn't allowed doesn't either.
+    let mut c = open(&one(""));
+    let get = wire(&["GET k"]);
+    for bad in ["", "GET k\r\n", "*1\r\n", "*-1\r\n", "*+1\r\n$4\r\nPING\r\n", "*1\r\n$4\r\nPINGxx", "*1\r\n$99999999999999999999\r\n", "*9999999999\r\n$1\r\na\r\n", "*1\r\n:1\r\n", "*0\r\n"].into_iter().map(String::from).chain((1..get.len()).map(|n| get[..n].into())) {
+        let e = resp(&mut c, &bad, false, false).unwrap_err();
+        assert_eq!(e["sent"], false, "{bad:?}: {e}");
+    }
+    for (cmds, atomic, leased) in [("FLUSHALL", false, true), ("SUBSCRIBE a", false, true), ("WATCH k", false, false), ("WATCH k", true, true), ("MULTI", false, false)] {
+        assert_eq!(resp(&mut c, &wire(&["GET a", cmds]), atomic, leased).unwrap_err()["sent"], false, "{cmds}");
+    }
+    assert!(resp(&mut c, &wire(&["PING"]).repeat(MAX_CMDS + 1), false, false).unwrap_err()["error"].as_str().unwrap().contains("commands at once"));
+    assert!(!c.broken, "nothing was sent");
+    // Postgres's own bytes, here.
+    assert!(combd_sdk::pg::host::is(&c.exec(&[1, 0, 0, 0, 0, 0], false)));
+    let Some(to) = real() else { return };
+    let mut c = open(&to);
+    let k = format!("combd-test-resp-{}", std::process::id());
+    let said = resp(&mut c, &wire(&[&format!("SET {k} OK EX 60"), &format!("GET {k}"), &format!("LPUSH {k} a")]), false, false).unwrap();
+    assert!(said.starts_with("+OK\r\n$2\r\nOK\r\n-WRONGTYPE"), "{said}");
+    let said = resp(&mut c, &wire(&[&format!("SET {k} 1"), "GET"]), true, false).unwrap();
+    assert!(said.starts_with("+OK\r\n+QUEUED\r\n-ERR wrong number") && said.contains("\r\n-EXECABORT"), "{said}");
+    assert_eq!(resp(&mut c, &wire(&[&format!("DEL {k}")]), true, false).unwrap(), "+OK\r\n+QUEUED\r\n*1\r\n:1\r\n");
+}
+
 /// For a source, one too big to keep is read past, and what comes after it
 /// is still what it is. (And memory is spent on none of it.)
 #[test]

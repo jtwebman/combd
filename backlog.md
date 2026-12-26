@@ -86,7 +86,7 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
 2. **Private CAs** for pools, fetch, and sidecars, each for its own connection only. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: client certificates. No way to skip the check.
 3. **Streams in async handlers**, requests and answers. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/rust-sdk.md`).
 4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: a durable object's, one with a body as it comes for `call`, and joining the two sockets in the node (a piped byte crosses to the cells' process and back).
-5. **Libraries like axum and sqlx**, apart from `combd-sdk`. Done on the branch `0.2.1`: sqlx (`docs/src/sqlx.md`) and reqwest 0.12 (`docs/src/reqwest.md`). Left for later: reqwest 0.13, a client's certificate, HTTP/2 to the outside.
+5. **Libraries like axum and sqlx**, apart from `combd-sdk`. Done on the branch `0.2.1`: sqlx (`docs/src/sqlx.md`), reqwest 0.12 (`docs/src/reqwest.md`), and redis 1.x (`docs/src/redis-crate.md`). Left for later: reqwest 0.13, a client's certificate (for a fetch, and for a pool), HTTP/2 to the outside.
 6. **Move the test app**, and say how many lines changed and why. Then the guide, and the list of what can't move.
 7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source.
 
