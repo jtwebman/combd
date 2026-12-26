@@ -38,6 +38,24 @@
   up. In `combd-sdk`: `task::stream`, and `examples/live`. The calls:
   `body_read_async`, `answer_start_async`, `answer_write_async`, and
   `answer_cut_async`. Before, every request to such a process got a 500.
+- A `fetch` can stream, both ways: the request's body as it's written, the
+  answer's status and headers first, then its body as it comes, of any size,
+  holding 256 KB each way. A body that's cut off never looks whole. In
+  `combd-sdk`: `Fetch::open` and `open_async`. The calls: `fetch_open`,
+  `fetch_write`, `fetch_end`, `fetch_answer`, `fetch_read`, and `fetch_close`,
+  and the same with `_async`. `send` and `wait` hold bodies whole, as before.
+  A node on 0.2.0 can't load an app that uses these, so update every node
+  first.
+- A client's body can go straight to a `fetch`, and the answer straight to the
+  client, without passing through the cell: `pipe_body`, `pipe_answer`, and
+  `examples/front`.
+- A `fetch` that nobody waits for any more stops: one that's dropped, or whose
+  request timed out, was stopped, or crashed. Its connection closes and its
+  place is free. Before, it ran until its time was up.
+- Changed: a `fetch`'s connection is kept a few seconds for the same process's
+  next request to the same place, and requests no longer say
+  `connection: close`. A server that closes a connection as a request goes out
+  on it fails that request. It isn't sent again, and `sent` is true.
 - Fixed: an async handler could ask for things that came back at once faster
   than it took them, and fill the node's memory. They count towards the
   10,000 an instance may have in flight now, past which it crashes.

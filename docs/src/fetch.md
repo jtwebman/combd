@@ -143,6 +143,83 @@ ask them all at once. Keep keys in [secrets](apps.md#secrets).
 `answer` has `status`, `headers`, `body` (bytes), `url`, `text()`, and
 `json()`. A 404 or a 500 is an answer, not an error.
 
+### Bodies as they come
+
+`send` and `wait` hold both bodies whole, 10 MB each. A bigger one, or an
+answer that goes on (events, a feed), goes a piece at a time with `open`,
+however big it is:
+
+```rust
+fn send_on(url: &str) -> Result<u64, String> {
+    let up = Fetch::new("PUT", url).streamed(None).open();
+    // The client's body, say. If that's cut off, this returns, `up` is
+    // dropped, and the server knows it didn't get it all.
+    while let Some(bytes) = stream::read().map_err(|_| "cut off")? {
+        if up.write(&bytes).is_err() {
+            break; // the server takes no more: `answer` says why
+        }
+    }
+    // That was all of it. The answer's status and headers:
+    let head = up.answer().map_err(|e| e.message)?;
+    let mut size = 0;
+    while let Some(bytes) = up.read().map_err(|_| "cut off")? {
+        size += bytes.len() as u64; // up to 64 KB of its body
+    }
+    if head.status == 200 { Ok(size) } else { Err(format!("it said {}", head.status)) }
+}
+```
+
+In an async handler, use `.open_async().await`, and `.await` on the rest.
+
+- `streamed(length)` is for a body you write. Say how long it will be if you
+  know. Some servers, S3 among them, take no body without that. A body that
+  turns out shorter or longer than you said fails. With `streamed(None)`, it
+  goes in chunks. A `GET` has no body, so it goes without `streamed`.
+- `write` waits while the server is behind, and `read` until more is here.
+  About 256 KB is held each way.
+- `read` gives `None` at the end, and `Err(Gone)` if the answer was cut off:
+  what came isn't all of it. The server can tell the same of your body. If
+  you drop it in the middle, or your handler crashes, the connection breaks
+  off and the body doesn't look whole. `answer` is what says it's all there,
+  so don't call it if what you were sending was cut off.
+- `timeout_ms` is for each wait on the server: to connect, for the status, for
+  the next bytes. The time your handler or its client takes isn't counted,
+  and neither is time spent waiting on the server counted as your handler's.
+- It stops when you drop it, when the request ends, and when the request's
+  client hangs up. A client that closes only its sending side counts as gone.
+  (A `send` or `wait` goes on when a client leaves, as its request does. A
+  `wait` stops when you drop it.)
+- A request may have 100 open at once. Each counts as one of the app's
+  [requests at once](#limits) until it's closed.
+- [Durable objects](#in-a-durable-object) can't open one. Do it in a worker.
+
+### Passing a body on
+
+When a body only passes through, the cell needn't see it:
+
+```rust
+async fn web(req: Request<'_>) -> Response {
+    let up = Fetch::new("PUT", &url).streamed(None).open_async().await;
+    up.pipe_body().await.ok();                      // the client's body goes there
+    match up.answer().await {
+        Ok(a) => up.pipe_answer(Response::text(a.status, "")).await, // and its answer comes back
+        Err(e) => Response::text(502, &e.message),
+    }
+}
+```
+
+- `pipe_body` sends the rest of the client's body to the server, and its end
+  too. What you've read already is yours to `write` first.
+- `pipe_answer` starts the client's answer with the status and headers you
+  give it, and sends the rest of the server's body after them. Return what it
+  gives you. The body goes on when your handler is done.
+- If either side breaks off, so does the other, and nothing cut off looks
+  whole.
+- The process needs [`stream_mb`](processes.md#streams).
+
+[`examples/front`](https://github.com/jtwebman/combd/tree/main/examples/front)
+does this in front of another service.
+
 ### When there's no answer
 
 `Error::kind` is `Denied`, `Busy` (a limit below), `Timeout`, `Failed` (no
@@ -159,6 +236,26 @@ Up to 5 are followed (`redirects(n)`, at most 10; 0 gives you the redirect
 itself). One to another origin takes only harmless headers along, so your
 keys stay with the service you sent them to. One from `https` to `http` is
 refused.
+
+A body you wrote with `streamed` is gone once it's sent, so it can't be sent
+again. A 303 is followed, as it asks for no body. Any other redirect is an
+error, `Failed`. With `redirects(0)` you get it as the answer.
+
+### Connections
+
+After an answer, its connection is kept for the next request to the same
+place, up to 4 seconds, or less if the server says so. That saves the time
+it takes to connect.
+
+- Only the same process of the same app uses it again. A deploy starts with
+  new ones.
+- An address is checked when its connection is made. None is kept for more
+  than a minute, so a change in DNS is followed by then.
+- An app keeps 8 on a node at most, and a node 128.
+- A server that closes a connection without a word, just as your request
+  goes out on it, fails that request, with `sent` true. It's rare: most
+  servers wait longer than 4 seconds. One that always closes after an answer
+  should say `connection: close`.
 
 ## Amazon SQS and SNS
 
@@ -180,8 +277,9 @@ meanwhile, and what it wrote before the `fetch` stays.
 
 | Limit | Default | Set by |
 |---|---|---|
-| A body, each way | 10 MB | fixed |
-| Time in all | 30 s, at most 5 minutes, and never past the process's `timeout_ms` | `timeout_ms` |
+| A body held whole, each way | 10 MB | fixed |
+| A body [as it comes](#bodies-as-they-come) | none | |
+| Time in all, or for each wait of one as it comes | 30 s, at most 5 minutes, and never past the process's `timeout_ms` | `timeout_ms` |
 | Requests at once, per app on a node | 64 | `COMBD_FETCH_PER_APP` |
 | Requests at once, per node | 256 | `COMBD_FETCH_MAX` |
 | New requests a second, per app on a node | 100 (bursts of 200) | `COMBD_FETCH_RATE`, 0 for no limit |
@@ -189,9 +287,8 @@ meanwhile, and what it wrote before the `fetch` stays.
 
 Past a limit, a request fails at once with `Busy`.
 
-Bodies are held whole, not streamed, and each request opens a connection of
-its own. An answer comes as it was sent: ask for `accept-encoding` only if
-you can unpack it.
+A body that comes as it goes counts as 512 KB in memory. An answer comes as
+it was sent: ask for `accept-encoding` only if you can unpack it.
 
 [`examples/preview`](https://github.com/jtwebman/combd/tree/main/examples/preview)
 fetches the title of any link.

@@ -20,18 +20,19 @@
 //! changes something again only if that's safe there (an idempotency key).
 //!
 //! `send` and `wait` hold both bodies whole. A large one, or an answer that
-//! takes its time (events, a model's words), goes as it comes with
+//! goes on (events, a feed), goes as it comes with
 //! [`Fetch::open`], or [`Fetch::open_async`] in a `cell_async!` handler:
 //!
 //! ```ignore
 //! let up = Fetch::new("PUT", &url).streamed(None).open();
-//! while let Ok(Some(bytes)) = stream::read() {
+//! // (Cut off, this returns, and drops `up`: the server knows it isn't whole.)
+//! while let Some(bytes) = stream::read()? {
 //!     if up.write(&bytes).is_err() {
 //!         break; // it's over: `answer` says how
 //!     }
 //! }
-//! let head = up.answer()?;
-//! while let Ok(Some(bytes)) = up.read() { /* ... */ }
+//! let head = up.answer()?; // which also says that was all of the body
+//! while let Some(bytes) = up.read()? { /* ... */ }
 //! ```
 //!
 //! What only passes through needn't: [`Open::pipe_body`] sends the client's

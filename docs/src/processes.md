@@ -142,6 +142,9 @@ request has.
 An answer that's still open when you deploy goes on with the old version
 until it ends.
 
+A body that only goes on to another service, or comes from one, can
+[pass through](fetch.md#passing-a-body-on) without the cell.
+
 Durable objects and `call` have whole bodies only. In a
 request that came by `call`, these calls say -1 at once: the body is in the
 line, and what `handle` returns is the answer. An object

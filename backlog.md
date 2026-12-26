@@ -46,7 +46,7 @@ its own.
   push, doesn't.
 
 1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Event modules (`cell_async!`) stream too since 0.2.1.
-2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up).
+2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Bodies as streams, connections kept between requests, and stopping a request nobody waits for came in 0.2.1. Left for later, when something needs it: a `$VAR` in the `fetch` list, and counts in `/_combd/stats`.
 3. **Redis pool.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/redis.md`). Subscribing is its own piece (8). Left for later: Redis Cluster, and a session from a handler that isn't async.
 4. **Full HTTP at the edge.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/processes.md`). Left for later: several ranges in one answer, and trusting a proxy's `x-forwarded-for` by its address.
 5. **Post-quantum TLS.** Done and measured on the branch `0.2` (CHANGELOG.md, `docs/src/fleet.md`, `combd/RESULTS.md`). Left for later: insisting on it for the bucket, Postgres, and Redis.
@@ -85,7 +85,7 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
 1. **Postgres in binary, both ways**. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/postgres.md`). The pool passes Postgres's own bytes through and the app's library reads them. JSON stays for `pg::query` and other languages and learns the same types, NaN and infinity too. Errors carry everything Postgres says (constraint, table, column, detail).
 2. **Private CAs** for pools, fetch, and sidecars, each for its own connection only. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: client certificates. No way to skip the check.
 3. **Streams in async handlers**, requests and answers. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/rust-sdk.md`).
-4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell.
+4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: a durable object's, one with a body as it comes for `call`, and joining the two sockets in the node (a piped byte crosses to the cells' process and back).
 5. **Libraries like axum and sqlx**, apart from `combd-sdk`.
 6. **Move the test app**, and say how many lines changed and why. Then the guide, and the list of what can't move.
 7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source.

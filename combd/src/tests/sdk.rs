@@ -470,6 +470,46 @@ fn the_live_example() {
     assert!(all.ends_with("\r\n\r\nHELLO THERE"), "{all}");
 }
 
+/// examples/front: what goes in comes out at the other end, both ways, and
+/// what's cut off there is cut off here.
+#[test]
+fn the_front_example() {
+    use std::io::Write;
+    let back = fetch::tests::serve(|mut s| {
+        let (head, mut body) = fetch::tests::head_of(&mut s);
+        let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse::<usize>().unwrap());
+        while body.len() < len {
+            let mut b = [0; 4096];
+            let n = std::io::Read::read(&mut s, &mut b).unwrap();
+            assert!(n > 0);
+            body.extend_from_slice(&b[..n]);
+        }
+        let path = head.split(' ').nth(1).unwrap();
+        let (len, say) = if path == "/cut" { (99, "half".into()) } else { (0, format!("{path} {} bytes, {}", body.len(), if head.contains("authorization") { "and a key" } else { "no key" })) };
+        let _ = write!(s, "HTTP/1.1 201 Made\r\netag: \"x\"\r\nx-inside: y\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{say}", len.max(say.len()));
+    });
+    let toml = std::fs::read_to_string(std::path::Path::new(ROOT).join("examples/front/combd.toml")).unwrap();
+    let toml = toml.replace("domains = [\"front.localhost\"]", "").replace("http://files.localhost:8081", back.trim_end_matches('/'));
+    let (port, _data) = app("examples/front", "front", Some(&toml));
+    let ask = |what: &str| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(what.as_bytes()).unwrap();
+        s
+    };
+    let mut s = ask(&format!("PUT /files/a?b=c HTTP/1.1\r\nhost: a\r\nauthorization: k\r\ncontent-length: 700000\r\n\r\n{}", "x".repeat(700_000)));
+    let head = super::tests::streams::head(&mut s);
+    assert!(head.starts_with("HTTP/1.1 201") && head.contains("etag: \"x\"") && !head.contains("x-inside"), "{head}");
+    assert_eq!(super::tests::streams::body(&mut s), (b"/files/a?b=c 700000 bytes, no key".to_vec(), true));
+    let (code, b) = http(port, "GET", "/loud/some", "");
+    assert!(code == 201 && b.contains("/SOME 0 BYTES, NO KEY"), "{code} {b}");
+    for (path, half) in [("/cut", "half"), ("/loud/cut", "HALF")] {
+        let mut s = ask(&format!("GET {path} HTTP/1.1\r\nhost: a\r\n\r\n"));
+        super::tests::streams::head(&mut s);
+        assert_eq!(super::tests::streams::body(&mut s), (half.as_bytes().to_vec(), false), "{path}");
+    }
+}
+
 /// examples/jobs: one that's done, one that fails twice first, and one that
 /// never works out. A job handed in again is the same job.
 #[test]
