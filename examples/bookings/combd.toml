@@ -1,0 +1,21 @@
+# Rooms, booked a day at a time: sqlx on a pool.
+[app]
+name = "bookings"
+# Locally, browsers (and curl) send bookings.localhost to 127.0.0.1.
+domains = ["bookings.localhost"]
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+
+[modules.bookings]
+engine = "interpreted"
+
+[http.web]
+module = "bookings"
+routes = ["/api/*"]
+max_concurrent = 100
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+callers = ["web"]

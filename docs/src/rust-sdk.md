@@ -287,6 +287,7 @@ cell_async!(handle);
 | `task::db::query(db, q, params).await`, `task::db::batch(db, statements).await` | A shared database, as `db`. |
 | `task::pg::query(pool, q, params).await` | A pooled statement, as `pg::query`. |
 | `task::pg::exec(pool, q, params).await` | The same in Postgres's own bytes, as `pg::exec`. A session has it too. |
+| `task::pg::describe(pool, q, types).await` | What a statement takes and gives: its parameters' types and its columns. It doesn't run. |
 | `task::pg::open(pool).await` | A Postgres session: one connection, yours until it's dropped. |
 | `task::join(a, b).await` | Both at once. |
 | `task::join_all(list).await` | All of them at once, their results in order. |
