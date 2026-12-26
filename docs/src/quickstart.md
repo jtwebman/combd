@@ -11,7 +11,7 @@ On Windows, do [this](#on-windows) first.
 You need Rust, from rustup.rs, with its WebAssembly target:
 
 ```sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-wasip1
 ```
 
 And combd. Take the release for your machine from
@@ -42,7 +42,7 @@ there:
 sudo apt update && sudo apt install -y build-essential curl
 curl -sSf https://sh.rustup.rs | sh -s -- -y
 . ~/.cargo/env
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-wasip1
 
 name=combd-v0.2.0-$(uname -m)-unknown-linux-gnu
 curl -LO https://github.com/jtwebman/combd/releases/download/v0.2.0/$name.tar.gz
@@ -120,6 +120,10 @@ fn handle(req: Request) -> Response {
 transaction. If `handle` panics, its writes are rolled back, and the next
 request finds the counter as it was. combd answers only once the writes
 are safe on disk.
+
+What your code prints with `println!` shows in the terminal `combd dev`
+runs in, each line with its app and process. On a server it's in combd's
+[log](stats.md#what-apps-print).
 
 Each counter is a cell, a small sandboxed process. combd pauses any cell
 that runs too long, so a busy one can't starve the others. One that

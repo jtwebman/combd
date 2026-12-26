@@ -50,8 +50,19 @@ the module, and the folder.
 
 ### `combd build [dir]`
 
-Runs `cargo build --release --target wasm32-unknown-unknown` in `dir`,
-default `.`, and copies the result to `modules/<package>.wasm`.
+Runs `cargo build --release` in `dir`, default `.`, for the WebAssembly
+target the app's `Cargo.toml` names, and copies the result to
+`modules/<package>.wasm`.
+
+```toml
+[package.metadata.combd]
+target = "wasm32-wasip1"
+```
+
+`combd new` writes that. An app without it builds for
+`wasm32-unknown-unknown`, as every app did before 0.2.1. There, Rust's
+clocks panic and `println!` prints nothing. If your Rust doesn't have the
+target, the command says how to add it.
 
 ### `combd dev [dir] [port]`
 

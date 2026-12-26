@@ -20,10 +20,34 @@ panic = "abort"
 strip = true
 ```
 
-Build for `wasm32-unknown-unknown`, added with `rustup target add
-wasm32-unknown-unknown`. `combd build` runs `cargo build --release
---target wasm32-unknown-unknown` and copies the result to
-`modules/<package>.wasm`, where `module = "<package>"` finds it.
+Build for `wasm32-wasip1`, added with `rustup target add wasm32-wasip1`.
+`combd build` runs `cargo build --release` for the target your `Cargo.toml`
+names and copies the result to `modules/<package>.wasm`, where
+`module = "<package>"` finds it.
+
+```toml
+[package.metadata.combd]
+target = "wasm32-wasip1"
+```
+
+An app without those lines builds for `wasm32-unknown-unknown`, as every
+app did before 0.2.1. To move one, add them.
+
+### What Rust's standard library can do
+
+On `wasm32-wasip1`:
+
+- `SystemTime::now()` and `Instant::now()` work, to the millisecond. Crates
+  that use them work too, like `chrono` and `uuid`.
+- `println!` and `eprintln!` go to combd's [log](stats.md#what-apps-print).
+- `std::env::var` reads the app's vars and secrets.
+- Random numbers work, and so does `HashMap`.
+- Files, sockets, and threads give an error. Use [storage](storage.md),
+  [pools](postgres.md), [`fetch`](fetch.md), and `task::spawn`.
+- `std::thread::sleep` panics. Use `task::sleep`.
+
+On `wasm32-unknown-unknown` the clocks panic and printing does nothing. Use
+the SDK's `now_ms` and `env` there.
 
 ## A handler
 

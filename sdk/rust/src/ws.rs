@@ -195,7 +195,7 @@ mod host {
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 mod host {
     fn none() -> ! {
-        unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
+        unreachable!("combd-sdk calls the host: build for wasm32-wasip1")
     }
     pub fn send(_: u64, _: &[u8], _: bool) -> u32 {
         none()
