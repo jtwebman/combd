@@ -637,6 +637,40 @@ fn tls_is_checked_() {
     let (r, body) = send(&f, LOCAL, json!({ "url": serve(true) }), b"");
     assert_eq!((&r["status"], &body[..]), (&json!(200), &b"half"[..]), "{r}");
     assert_eq!(send(&f, LOCAL, json!({ "url": serve(false) }), b"").0["kind"], "failed", "cut off");
+    // It says how long it is, and all of it is here before that kind of
+    // close: whole, however slowly it's read. One byte short isn't, nor is one
+    // that doesn't say.
+    for short in [Some(0), Some(1), None] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, conf) = (l.local_addr().unwrap().port(), conf.clone());
+        let sent = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(conf).unwrap(), s);
+            asked(&mut s);
+            let long = short.map_or(String::new(), |n| format!("content-length: {}\r\n", WINDOW + 9000 + n));
+            s.write_all(format!("HTTP/1.1 200 OK\r\n{long}\r\n").as_bytes()).unwrap();
+            s.write_all(&vec![7; WINDOW + 9000]).unwrap();
+            s.flush().unwrap();
+        });
+        let up = Up::local(&f, json!({ "url": format!("https://127.0.0.1:{port}/") }));
+        let mut got = 0;
+        while got < WINDOW {
+            if let Said::Bytes(b) = up.said.recv_timeout(Duration::from_secs(20)).unwrap() {
+                got += b.len();
+            }
+        }
+        sent.join().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        up.held.as_ref().unwrap().more(WINDOW).unwrap();
+        let end = loop {
+            match up.said.recv_timeout(Duration::from_secs(20)).unwrap() {
+                Said::Bytes(b) => got += b.len(),
+                Said::End(e) => break e,
+                s => panic!("{s:?}"),
+            }
+        };
+        assert_eq!((got, end == End::Whole), (WINDOW + 9000, short == Some(0)));
+    }
     settled(&f);
 }
 

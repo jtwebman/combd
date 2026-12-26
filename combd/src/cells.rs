@@ -256,6 +256,14 @@ impl<P> Progs<P> {
     }
 }
 
+/// A crash's line. (An app may crash at every request.)
+fn crashed<E: Engine>(cell: &mut Cell<E>, line: impl FnOnce(&mut Cell<E>) -> String) {
+    match cell.host().log.clone() {
+        Some(log) => log.note(|| line(cell)),
+        None => eprintln!("{}", line(cell)),
+    }
+}
+
 /// What a cell wrote (stdout, stderr) in the request that trapped, for the
 /// log: a panic's message, from a guest that prints one (combd-sdk does).
 pub(crate) fn said<E: Engine>(cell: &mut Cell<E>) -> String {
@@ -1204,7 +1212,7 @@ impl<E: Engine> CellLoop<'_, E> {
         cell.host().end_line();
         let Some(inst) = self.ev.get_mut(i).and_then(Option::as_mut) else { return };
         if let Some(trap) = trap {
-            eprintln!("event cell trapped: {trap}{}", said(&mut cell));
+            crashed(&mut cell, |c| format!("event cell trapped: {trap}{}", said(c)));
             return self.ev_crash(i);
         }
         // What it printed is for its next crash's line, not kept for good:
@@ -2415,7 +2423,7 @@ impl<E: Engine> CellLoop<'_, E> {
         cell.host().ws_in = ws_in;
         let req = as_taken(&mut cell.vm, req);
         if let Err(trap) = crate::start(&mut cell.vm, &req, &mut cell.st) {
-            eprintln!("session {name:?} trapped starting an event: {trap}");
+            crashed(&mut cell, |_| format!("session {name:?} trapped starting an event: {trap}"));
             return Err(Reply::new(500, ""));
         }
         s.busy = true;
@@ -2438,7 +2446,7 @@ impl<E: Engine> CellLoop<'_, E> {
         let (reply, ok) = match answer {
             Ok(a) => (Reply::from_cell(a), true),
             Err(trap) => {
-                eprintln!("session {name:?} trapped: {trap}{}", said(&mut cell));
+                crashed(&mut cell, |c| format!("session {name:?} trapped: {trap}{}", said(c)));
                 (Reply::new(500, format!("{{\"error\":{trap:?}}}")), false)
             }
         };
@@ -2570,7 +2578,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 Err(trap) => {
                     // Let it crash: this cell is dropped; the pool makes a fresh one when needed.
-                    eprintln!("cell trapped: {trap}{}", said(&mut cell));
+                    crashed(&mut cell, |c| format!("cell trapped: {trap}{}", said(c)));
                     self.flow_crashed(origin);
                     Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
@@ -2628,7 +2636,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 }
                 Err(trap) => {
-                    eprintln!("object {name:?} trapped: {trap}{}", said(&mut cell));
+                    crashed(&mut cell, |c| format!("object {name:?} trapped: {trap}{}", said(c)));
                     db.rollback();
                     Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }
@@ -3121,7 +3129,7 @@ impl<E: Engine> CellLoop<'_, E> {
         cell.host().out.clear();
         let req = as_taken(&mut cell.vm, req);
         if let Err(trap) = crate::start(&mut cell.vm, &req, &mut cell.st) {
-            eprintln!("cell trapped starting a request: {trap}");
+            crashed(&mut cell, |_| format!("cell trapped starting a request: {trap}"));
             return self.answer(origin, Reply::new(500, ""));
         }
         self.tasks.push_back(Task { origin, cell, obj: None, db: Default::default(), ws_open: None, ws_drop: vec![], pg: vec![], ev: None, more: vec![] });
@@ -3478,7 +3486,7 @@ impl<E: Engine> CellLoop<'_, E> {
         // (A batch's were each made so before they were framed.)
         let (export, req) = if more.is_empty() { ("handle", as_taken(&mut cell.vm, req)) } else { ("handle_batch", req) };
         if let Err(trap) = crate::start_export(&mut cell.vm, export, &req, &mut cell.st) {
-            eprintln!("object {name:?} trapped starting a request: {trap}");
+            crashed(&mut cell, |_| format!("object {name:?} trapped starting a request: {trap}"));
             o.db.lock().unwrap().rollback();
             return Err(Reply::new(500, ""));
         }
@@ -3620,7 +3628,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 },
                 Err(trap) => {
-                    eprintln!("object {name:?} trapped: {trap}{}", said(&mut cell));
+                    crashed(&mut cell, |c| format!("object {name:?} trapped: {trap}{}", said(c)));
                     db.rollback();
                     Reply::new(500, format!("{{\"error\":{trap:?}}}"))
                 }

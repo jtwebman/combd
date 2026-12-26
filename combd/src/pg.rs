@@ -59,11 +59,16 @@ use crate::pgstmt::{self, run, Stmts};
 use crate::pool;
 use crate::work::Work;
 use postgres::error::SqlState;
-use tokio_postgres::{Config, NoTls};
+use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
+use tokio_postgres::{Config, NoTls, Socket};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use serde_json::{json, Value as Json};
 use crate::fleet::Frame;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -472,8 +477,8 @@ pub struct Pools {
 /// thousands of requests in flight, and each may be `fetch::MAX_ASK`.
 type Big = Arc<Mutex<HashMap<String, usize>>>;
 /// From this size a request counts, to at most `MAX_BIG` for an app. (The
-/// small ones are held to by their number alone.)
-const BIG: usize = 1 << 20;
+/// small ones are held to by their number alone: 10,000 for an instance.)
+const BIG: usize = 16 << 10;
 const MAX_BIG: usize = 64 << 20;
 
 /// A big request's bytes, given back when its answer is there, or it's
@@ -1422,25 +1427,169 @@ const DEFER: Duration = Duration::from_millis(2);
 /// libpq's require, which doesn't check). Otherwise plain, as libpq's prefer
 /// falls back to.
 pub fn connect(rt: &tokio::runtime::Runtime, pg: &Config, tls: &Arc<rustls::ClientConfig>) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
+    use tokio_postgres::config::{Host, SslMode, SslNegotiation};
     let (notes, heard) = Notes::new();
-    if matches!(pg.get_ssl_mode(), tokio_postgres::config::SslMode::Require) {
-        let (c, conn) = rt.block_on(pg.connect(tokio_postgres_rustls::MakeRustlsConnect::new((**tls).clone())))?;
-        rt.spawn(async move {
-            let mut conn = conn;
-            while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
-                heard.take(m);
-            }
-        });
-        Ok((c, notes))
-    } else {
+    // (A Unix socket is this machine's own database, and the client takes
+    // nothing of ours in between there.)
+    if pg.get_hosts().iter().any(|h| matches!(h, Host::Unix(_))) {
         let (c, conn) = rt.block_on(pg.connect(NoTls))?;
-        rt.spawn(async move {
-            let mut conn = conn;
-            while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
-                heard.take(m);
+        rt.spawn(heard.all(conn));
+        return Ok((c, notes));
+    }
+    let mut pg = pg.clone();
+    let tls = matches!(pg.get_ssl_mode(), SslMode::Require).then(|| tokio_postgres_rustls::MakeRustlsConnect::new((**tls).clone()));
+    if tls.is_none() {
+        // The client lets nothing but TLS between it and its socket. So it's
+        // told there is some, with no word to the server first: `Wired` then
+        // hands it the socket as it is.
+        pg.ssl_mode(SslMode::Require).ssl_negotiation(SslNegotiation::Direct);
+        if pg.get_hosts().is_empty() {
+            // (It wants a name for that.)
+            for ip in pg.get_hostaddrs().to_vec() {
+                pg.host(ip.to_string());
             }
-        });
-        Ok((c, notes))
+        }
+    }
+    let (c, conn) = rt.block_on(pg.connect(Wires { tls, over: notes.over.clone() }))?;
+    rt.spawn(heard.all(conn));
+    Ok((c, notes))
+}
+
+/// The longest message a server may send: a whole answer, and room to spare.
+/// The client keeps all of one (they go to 2 GB) before anyone here sees any
+/// of it, and the server is whoever a tenant's URL names.
+const MAX_MESSAGE: usize = pgstmt::MAX_ANSWER + (1 << 20);
+
+type Rustls = tokio_postgres_rustls::MakeRustlsConnect;
+type Tls = <Rustls as MakeTlsConnect<Socket>>::Stream;
+
+/// Connects as `tls` says, or plainly, with `Wired` around it.
+struct Wires {
+    tls: Option<Rustls>,
+    over: Arc<AtomicBool>,
+}
+
+struct Wire {
+    tls: Option<<Rustls as MakeTlsConnect<Socket>>::TlsConnect>,
+    over: Arc<AtomicBool>,
+}
+
+/// A server's connection, whose messages are measured as they come: past
+/// `MAX_MESSAGE` it breaks (`over`).
+struct Wired {
+    s: Plain,
+    /// The next message's kind and length, as much of it as is here.
+    head: [u8; 5],
+    have: usize,
+    /// What's still to come of this one.
+    left: usize,
+    over: Arc<AtomicBool>,
+}
+
+enum Plain {
+    Tcp(Socket),
+    Tls(Box<Tls>),
+    #[cfg(test)]
+    None,
+}
+
+type Boxed = Box<dyn std::error::Error + Send + Sync>;
+
+impl MakeTlsConnect<Socket> for Wires {
+    type Stream = Wired;
+    type TlsConnect = Wire;
+    type Error = Boxed;
+    fn make_tls_connect(&mut self, name: &str) -> Result<Wire, Boxed> {
+        let tls = self.tls.as_mut().map(|t| MakeTlsConnect::<Socket>::make_tls_connect(t, name)).transpose()?;
+        Ok(Wire { tls, over: self.over.clone() })
+    }
+}
+
+impl TlsConnect<Socket> for Wire {
+    type Stream = Wired;
+    type Error = Boxed;
+    type Future = Pin<Box<dyn Future<Output = Result<Wired, Boxed>> + Send>>;
+    fn connect(self, s: Socket) -> Self::Future {
+        Box::pin(async move {
+            let s = match self.tls {
+                Some(t) => Plain::Tls(Box::new(t.connect(s).await?)),
+                None => Plain::Tcp(s),
+            };
+            Ok(Wired { s, head: [0; 5], have: 0, left: 0, over: self.over })
+        })
+    }
+}
+
+impl TlsStream for Wired {
+    fn channel_binding(&self) -> ChannelBinding {
+        match &self.s {
+            Plain::Tcp(_) => ChannelBinding::none(),
+            Plain::Tls(t) => t.channel_binding(),
+            #[cfg(test)]
+            Plain::None => unreachable!(),
+        }
+    }
+}
+
+impl Wired {
+    /// `b` came next. False: a message in it is too long.
+    fn fits(&mut self, mut b: &[u8]) -> bool {
+        while !b.is_empty() {
+            let of = if self.left > 0 { self.left } else { 5 - self.have }.min(b.len());
+            if self.left > 0 {
+                self.left -= of;
+            } else {
+                self.head[self.have..][..of].copy_from_slice(&b[..of]);
+                self.have += of;
+                if self.have == 5 {
+                    // (Its length counts itself. One under that is the client's
+                    // to refuse.)
+                    let n = u32::from_be_bytes(self.head[1..].try_into().unwrap()) as usize;
+                    if n > MAX_MESSAGE {
+                        return false;
+                    }
+                    (self.have, self.left) = (0, n.saturating_sub(4));
+                }
+            }
+            b = &b[of..];
+        }
+        true
+    }
+
+    fn inner(self: Pin<&mut Self>) -> Pin<&mut (dyn Both + Send)> {
+        match &mut self.get_mut().s {
+            Plain::Tcp(s) => Pin::new(s),
+            Plain::Tls(s) => Pin::new(&mut **s),
+            #[cfg(test)]
+            Plain::None => unreachable!(),
+        }
+    }
+}
+
+trait Both: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> Both for T {}
+
+impl AsyncRead for Wired {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let was = buf.filled().len();
+        std::task::ready!(self.as_mut().inner().poll_read(cx, buf))?;
+        if self.fits(&buf.filled()[was..]) {
+            return Poll::Ready(Ok(()));
+        }
+        self.over.store(true, Relaxed);
+        Poll::Ready(Err(std::io::Error::other("a message too long")))
+    }
+}
+
+impl AsyncWrite for Wired {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.inner().poll_write(cx, b)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.inner().poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.inner().poll_shutdown(cx)
     }
 }
 
@@ -1481,6 +1630,9 @@ pub struct Notes {
     rx: tokio::sync::mpsc::Receiver<(String, String)>,
     on: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
+    /// The connection broke because the server began a message too long to
+    /// take (`Wired`).
+    over: Arc<AtomicBool>,
 }
 
 struct Heard {
@@ -1493,11 +1645,22 @@ impl Notes {
     fn new() -> (Notes, Heard) {
         let (tx, rx) = tokio::sync::mpsc::channel(MAX_NOTES);
         let (on, dropped) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
-        (Notes { rx, on: on.clone(), dropped: dropped.clone() }, Heard { tx, on, dropped })
+        (Notes { rx, on: on.clone(), dropped: dropped.clone(), over: Arc::default() }, Heard { tx, on, dropped })
     }
 }
 
 impl Heard {
+    /// Run the connection to its end.
+    async fn all<S, T>(self, mut conn: tokio_postgres::Connection<S, T>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        while let Some(Ok(m)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+            self.take(m);
+        }
+    }
+
     fn take(&self, m: tokio_postgres::AsyncMessage) {
         if let tokio_postgres::AsyncMessage::Notification(n) = m {
             if self.on.load(Relaxed) && (n.channel().len() + n.payload().len() > MAX_NOTE || self.tx.try_send((n.channel().into(), n.payload().into())).is_err()) {
@@ -1550,7 +1713,8 @@ impl Target {
                 return true;
             }
             if !full {
-                eprintln!("combd     {what}: can't connect: {why}");
+                // (Some of it is the server's own words.)
+                eprintln!("combd     {what}: can't connect: {}", crate::applog::brief(&why));
             }
             false
         };
@@ -1640,7 +1804,8 @@ impl Link {
             p.rt.block_on(run(&p.client, &mut p.stmts, req, leased))
         };
         p.broken |= p.client.is_closed() || p.stmts.lost;
-        answer
+        // (All the client knows is that the connection closed.)
+        if p.notes.over.load(Relaxed) { pgstmt::refuse(req, pgstmt::TOO_LARGE) } else { answer }
     }
 }
 
@@ -1791,6 +1956,7 @@ pub async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B
 #[cfg(test)]
 mod tls_tests {
     use super::*;
+    use combd_sdk::pg::host;
 
     /// A fleet's pools reach public and private networks, and loopback
     /// only where the operator lists it, never link-local or a metadata
@@ -1887,7 +2053,6 @@ mod tls_tests {
     /// A read's rows are in a cursor, so its connection has nothing to read.
     #[test]
     fn half_a_result_ends_the_connection() {
-        use combd_sdk::pg::host;
         let Ok(url) = std::env::var("COMBD_PG_TEST") else {
             eprintln!("skipping: set COMBD_PG_TEST to a Postgres URL");
             return;
@@ -1919,6 +2084,67 @@ mod tls_tests {
         let endless = "SELECT repeat('x', 1000000) FROM generate_series(1, 1000000)";
         let e = host::told(link.exec(&host::asks(host::RUN, endless, &[]), false, false)).unwrap_err();
         assert!(e.message == "result too large" && link.broken(), "{e}");
+        // One value past the limit leaves the connection as it was, up to
+        // where the client would keep too much of it.
+        for (mb, message, broken) in [(15, "", false), (16, "result too large", false), (18, "result too large", true)] {
+            let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+            let q = format!("INSERT INTO w VALUES (1) RETURNING repeat('x', {mb} << 20)");
+            host::told(link.exec(&host::asks(host::RUN, "CREATE TEMP TABLE w (id int)", &[]), false, true)).unwrap();
+            let e = host::told(link.exec(&host::asks(host::RUN, &q, &[]), false, true)).err().map_or(String::new(), |e| e.message);
+            assert_eq!((&e[..], link.broken()), (message, broken), "{mb} MB");
+        }
+    }
+
+    /// However its bytes come: each message is measured by its own header.
+    #[test]
+    fn a_message_too_long_is_seen_at_its_header() {
+        let msg = |n: usize| [&b"D"[..], &(n as u32 + 4).to_be_bytes(), &vec![0xff; n]].concat();
+        let fine = [msg(0), msg(1), msg(70_000), msg(3)].concat();
+        let long = [&b"D"[..], &(MAX_MESSAGE as u32 + 1).to_be_bytes()].concat();
+        let most = [&b"D"[..], &(MAX_MESSAGE as u32).to_be_bytes()].concat();
+        for step in [1, 2, 5, 7, 4096, 1 << 20] {
+            let new = || Wired { s: Plain::None, head: [0; 5], have: 0, left: 0, over: Arc::default() };
+            let mut w = new();
+            assert!(fine.chunks(step).all(|b| w.fits(b)) && (w.have, w.left) == (0, 0), "{step}");
+            assert!(most.chunks(step).all(|b| w.fits(b)) && w.left == MAX_MESSAGE - 4, "{step}");
+            let (mut w, all) = (new(), [&fine[..], &long].concat());
+            let took = all.chunks(step).take_while(|b| w.fits(b)).count();
+            assert_eq!(took, (all.len() - 1) / step, "{step}: all but the last piece");
+        }
+    }
+
+    /// A server that says a gigabyte is coming, before the login or after:
+    /// the connection breaks at once. And one whose error is a line of ours.
+    #[test]
+    fn a_server_cant_fill_the_memory() {
+        use std::io::{Read, Write};
+        let serve = |login: bool| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("postgres://u:p@{}/x", l.local_addr().unwrap());
+            let sent = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let _ = s.read(&mut [0; 1024]);
+                if login {
+                    s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+                    let _ = s.read(&mut [0; 1024]);
+                }
+                let mut n = 0;
+                let _ = s.write_all(b"T\x40\0\0\0");
+                while n < 1 << 30 && s.write_all(&[0; 65536]).is_ok() {
+                    n += 65536;
+                }
+                n
+            });
+            (target(&PoolCfg::new("main", &url)).unwrap(), sent)
+        };
+        let (to, sent) = serve(true);
+        let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+        let e = host::told(link.exec(&host::asks(host::RUN, "SELECT 1", &[]), false, true)).unwrap_err();
+        assert!(e.message == "result too large" && link.broken(), "{e}");
+        assert!(sent.join().unwrap() < 64 << 20);
+        let (to, sent) = serve(false);
+        assert!(to.open(None, 0).is_err());
+        assert!(sent.join().unwrap() < 64 << 20);
     }
 
     /// Big requests are held to a total for each app, and give their place
@@ -1932,6 +2158,10 @@ mod tls_tests {
         all.pop().unwrap()(vec![]);
         assert!(ask("a/b", 10 << 20).is_ok());
         drop(all);
+        // Just under a megabyte each is no way around it.
+        let held: Vec<Reply> = (0..200).filter_map(|_| ask("a/b", 1_000_000).ok()).collect();
+        assert_eq!(held.len(), MAX_BIG / 1_000_000);
+        drop(held);
         assert!(pools.big.lock().unwrap().is_empty());
     }
 

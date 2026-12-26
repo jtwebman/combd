@@ -114,7 +114,7 @@ line tool.
 | `COPY` | An error. Insert many rows with `UNNEST`, and read many with `fetch`. |
 | `Connection::describe` | An error. The macros don't need it in a cell. |
 | A statement and its values of over 10 MB | An error. Send less at a time. |
-| One row of over 16 MB | An error. |
+| One row of over 16 MB | An error. Past 17 MB, the connection closes too. |
 | TLS features | The app doesn't build. The pool does [TLS](postgres.md#tls). |
 | Other databases, `sqlx::any` | They aren't here. |
 | sqlx 0.9 | Not yet. |

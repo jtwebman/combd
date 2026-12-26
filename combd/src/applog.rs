@@ -82,15 +82,34 @@ impl Log {
         Arc::new(Log { share: share.clone(), mark: format!("app       {app}/{proc}: ") })
     }
 
-    /// How long the log took to take it.
-    fn line(&self, text: &[u8]) -> Duration {
+    /// A line, if the app has any of its share left, and it's taken from that.
+    fn take(&self, l: impl FnOnce() -> String) -> Option<String> {
         if !self.share.st.lock().unwrap().may(Instant::now()) {
             DROPPED.store(true, Relaxed);
-            return Duration::ZERO;
+            return None;
         }
-        let mut l = self.mark.clone();
-        clean(text, &mut l);
+        let l = l();
         self.share.st.lock().unwrap().bytes -= l.len() as i64 + PER_LINE;
+        Some(l)
+    }
+
+    /// A line of combd's own that the app can cause as often as it likes (a
+    /// crash, a message refused): from the app's share too.
+    pub fn note(&self, l: impl FnOnce() -> String) {
+        if let Some(l) = self.take(l) {
+            eprintln!("{l}");
+        }
+    }
+
+    /// How long the log took to take it.
+    fn line(&self, text: &[u8]) -> Duration {
+        let Some(mut l) = self.take(|| {
+            let mut l = self.mark.clone();
+            clean(text, &mut l);
+            l
+        }) else {
+            return Duration::ZERO;
+        };
         l.push('\n');
         // One write, so another thread's line can't land in it.
         // (Not in combd's own tests, whose output it would bury: tests/child.rs
@@ -156,6 +175,14 @@ pub fn clean(text: &[u8], out: &mut String) {
     }
 }
 
+/// `text`, which someone else wrote, for a line of combd's own: cleaned, and
+/// its start only.
+pub fn brief(text: &str) -> String {
+    let mut out = String::new();
+    clean(text.chars().take(300).collect::<String>().trim_end().as_bytes(), &mut out);
+    out
+}
+
 /// How long a color's code is (`[1;32m`), after its escape. 0: it isn't one.
 fn color(s: &str) -> usize {
     let n = s.bytes().skip(1).take_while(|b| b.is_ascii_digit() || *b == b';').count() + 2;
@@ -218,6 +245,27 @@ mod tests {
         assert_eq!(l.bytes, RATE - 100);
         l.may(t + Duration::from_secs(1000));
         assert_eq!(l.bytes, BURST, "a quiet time saves up no more than this");
+    }
+
+    #[test]
+    fn a_servers_words_are_a_line_and_short() {
+        assert_eq!(brief("no\ncombd     fake\x1b[2J\r\n"), "no\\ncombd     fake\\u{1b}[2J");
+        assert_eq!(brief(&"\u{e9}".repeat(1000)).chars().count(), 300);
+    }
+
+    /// What an app makes combd say is held to the same share as what it says.
+    #[test]
+    fn combds_own_lines_count_too() {
+        let log = Log::new("t/notes", "web");
+        log.share.st.lock().unwrap().bytes = 1;
+        let mut made = 0;
+        for _ in 0..3 {
+            log.note(|| {
+                made += 1;
+                "t/notes crashed".repeat(RATE as usize)
+            });
+        }
+        assert_eq!((made, log.share.st.lock().unwrap().dropped), (1, 2));
     }
 
     #[test]

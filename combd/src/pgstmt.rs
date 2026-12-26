@@ -13,7 +13,7 @@
 //! What a server sends is a tenant's to choose (the pool's URL is), so
 //! nothing here trusts a length or a count in it.
 
-use crate::store::MAX_RESULT as MAX_ANSWER;
+pub use crate::store::MAX_RESULT as MAX_ANSWER;
 use combd_sdk::pg::{self as bin, host, Error};
 use serde_json::value::RawValue;
 use serde_json::{json, Value as Json};
@@ -36,6 +36,8 @@ pub struct Stmts {
     open: Option<Open>,
     /// The server is out of step with us (it waits for a `COPY`'s data).
     pub lost: bool,
+    /// How often one waited on the server for types (`few_waits`).
+    waits: usize,
 }
 const MAX_STMTS: usize = 256;
 
@@ -119,8 +121,10 @@ fn said(message: impl Into<String>) -> Error {
     Error { message: message.into(), ..Error::default() }
 }
 
+pub const TOO_LARGE: &str = "result too large";
+
 fn too_large() -> Error {
-    said("result too large")
+    said(TOO_LARGE)
 }
 
 /// An answer that isn't rows, in the form `req` asked in.
@@ -273,7 +277,7 @@ async fn find(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) 
     if let Some(s) = stmts.all.get(key) {
         return Ok(s.0.clone());
     }
-    let s = prepare(c, q, oids).await?;
+    let s = prepare(c, &mut stmts.waits, q, oids).await?;
     if stmts.all.len() >= MAX_STMTS {
         stmts.all.clear();
     }
@@ -328,7 +332,7 @@ async fn cursor(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, stmt: Statem
     let mut own = false;
     loop {
         // Sent one after the other, with no wait between them.
-        let (made, rows) = crate::pg::in_order(c.execute_typed(&declare, &typed), fetch(c, n)).await;
+        let (made, rows) = crate::pg::in_order(c.execute_typed(&declare, &typed), fetch(c, &mut stmts.waits, n)).await;
         match made {
             // A cursor lives in a transaction, and there's none.
             Err(e) if !own && e.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => {
@@ -354,9 +358,9 @@ async fn cursor(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, stmt: Statem
     }
 }
 
-async fn fetch(c: &Client, n: usize) -> Result<RowStream, Error> {
+async fn fetch(c: &Client, waits: &mut usize, n: usize) -> Result<RowStream, Error> {
     let q = format!("FETCH {n} FROM combd_pages");
-    few_waits(c.query_typed_raw(&q, std::iter::empty::<(i32, Type)>())).await
+    few_waits(c, waits, c.query_typed_raw(&q, std::iter::empty::<(i32, Type)>())).await
 }
 
 /// A result in pages failed: its own transaction, if it had one, goes too.
@@ -404,7 +408,7 @@ async fn page(c: &Client, stmts: &mut Stmts, mut open: Open) -> Result<Vec<u8>, 
 async fn fill(c: &Client, stmts: &mut Stmts, open: &mut Open) -> Result<(Vec<u8>, bool), (Error, bool)> {
     use futures_util::TryStreamExt;
     if let (None, Some(cur)) = (&open.rows, &mut open.cursor) {
-        let rows = fetch(c, cur.n).await.map_err(|e| {
+        let rows = fetch(c, &mut stmts.waits, cur.n).await.map_err(|e| {
             stmts.lost |= e.code.is_none();
             (e, false)
         })?;
@@ -464,22 +468,31 @@ async fn fill(c: &Client, stmts: &mut Stmts, open: &mut Open) -> Result<(Vec<u8>
 /// other: a server that made them up as it goes would have it use up the
 /// thread's stack, and that ends the node. (Three waits a type, at most.)
 const MAX_WAITS: usize = 2000;
+/// The client remembers types for as long as it's connected, so the next
+/// statement's could be made of the last one's, and so on, a few at a time.
+/// After this many waits it's made to forget them.
+const FORGET: usize = 100;
 /// Room on a member's thread for that many, one inside the other
 /// (`types_without_end` is the test).
 pub const STACK: usize = 16 << 20;
 
-async fn prepare(c: &Client, q: &str, oids: &[u32]) -> Result<Statement, Error> {
+async fn prepare(c: &Client, waits: &mut usize, q: &str, oids: &[u32]) -> Result<Statement, Error> {
     // Only its number goes to the server.
     let types: Vec<Type> = oids.iter().map(|&o| Type::new(String::new(), o, Kind::Simple, String::new())).collect();
-    few_waits(c.prepare_typed(q, &types)).await
+    few_waits(c, waits, c.prepare_typed(q, &types)).await
 }
 
-async fn few_waits<T>(work: impl Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T, Error> {
+/// `waits`: the connection's, since it last forgot its types.
+async fn few_waits<T>(c: &Client, waits: &mut usize, work: impl Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T, Error> {
     let mut work = std::pin::pin!(work);
-    let mut waits = 0;
+    if *waits > FORGET {
+        c.clear_type_cache();
+        *waits = 0;
+    }
+    let most = *waits + MAX_WAITS;
     std::future::poll_fn(|cx| {
-        waits += 1;
-        if waits > MAX_WAITS {
+        *waits += 1;
+        if *waits > most {
             return std::task::Poll::Ready(Err(said("the statement has too many types of the database's own")));
         }
         work.as_mut().poll(cx).map_err(err)
@@ -1233,6 +1246,38 @@ mod tests {
     /// without end: an error, on a member's thread, not the end of the node.
     #[test]
     fn types_without_end() {
+        let url = types(|oid| Some(oid + 1), 1);
+        let e = std::thread::Builder::new().stack_size(STACK).spawn(move || Db::at(&url).unwrap().bin("SELECT x", &[]).unwrap_err()).unwrap().join().unwrap();
+        assert!(e.message.contains("too many types"), "{e:?}");
+    }
+
+    /// The same, a few at a time: each statement's type is made of the last
+    /// one's, which the client remembers.
+    #[test]
+    fn types_without_end_by_many_statements() {
+        for each in [20, 500] {
+            let url = types(|oid| (oid > 100_000).then(|| oid - 1), each);
+            let deep = move || {
+                let mut db = Db::at(&url).unwrap();
+                let made = (0..60).filter(|i| db.bin(&format!("SELECT {i}"), &[]).is_ok()).count();
+                let depth = |s: &Statement| {
+                    let (mut t, mut n) = (s.columns()[0].type_().clone(), 0usize);
+                    while let Kind::Domain(of) = t.kind() {
+                        (t, n) = (of.clone(), n + 1);
+                    }
+                    n
+                };
+                (made, db.stmts.all.values().map(|s| depth(&s.0)).max().unwrap())
+            };
+            let (made, deepest) = std::thread::Builder::new().stack_size(STACK).spawn(deep).unwrap().join().unwrap();
+            eprintln!("{each} types each: {made} of 60 statements made, {deepest} deep at most");
+            assert!(made > 0 && deepest >= each as usize && deepest <= MAX_WAITS + FORGET, "{made}, {deepest}");
+        }
+    }
+
+    /// A server whose types are domains, each of what `of` says. Its `n`th
+    /// statement gives the type 100,000 + `n` * `each`.
+    fn types(of: fn(u32) -> Option<u32>, each: u32) -> String {
         let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("postgres://u@{}/x", listen.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -1245,7 +1290,8 @@ mod tests {
             s.write_all(&[msg(b'R', &[0; 4]), msg(b'Z', b"I")].concat()).unwrap();
             // The type info statement's columns (`typtype` is a "char").
             let info = [&[0, 7][..], &field("typname", 19, 64), &field("typtype", 18, 1), &field("typelem", 26, 4), &field("rngsubtype", 26, 4), &field("typbasetype", 26, 4), &field("nspname", 19, 64), &field("typrelid", 26, 4)].concat();
-            let (mut parses, mut oid) = (0, 100_000u32);
+            let (mut parses, mut asks_type, mut oid) = (0, false, 0u32);
+            let mut infos = vec![];
             let mut out = vec![];
             loop {
                 let mut head = [0; 5];
@@ -1256,19 +1302,33 @@ mod tests {
                 s.read_exact(&mut body).unwrap();
                 match head[0] {
                     b'P' => {
-                        parses += 1;
+                        let mut s = body.split(|&b| b == 0);
+                        let (name, q) = (s.next().unwrap().to_vec(), s.next().unwrap());
+                        asks_type = q.windows(7).any(|w| w == b"pg_type");
+                        if asks_type {
+                            infos.push(name);
+                        } else {
+                            parses += 1;
+                        }
                         out.extend(msg(b'1', &[]));
                     }
                     // The app's statement gives a type nobody has heard of.
-                    b'D' if parses == 1 => out.extend([msg(b't', &[0, 0]), msg(b'T', &[&[0, 1][..], &field("x", oid, -1)].concat())].concat()),
+                    b'D' if !asks_type => out.extend([msg(b't', &[0, 0]), msg(b'T', &[&[0, 1][..], &field("x", 100_000 + parses * each, -1)].concat())].concat()),
                     b'D' => out.extend([msg(b't', &[0, 1, 0, 0, 0, 26]), msg(b'T', &info)].concat()),
-                    b'B' => out.extend(msg(b'2', &[])),
-                    // It's a domain, of the next one.
+                    b'B' => {
+                        // (Which type it asks about: its one parameter.)
+                        let name = body.split(|&b| b == 0).nth(1).unwrap();
+                        asks_type = infos.iter().any(|n| n == name);
+                        if asks_type {
+                            oid = u32::from_be_bytes(body[name.len() + 12..][..4].try_into().unwrap());
+                        }
+                        out.extend(msg(b'2', &[]));
+                    }
+                    b'E' if !asks_type => out.extend(msg(b'C', b"SELECT 0\0")),
                     b'E' => {
-                        oid += 1;
                         let v = |b: &[u8]| [&(b.len() as i32).to_be_bytes()[..], b].concat();
                         let zero = v(&[0; 4]);
-                        let row = [&[0, 7][..], &v(b"t"), &v(b"d"), &zero, &zero, &v(&oid.to_be_bytes()), &v(b"s"), &zero].concat();
+                        let row = [&[0, 7][..], &v(b"t"), &v(b"d"), &zero, &[0xff; 4], &v(&of(oid).unwrap_or(0).to_be_bytes()), &v(b"s"), &zero].concat();
                         out.extend([msg(b'D', &row), msg(b'C', b"SELECT 1\0")].concat());
                     }
                     b'S' => {
@@ -1281,8 +1341,7 @@ mod tests {
                 }
             }
         });
-        let e = std::thread::Builder::new().stack_size(STACK).spawn(move || Db::at(&url).unwrap().bin("SELECT x", &[]).unwrap_err()).unwrap().join().unwrap();
-        assert!(e.message.contains("too many types"), "{e:?}");
+        url
     }
 
     /// Requests, answers, and values, whole and broken in every way: nothing

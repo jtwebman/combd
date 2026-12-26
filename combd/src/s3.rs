@@ -546,11 +546,21 @@ impl S3 {
             return Err(no(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed before an answer")));
         }
         let yes = |e: std::io::Error| (e, true);
+        // A line of it. The end of the connection isn't a blank one: taken for
+        // that, a listing cut off there was one of a bucket with less in it.
+        let cut = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "closed in the middle of an answer");
+        let next = |r: &mut BufReader<_>, line: &mut String| {
+            line.clear();
+            match r.read_line(line) {
+                Ok(_) if line.ends_with('\n') => Ok(()),
+                Ok(_) => Err(yes(cut())),
+                Err(e) => Err(yes(e)),
+            }
+        };
         let status = line.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| yes(std::io::Error::other(format!("bad status line {line:?}"))))?;
         let (mut etag, mut len, mut chunked, mut keep, mut modified) = (None, None, false, true, None);
         loop {
-            line.clear();
-            r.read_line(&mut line).map_err(yes)?;
+            next(&mut r, &mut line)?;
             let l = line.trim_end();
             if l.is_empty() {
                 break;
@@ -573,16 +583,13 @@ impl S3 {
         if head || status == 204 || status == 304 || (100..200).contains(&status) {
         } else if chunked {
             loop {
-                line.clear();
-                r.read_line(&mut line).map_err(yes)?;
-                let n = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+                next(&mut r, &mut line)?;
+                let size = line.split(';').next().unwrap_or_default().trim();
+                let n = usize::from_str_radix(size, 16).map_err(|_| yes(std::io::Error::other(format!("bad chunk size {size:?}"))))?;
                 if n == 0 {
                     // The trailer, to its blank line.
-                    loop {
-                        line.clear();
-                        if r.read_line(&mut line).map_err(yes)? == 0 || line.trim_end().is_empty() {
-                            break;
-                        }
+                    while !line.trim_end().is_empty() {
+                        next(&mut r, &mut line)?;
                     }
                     break;
                 }
@@ -593,6 +600,9 @@ impl S3 {
         } else if let Some(n) = len {
             body.resize(n, 0);
             r.read_exact(&mut body).map_err(yes)?;
+        } else if status == 200 && req.starts_with("GET ") {
+            // Nothing would tell all of it from the first half.
+            return Err(yes(std::io::Error::other("an answer that doesn't say how long it is")));
         } else {
             // To the end: a TLS server that closes without saying so is the end too.
             keep = false;
@@ -904,6 +914,40 @@ fn http_date(v: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// An answer cut off anywhere is an error: a listing with less in it, or
+    /// an object with nothing in it, would be taken for what's in the bucket.
+    #[test]
+    fn a_cut_answer_is_never_whole() {
+        use std::io::{Read, Write};
+        let list = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key></Contents></ListBucketResult>";
+        let (one, two) = list.split_at(60);
+        let sized = format!("HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: {}\r\n\r\n{list}", list.len());
+        let chunked = format!("HTTP/1.1 200 OK\r\nETag: \"x\"\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{one}\r\n{:x}\r\n{two}\r\n0\r\n\r\n", one.len(), two.len());
+        let unsized_ = format!("HTTP/1.1 200 OK\r\nETag: \"x\"\r\n\r\n{list}");
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = l.local_addr().unwrap().to_string();
+        let say = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let says = say.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = s.read(&mut [0; 4096]);
+                let _ = s.write_all(&says.lock().unwrap());
+            }
+        });
+        let b = super::S3 { host, tls: false, pool: Default::default(), bucket: "b".into(), key: "k".into(), secret: "s".into(), region: "us-east-1".into(), google: false, lent: None };
+        for (whole, all) in [(true, &sized), (true, &chunked), (false, &unsized_), (false, &chunked.replace("\r\n0\r\n", "\r\nzero\r\n"))] {
+            for cut in 0..=all.len() {
+                *say.lock().unwrap() = all.as_bytes()[..cut].to_vec();
+                let whole = whole && cut == all.len();
+                let (l, g) = (b.list(""), b.get("a"));
+                assert_eq!((l.is_ok(), g.is_ok()), (whole, whole), "cut at {cut}: {:?}", &all[..cut]);
+                if whole {
+                    assert_eq!((l.unwrap(), g.unwrap().unwrap().0), (vec!["a".to_string()], list.as_bytes().to_vec()));
+                }
+            }
+        }
+    }
+
     /// The keys leave the environment (a process combd starts doesn't get
     /// them), and the bucket still has them. In a child process: they're
     /// taken once per process.

@@ -2787,7 +2787,7 @@ impl Loop<'_> {
             }
             if let WsOut::Message(m) = &out {
                 if let Err(e) = self.call_from(name, m, None, "") {
-                    eprintln!("send from {name}: {e}");
+                    self.refused(self.app.object_proc(name), &format!("send from {name:?}"), &e);
                 }
                 continue;
             }
@@ -2979,7 +2979,7 @@ impl Loop<'_> {
                     match to {
                         Some(to @ CallTo::Park(_)) => self.down(Down::Back { to, back: Back::Answer(json_err(&e)) }),
                         Some(to) => self.down(Down::Back { to, back: Back::Answer(json_err(&e)) }),
-                        None => eprintln!("send: {e}"),
+                        None => self.refused(Some(from), "send", &e),
                     }
                 }
                 Ok(())
@@ -3296,6 +3296,7 @@ impl Loop<'_> {
     fn sweep_node(&mut self) {
         if self.me == 0 {
             let st = &self.sh.stats;
+            crate::applog::tick();
             self.measure();
             if let Ok(d) = rustix::fs::statvfs(&self.sh.cfg.data) {
                 let (free, size) = (d.f_bavail.saturating_mul(d.f_frsize), d.f_blocks.saturating_mul(d.f_frsize));
@@ -4198,6 +4199,16 @@ impl Loop<'_> {
             self.job_answered(name.to_string(), j.id, 0, &e);
         }
         Ok(())
+    }
+
+    /// A message with nobody to tell that it was refused. (Some of why is the
+    /// app's own words, and it may send as many as it likes.)
+    fn refused(&self, from: Option<usize>, what: &str, why: &str) {
+        let line = || format!("{what}: {}", crate::applog::brief(why));
+        match from.and_then(|p| self.app.procs.get(p)) {
+            Some(p) => crate::applog::Log::new(&self.app.tenants[p.tenant].key(), &p.name).note(line),
+            None => eprintln!("{}", line()),
+        }
     }
 
     /// A call from object `name` (`start_call`), if its app is still here.

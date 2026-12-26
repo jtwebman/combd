@@ -1249,6 +1249,8 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
     let mut r = Reader::new(ask.method == "HEAD");
     let (mut answer, mut part) = (None, [0u8; 16 << 10]);
     let (mut closed, mut ours) = (false, false);
+    // How it closed, if not cleanly.
+    let mut lost = None;
     // The answer began before the request was all out: such a server may
     // take the rest of it or not, so nobody knows where the next begins.
     let mut early = false;
@@ -1322,6 +1324,9 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) if e.kind() == ErrorKind::Interrupted => moved = true,
+                // (What came before it, and there was no room for yet, may be
+                // all of the answer.)
+                Err(e) if answer.is_some() && !r.buf.is_empty() => (closed, lost, moved) = (true, Some(e), true),
                 Err(e) => return Err(stuck.map_or_else(|| fail("its answer", &e), |e| fail("sending", &e))),
             }
         }
@@ -1372,6 +1377,9 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
         }
         // (With no room left, some may wait in `buf` still.)
         if closed && (answer.is_none() || r.buf.is_empty()) {
+            if let (Some(e), false) = (&lost, r.done()) {
+                return Err(stuck.as_ref().map_or_else(|| fail("its answer", e), |e| fail("sending", e)));
+            }
             r.eof().map_err(|b| stuck.as_ref().map_or_else(|| said(b), |e| fail("sending", e)))?;
         }
         if r.done() {

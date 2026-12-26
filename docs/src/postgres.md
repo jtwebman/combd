@@ -142,7 +142,8 @@ for r in 0..rows.len() {
 - The error is a `pg::Error`, with `code`, `message`, `detail`, `hint`,
   `constraint`, `table`, and `column`.
 
-An answer holds 16 MB at most. To read more, use a session's `pages`, which
+An answer holds 16 MB at most. One row of over 17 MB also closes the
+connection, and a session on it ends. To read more, use a session's `pages`, which
 gives about 1 MB at a time and has no limit:
 
 ```rust
@@ -171,7 +172,7 @@ count. If the session closes before the last of those, its connection closes
 too.
 
 A statement and its values are 10 MB at most. An app can have 64 MB of
-requests over 1 MB on their way from one node, and one more gives an error.
+requests over 16 KB on their way from one node, and one more gives an error.
 
 This needs combd 0.2.1 on every node. On an older one the call gives an error
 that says so, and the statement doesn't run.

@@ -69,7 +69,7 @@
   session has `pages`, for a result of any size, and `script`, for many
   statements at once.
 - A statement with its values, and a request to Redis, may be 10 MB. It was
-  1 MB. An app can have 64 MB of requests over 1 MB on their way from one
+  1 MB. An app can have 64 MB of requests over 16 KB on their way from one
   node. On a node from before, a larger one ends the instance, so update
   every node first.
 - `combd dev` runs a module with `engine = "compiled"` interpreted, and says so.
@@ -101,6 +101,18 @@
 - Changed: `json` and `jsonb` come as Postgres writes them, with their spaces
   and their keys in order. A number in one that's too big for 64 bits stays
   whole. It was rounded.
+- Fixed: when the bucket's server closed a connection in the middle of an
+  answer, combd could take what came as all of it. A node that took over an
+  object at that moment could start it from an older state, or from none, and
+  lose writes. It took a server that closes cleanly over plain HTTP. Any answer
+  that's cut off, or that doesn't say how long it is, is an error now.
+- Fixed: a hostile Postgres server that an app's pool names could end the node.
+  It could say that a message of 2 GB was coming, and the node kept all of it.
+  Or it could make up types without end, over many statements, and use up a
+  stack. A message is 17 MB at most now, and types are forgotten in time.
+- Fixed: text from an app or a database server could pass for combd's own lines
+  in the log, when a message was refused or a pool couldn't connect. What an app
+  makes combd log, crashes too, counts against that app's share of the log.
 - Fixed: in a fleet, a request to a pool could fail after `wait_ms` with "no
   database connection free in time" though one was free. It could be the first
   request to the pool, or two nodes' first at the same moment. And after the

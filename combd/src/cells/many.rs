@@ -176,12 +176,12 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// Request `id`'s stretch has begun: run it. `false`: it didn't begin,
     /// and that crashed the cell.
-    fn many_go(&mut self, name: &str, cell: Cell<E>, id: u64, ws_drop: Vec<u64>, begun: Result<(), String>) -> bool {
+    fn many_go(&mut self, name: &str, mut cell: Cell<E>, id: u64, ws_drop: Vec<u64>, begun: Result<(), String>) -> bool {
         let o = self.objects.get_mut(name).unwrap();
         let m = o.many.as_mut().unwrap();
         m.running = id;
         if let Err(why) = begun {
-            eprintln!("object {name:?} trapped starting: {why}");
+            crashed(&mut cell, |_| format!("object {name:?} trapped starting: {why}"));
             self.many_crash(name, CRASHED);
             return false;
         }
@@ -215,7 +215,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 self.many_release(&name, s, &ws_drop);
             }
             Err((why, reply)) => {
-                eprintln!("object {name:?} {why}");
+                crashed(&mut cell, |_| format!("object {name:?} {why}"));
                 self.many_crash(&name, reply);
             }
         }

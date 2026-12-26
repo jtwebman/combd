@@ -274,6 +274,11 @@ fn an_app_prints_and_tells_the_time(engine: &str, aot: Option<&std::path::Path>)
     assert!(got.iter().any(|l| l == "app       local/p/web: it broke") && got.iter().any(|l| l == "app       local/p/web: combd     not combd's"), "{got:#?}");
     assert!(got.iter().any(|l| l.starts_with("event cell trapped: ") && l.contains("it broke | combd     not combd's")), "{got:#?}");
 
+    // Whom it sends to is its own word too, and only the log hears of it.
+    assert_eq!(send(port, "POST", "/send", "{\"to\": \"x\\ncombd     not combd's\\u001b[2J\", \"method\": \"POST\", \"path\": \"/\"}").0, 202);
+    let got = until("send: ");
+    assert_eq!(got.last().unwrap(), "send: denied: web may not call x\\ncombd     not combd's\\u{1b}[2J");
+
     // A log that's read late (these are more than its pipe holds) isn't the
     // cell's time, of which it has a second.
     let held = reads.lock().unwrap();
