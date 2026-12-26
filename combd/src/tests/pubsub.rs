@@ -64,6 +64,12 @@ pub struct Google {
     st: Mutex<St>,
 }
 
+/// When one was: a millisecond after the one before.
+fn published(id: &str) -> String {
+    let ms: u32 = id[1..].parse().unwrap();
+    format!("2026-12-26T10:00:{:02}.{:03}Z", ms / 1000, ms % 1000)
+}
+
 /// A service account's key, and what checks what it signs.
 pub fn key() -> (String, Vec<u8>) {
     let pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
@@ -288,7 +294,7 @@ impl St {
             let ack = format!("ack-{}", self.ids);
             let good = if self.refuses.take_if(|i| format!("m{}", *i + 1) == m.id).is_some() { "another's".into() } else { ack.clone() };
             m.out = Some((good, now + deadline));
-            let mut msg = json!({ "messageId": m.id, "publishTime": "2026-12-26T10:00:00.5Z" });
+            let mut msg = json!({ "messageId": m.id, "publishTime": published(&m.id) });
             if !m.data.is_empty() {
                 msg["data"] = m.data.as_str().into();
             }
@@ -402,8 +408,8 @@ fn a_message_is_acknowledged_once_its_done() {
     let r = reads(&g, 10);
     let (one, two) = (r.next(), r.next());
     // Google doesn't count tries here, so nobody makes a number up.
-    assert_eq!(one.1, json!({ "source": "s", "id": a, "message": "one", "attributes": {}, "published": "2026-12-26T10:00:00.5Z" }));
-    assert_eq!(two.1, json!({ "source": "s", "id": b, "message": "caf\u{e9}", "attributes": { "to": "eu" }, "published": "2026-12-26T10:00:00.5Z" }));
+    assert_eq!(one.1, json!({ "source": "s", "id": a, "message": "one", "attributes": {}, "published": published("m1") }));
+    assert_eq!(two.1, json!({ "source": "s", "id": b, "message": "caf\u{e9}", "attributes": { "to": "eu" }, "published": published("m2") }));
     // At work, it's not done.
     std::thread::sleep(Duration::from_millis(600));
     assert!(g.done().is_empty() && g.asked("acknowledge").is_empty());
@@ -617,6 +623,27 @@ fn a_batch_from_further_back_goes_first() {
         assert!(r.f.st().bytes == 0 && g.st().all.iter().all(|m| m.tries == 2));
         r.leave();
     }
+}
+
+/// Without order, Google gives more of a key while some of it waits here:
+/// that keeps its place, and isn't left to come again.
+#[test]
+fn a_key_in_a_subscription_without_order() {
+    let g = Google::new();
+    let r = reads(&g, 10);
+    let out = |n: usize| eventually("they're here", || g.st().all.iter().filter(|m| m.out.is_some()).count() == n);
+    (1..=3).for_each(|n| drop(g.publish(n.to_string().as_bytes(), json!({}), "k")));
+    let (one, m) = r.next();
+    assert_eq!(m["message"], "1");
+    out(3);
+    (4..=5).for_each(|n| drop(g.publish(n.to_string().as_bytes(), json!({}), "k")));
+    out(5);
+    std::thread::sleep(Duration::from_millis(300));
+    r.answer(one, true);
+    assert_eq!(r.does(4), ["2", "3", "4", "5"]);
+    eventually("all are done", || g.done().len() == 5);
+    assert!(g.st().all.iter().all(|m| m.tries == 1) && r.f.st().bytes == 0);
+    r.leave();
 }
 
 /// The same, with the second done and Google still to hear of it.
@@ -953,7 +980,7 @@ fn big_ones() {
     g.publish(&vec![b'x'; 9 << 20], json!({ "at": "gs://b/o" }), "k");
     let r = reads(&g, 5);
     let (token, m) = r.next();
-    assert_eq!(m, json!({ "source": "s", "id": "m1", "too_big": true, "attributes": { "at": "gs://b/o" }, "ordering_key": "k", "published": "2026-12-26T10:00:00.5Z" }));
+    assert_eq!(m, json!({ "source": "s", "id": "m1", "too_big": true, "attributes": { "at": "gs://b/o" }, "ordering_key": "k", "published": published("m1") }));
     r.answer(token, true);
     eventually("it's done", || g.done().len() == 1);
     g.st().odd.push_back(("pull", 200, "x".repeat(MAX_ANSWER + (1 << 20))));

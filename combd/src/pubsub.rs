@@ -268,6 +268,8 @@ struct Mark {
     /// What it's acknowledged by: the last time it came.
     ack: String,
     key: Option<String>,
+    /// When Google got it, with no `Z`: as text, an earlier one is less.
+    published: String,
 }
 
 struct Google<'a> {
@@ -499,11 +501,12 @@ impl Google<'_> {
             .into_iter()
             .filter_map(|m| {
                 let key = m.message.ordering_key.clone().filter(|k| !k.is_empty());
-                let (id, mark) = (m.message.message_id.clone(), Mark { ack: m.ack_id.clone(), key });
+                let (id, mark) = (m.message.message_id.clone(), Mark { ack: m.ack_id.clone(), key, published: m.message.publish_time.trim_end_matches('Z').into() });
                 // The first of these that isn't too big.
                 Some((id, mark, m.bodies().into_iter().find_map(|b| self.feed.cfg.call(b))?))
             })
             .collect();
+        let ids: BTreeSet<String> = all.iter().map(|a| a.0.clone()).collect();
         let feed = self.feed;
         // No call begins or ends until all of them are in. What ended while
         // Google was asked counts too.
@@ -513,13 +516,24 @@ impl Google<'_> {
         // The keys so far, those with one to be done, and those with one
         // that's ours no more.
         let (mut seen, mut again, mut broken) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut behind = vec![];
         for (id, mark, call) in all {
             let ours = !gone.contains(&mark.ack);
             if let Some(k) = &mark.key {
                 if seen.insert(k.clone()) {
-                    for id in st.unwait("", Some(k)) {
-                        self.marks.remove(&id);
-                    }
+                    // Of what waits here, these take their own place, and
+                    // what's older keeps it. (A subscription without order
+                    // gives more of a key while some of it still waits.)
+                    let marks = &self.marks;
+                    let new = |e: &String| ids.contains(e) || marks.get(e).is_none_or(|m| m.published >= mark.published);
+                    let moved = st.pull(|i| i.key.as_ref() == Some(k) && i.entry.as_ref().is_some_and(new));
+                    behind.extend(moved.into_iter().filter(|i| i.entry.as_ref().is_some_and(|e| {
+                        let again = ids.contains(e);
+                        if again {
+                            self.marks.remove(e);
+                        }
+                        !again
+                    })));
                 }
                 // It comes again, and with it those behind it.
                 if !ours {
@@ -550,6 +564,14 @@ impl Google<'_> {
             if self.marks.insert(id.clone(), mark).is_none() {
                 st.bytes += call.len();
                 st.waiting.push_back(Item { entry: Some(id), key, call });
+            }
+        }
+        for i in behind {
+            if i.key.as_ref().is_some_and(|k| broken.contains(k)) {
+                i.entry.iter().for_each(|id| drop(self.marks.remove(id)));
+            } else {
+                st.bytes += i.call.len();
+                st.waiting.push_back(i);
             }
         }
         feed.tell(st);

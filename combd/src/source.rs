@@ -455,18 +455,15 @@ impl Drop for Reader {
 impl St {
     /// `id` waits no more, nor does what has this key: which those were.
     fn unwait(&mut self, id: &str, key: Option<&str>) -> Vec<String> {
-        let mut gone = vec![];
-        let mut bytes = 0;
-        self.waiting.retain_mut(|i| {
-            let goes = i.entry.as_deref() == Some(id) || key.is_some() && i.key.as_deref() == key;
-            if goes {
-                bytes += i.call.len();
-                gone.extend(i.entry.take());
-            }
-            !goes
-        });
-        self.bytes -= bytes;
-        gone
+        self.pull(|i| i.entry.as_deref() == Some(id) || key.is_some() && i.key.as_deref() == key).into_iter().filter_map(|i| i.entry).collect()
+    }
+
+    /// Take these out of those that wait.
+    fn pull(&mut self, goes: impl Fn(&Item) -> bool) -> Vec<Item> {
+        let (out, stay): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.waiting).into_iter().partition(|i| goes(i));
+        self.waiting = stay.into();
+        self.bytes -= out.iter().map(|i| i.call.len()).sum::<usize>();
+        out
     }
 }
 
