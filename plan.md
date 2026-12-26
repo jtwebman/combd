@@ -2597,6 +2597,233 @@ none, another one, and a certificate for another name are refused. Redis
 counted no `AUTH` from those. A Redis that wants the client's certificate can't
 be used yet.
 
+## A fleet's bucket on Google Cloud Storage (0.2.1, piece 7; designed 2026-12-26)
+
+A fleet should run on Google's buckets as it does on S3 and R2, with the same
+promise: a conditional write is never taken when it shouldn't be.
+
+**What Google documents**, and what it means here:
+
+| | Google's page | So |
+|---|---|---|
+| `If-Match` and `If-None-Match` | "requests that retrieve data" only ([preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions), [headers](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers)) | We never send them on a write there. What a write does with them isn't said. |
+| A condition on a write | `x-goog-if-generation-match: <generation>`, or `0` for "nothing is there". 412 if it doesn't hold. Not in multipart uploads, which we don't use. | Both our conditions map to it. |
+| Generation | A positive 64-bit number, new with each write of an object, in the `x-goog-generation` header of an answer ([headers](https://docs.cloud.google.com/storage/docs/xml-api/reference-headers)) | It's our tag. The ETag isn't: it can be the same for the same bytes. |
+| Signature | HMAC keys work with `AWS4-HMAC-SHA256` and `x-amz-*` headers, or `GOOG4-HMAC-SHA256` and `x-goog-*` ([signatures](https://docs.cloud.google.com/storage/docs/authentication/signatures), [from S3](https://docs.cloud.google.com/storage/docs/aws-simple-migration)) | The condition is an `x-goog-*` header, so we sign in the second form. It's SigV4 with other names. |
+| Writes to one object | About one a second. Above it, 429 ([quotas](https://docs.cloud.google.com/storage/quotas)) | We hit it: a claim and its seal, and the start test. |
+| What to send again | 408, 429, and 5xx, with growing waits. A write with a generation is safe to send again ([retries](https://docs.cloud.google.com/storage/docs/retry-strategy), [errors](https://docs.cloud.google.com/storage/docs/xml-api/reference-status)) | Safe means it isn't done twice. It doesn't say who won. See below. |
+| Reads and lists | See every finished write at once ([consistency](https://docs.cloud.google.com/storage/docs/consistency)). A public object may be cached for an hour. | As we need. The bucket must not be public. |
+| Deleted and overwritten objects | Kept 7 days by default, and billed ([soft delete](https://docs.cloud.google.com/storage/docs/soft-delete)) | The owner turns it off. The docs say so. |
+
+**Conditions and tags.** `Cond` stays as it is, and only `s3.rs` knows:
+
+| `Cond` | S3, R2 | Google |
+|---|---|---|
+| `Any` | nothing | nothing |
+| `IfAbsent` | `If-None-Match: *` | `x-goog-if-generation-match: 0` |
+| `IfMatch(tag)` | `If-Match: <etag>` | `x-goog-if-generation-match: <tag>` |
+
+A tag is kept as text in memory only: in the ownership core (`own.rs`), the
+catalog's snapshot (`catalog.rs`), and a build's claim (`builds.rs`). It isn't
+in an object's record, the catalog's copy on disk, the peers' stores, or a
+frame between nodes. **So no format changes, on disk or between nodes.** A tag
+that isn't a number above 0 is an error before anything is sent, since `0`
+would ask for "nothing is there". An answer to a read or a write that has no
+generation is an error too.
+
+It's Google's by its host's name (`*.googleapis.com`). A wrong guess isn't
+unsafe. A Google bucket spoken to as S3, or the other way round, fails the
+start test.
+
+**A 429 or a 503.** On Google only, `send` tries again up to 3 times, after
+about 1, 2, and 4 seconds, each give or take half. A 412 after such a try is
+an error and not a "no": our own first try may be what's there. Every caller
+treats an error on a conditional write as "it may have landed", as today:
+
+| Path | After the tries, or with no answer | A 412 after a try |
+|---|---|---|
+| Claim an object | Reads the record back. Ours if it names us and this epoch, or else it's given up. | The same |
+| Seal it (a move, a stop) | What waited is routed again, from the record. If it isn't sealed, the next owner waits a lease, as for a node that died. | The same |
+| Upload | With peers, sent again on a tick, where "already there" means it landed: only this epoch's owner writes its keys. With none, the object is given up, and nothing was acknowledged. | The same |
+| A new owner's manifest, and a peer's tail | The claim is given up. An epoch nobody serves. | The same |
+| An object's image | Not written, and a later one is | The same |
+| A read or a list | An error. The claim is given up, or the catalog asks again. | |
+| The catalog's log | Reads the slot back. Ours by the entry's id, or else it tries the next slot. | The same |
+| The catalog's snapshot | Left for the next time | The same |
+| A build's job | The deploy asks again | The same |
+| A build's claim | Not ours. If it was, it goes stale after 15 minutes, and a builder takes the job then. | The same |
+
+The rest (408, 500, 504, a dead connection) isn't sent again by `send`, as on
+S3. The callers do what the table says.
+
+**The start test** is as strict, and slower on Google. Writers that are
+slowed down go on until they have an answer, so a bucket never passes because
+it sent the others away. If one of the 16 has none after a minute, the test
+fails. It reads back whose write is there. The winner is the one that was told
+so, or, if none was, the one whose write it is and whose answer couldn't be
+told. A writer that was refused at once, and whose write is there all the
+same, fails the bucket. The note in `data/bucket-ok` says `google`, so a bucket
+that passed as S3 is tested again.
+
+**combd doesn't make the bucket** on Google. The names are shared by everyone,
+its place can't be changed later, and it would keep what's deleted for a week.
+
+**What can go wrong, each with a test** (`gcs_test.rs`, on a small server that
+does what the pages above say, unless it says otherwise):
+- A bucket ignores conditions, or its compare and its write aren't one step,
+  or it doesn't say the generation: refused, also when it slows writers down.
+- Google is spoken to as S3, whose conditions it may ignore: refused.
+- A write is sent again after a 429, a 503, or no answer, and "someone else
+  won" turns into "I won", or the other way round. Every pair of what came
+  first and who had it, for both conditions.
+- A write with a condition is sent twice on a kept connection that died. The
+  same test, with no answer.
+- The tag is empty, `0`, or an ETag: never sent.
+- The same bytes are written twice, and the old tag still matches.
+- The signature is wrong for a key with spaces or other letters, or for a
+  query. The server works it out from what came.
+- A listing stops at a page, and an object loses part of its history. A
+  listing that says there's more, but not from where, is an error (on every
+  bucket).
+- The catalog loses a change, or has one twice, with two nodes writing and
+  answers lost.
+- A fleet doesn't work at one write a second for each object. The whole test
+  suite runs on that server (`serve_google`).
+
+**Known, and the same as on S3.** A delete that got no answer may still arrive
+later. If the same key was written again in between, it's gone. The keys that
+can come back are a build's claim (then two builders do one job) and an alarm's
+key at the same time (then the alarm waits until its object is next used).
+Google could close it with a generation on the delete, but we don't keep one
+for those.
+
+### Credentials from the host (design only, not built)
+
+An HMAC key is a secret that lasts until someone deletes it. On Google's
+machines the node can ask the metadata server for a token that lasts an hour,
+and the XML API takes it as `Authorization: Bearer`
+([signatures](https://docs.cloud.google.com/storage/docs/authentication/signatures),
+[tokens](https://docs.cloud.google.com/compute/docs/access/authenticate-workloads)).
+
+- **Turned on by name**, never by default: `COMBD_S3_KEY=host`, with no
+  secret. A forgotten key is then still an error, and not another identity.
+- **The node asks**, in the process that has the bucket's keys today, which
+  runs no app code. One fixed URL,
+  `http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token`,
+  with `Metadata-Flavor: Google`, by a small client of its own. It follows no
+  redirect, and nothing an app sends is in it. The answer must have the same
+  header.
+- **The token is kept in memory** and asked for again when under 5 minutes are
+  left. Google's servers hand out the same one until about 4
+  ([lifetime](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/workload-identity)).
+- The conditions, tags, and tries are as above. Only the `Authorization` line
+  is another.
+
+**How an app is kept from the metadata server.** Whoever reaches it has the
+node's rights on the bucket, which is every app's data. Today:
+- `fetch` refuses it. It opens only public addresses, and checks the address
+  that it connects to, after DNS and on each redirect. That holds for
+  `169.254.169.254` and for Google's IPv6 one, `fd20:ce::254`.
+- Two people can open a private network: the app names it and the node's owner
+  lists it (`COMBD_FETCH_ALLOW`). A list such as `169.254.0.0/16` or `fc00::/7`
+  would open the metadata server. **To add with this piece:** the metadata
+  addresses are refused whatever a list says.
+- Pools refuse `169.254.169.254`, AWS's IPv6 address, and Alibaba's, **but not
+  `fd20:ce::254`**, which passes for a private network. A pool speaks Postgres
+  or Redis there and not HTTP, so it can't get a token, but it should be
+  refused. One line and a test in `pg.rs`, whether or not this piece is built.
+- Native processes (planned next) have sockets of their own, so no check of
+  ours is in their way. They must have no route to that address, from a network
+  namespace or a firewall rule. Until that's there, a node with credentials
+  from the host must refuse to run them.
+- A sidecar in the same Kubernetes pod has the pod's identity. The docs must
+  say it.
+
+**What can go wrong, each with a test to write:**
+- An app gets a token through `fetch`, a redirect, a name that resolves there,
+  the address dressed as IPv6, a pool, or a list that's too wide.
+- Something else answers at that address, on a machine that isn't Google's.
+  Without the header, it's refused.
+- The metadata server is slow or down. The old token works until its end. Past
+  that, every call is lost, as with a bucket out of reach.
+- The token ends in the middle of a call. A 401 is answered by one new token
+  and one more try. A conditional write that got a 401 wasn't done, but it's
+  still treated as "may have landed".
+- The clock is wrong. The life of a token is counted from when it came, by the
+  steady clock.
+- The token ends up in a log, an error, or the environment of a child.
+- The machine's account can do much more than read one bucket. The default one
+  often can. The docs ask for an account of its own, with
+  `roles/storage.objectUser` on this bucket only.
+
+**To ask JT:** Is it only Google, or AWS's instance roles too (another
+protocol, with a session token in the signature)? Is a node with credentials
+from the host allowed to run native processes at all? Is it machines only, or
+GKE too?
+
+### Google Pub/Sub as a source (design only, not built)
+
+It fits the contract of a stream ([sources](docs/src/sources.md)): one reader
+in the fleet, a `SOURCE` request for each message, and an acknowledgment only
+after a 2xx.
+
+```toml
+[durable.orders]
+module = "combd:source"
+subscription = "projects/acme/subscriptions/orders"
+key = "$GOOGLE_KEY"              # a service account's key, or "host"
+consumer = "worker"
+```
+
+- **Pull, over REST**: [`pull`](https://docs.cloud.google.com/pubsub/docs/reference/rest/v1/projects.subscriptions/pull),
+  `acknowledge`, and [`modifyAckDeadline`](https://docs.cloud.google.com/pubsub/docs/reference/rest/v1/projects.subscriptions/modifyAckDeadline).
+  It's HTTP and JSON, so it needs no gRPC and no new crate. `pull` waits on
+  Google's side while there's nothing. Google recommends its streaming pull,
+  which is gRPC, for the most messages at the lowest delay. One pull at a time
+  may be slower, and we'd measure it.
+- **Not push.** An app can take [push](https://docs.cloud.google.com/pubsub/docs/push)
+  today, with a public route that checks Google's token. It needs no work in
+  combd, but anyone can call the route, and each app must check the token
+  right. The docs could have an example.
+- **It has no pool**, since there's no connection to share. The rest of
+  `source.rs` (the one reader, the limits, the calls) is used as it is, and a
+  third kind of reader goes beside Redis's and Postgres's.
+- **The key is the app's own**, a sealed secret. The node signs a request for a
+  token with it (RS256, which aws-lc-rs has). With `"host"`, the app reads with
+  the node's identity, so the node's owner must allow that for each app and
+  subscription.
+
+**What can go wrong, each with a test to write:**
+- A message is acknowledged before the consumer is done. Only after a 2xx.
+- The consumer takes longer than the deadline (10 seconds by default, at most
+  10 minutes), and the message comes again while the first is at work. The
+  source moves the deadline to its call's limit before it calls, and again
+  while it waits. Google doesn't promise to hold to it, so a consumer must be
+  ready for a message twice. The docs say that for streams today.
+- The node dies, or the source moves. What it held comes again after the
+  deadline. A node that lost the source stops within a lease, and what it still
+  acknowledges was done, so that's no harm.
+- An acknowledgment is lost, and the message comes again. The consumer sees the
+  same `id`.
+- A message that always fails comes forever. Google counts tries only if the
+  subscription has a [dead-letter topic](https://docs.cloud.google.com/pubsub/docs/handling-failures).
+  Without one we don't know `attempts`.
+- Order. With an [ordering key](https://docs.cloud.google.com/pubsub/docs/ordering),
+  a message that comes again brings those after it. Calls at once would mix
+  them, so messages of one key go one at a time.
+- An empty answer is taken for "nothing left". Google says it isn't.
+- More is pulled than the consumer can take, and deadlines pass while messages
+  wait. It pulls only what it has free calls for.
+- An app names a subscription of another project with the node's identity.
+  Refused, unless the owner listed it for that app.
+- A bad key or a missing right looks like a quiet topic. It's an error in the
+  app's log, and in the stats.
+
+**To ask JT:** Which project, topic, and subscription for tests? Is a key as an
+app's secret enough for the first version, with `"host"` later? Should
+`attempts` be left out, or 1, where Google doesn't count? Are messages in the
+order of their key needed in the first version?
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,
