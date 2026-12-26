@@ -1746,6 +1746,31 @@ mod tls_tests {
         assert!(e.to_string().to_lowercase().contains("tls"), "{e}");
     }
 
+    /// A session given back in the middle of a result: its connection closes,
+    /// and isn't kept busy with rows nobody reads. (`COPY` closes it too.)
+    #[test]
+    fn half_a_result_ends_the_connection() {
+        use combd_sdk::pg::host;
+        let Ok(url) = std::env::var("COMBD_PG_TEST") else {
+            eprintln!("skipping: set COMBD_PG_TEST to a Postgres URL");
+            return;
+        };
+        let to = target(&PoolCfg::new("main", &url)).unwrap();
+        let rows = "SELECT repeat('x', 100000) FROM generate_series(1, 20)";
+        for (kind, q, more, broken) in [(host::PAGES, rows, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
+            let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+            let r = host::told(link.exec(&host::asks(kind, q, &[]), false, true));
+            assert_eq!((r.is_ok_and(|r| r.more), link.broken()), (more, broken), "{q}");
+        }
+        // Read to its end, it's kept.
+        let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+        let mut r = host::told(link.exec(&host::asks(host::PAGES, rows, &[]), false, true)).unwrap();
+        while r.more {
+            r = host::told(link.exec(&host::asks(host::NEXT, "", &[]), false, true)).unwrap();
+        }
+        assert!(!link.broken() && link.reset());
+    }
+
     /// A pool's `ca` alone vouches for its server: over TLS, whatever its URL
     /// says, and only for the pool that has it.
     #[test]
