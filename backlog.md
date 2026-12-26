@@ -47,7 +47,7 @@ its own.
 
 1. **Bytes and streams inside combd.** Done on the branch `0.2` (CHANGELOG.md). Left for later: an event module (`cell_async!`) can't stream yet.
 2. **Outbound HTTP.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: bodies as streams (10 MB each way now), connections kept open between requests, a `$VAR` in the `fetch` list, counts in `/_combd/stats`, and stopping a request its cell no longer waits for (it runs until its time is up).
-3. **Redis pool.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/redis.md`). Subscribing is its own piece (8). Left for later: Redis Cluster, a private CA, and a session from a handler that isn't async.
+3. **Redis pool.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/redis.md`). Subscribing is its own piece (8). Left for later: Redis Cluster, and a session from a handler that isn't async.
 4. **Full HTTP at the edge.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/processes.md`). Left for later: several ranges in one answer, and trusting a proxy's `x-forwarded-for` by its address.
 5. **Post-quantum TLS.** Done and measured on the branch `0.2` (CHANGELOG.md, `docs/src/fleet.md`, `combd/RESULTS.md`). Left for later: insisting on it for the bucket, Postgres, and Redis.
 6. **CPU trial.** Done (`combd/RESULTS.md`): AAC, FLAC, and image resizing in the compiled tier against native.
@@ -74,7 +74,7 @@ its own.
    - **Later, not 0.2:** Google Pub/Sub (fits as is); RabbitMQ, Kafka, NATS, and MQTT, which need raw TCP from a cell and their own security design. Check the contract on paper against RabbitMQ now.
    - Caps on subscribers, message size, calls in flight, and stored backlog; at a cap, the source stops pulling. The simulator covers moves, crashes, and duplicates.
 9. **WebSockets in the SDK**, with broadcast, and a small chat channel example that uses 8. Done on the branch `0.2` (`examples/channels`).
-10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, telling a sidecar which app asks, and a private CA. What 2 left for later goes for these too.
+10. **Sidecars.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/fetch.md`). Left for later, when something needs it: Unix sockets (std can't connect to one with a time limit, so a stuck one could hold a thread for good), a cap per sidecar, and telling a sidecar which app asks. What 2 left for later goes for these too.
 11. **Environments.** Done on the branch `0.2` (CHANGELOG.md, `docs/src/apps.md`). Left for later: a scope for every environment of one app (`acme/shop@*`), environments with `serve-apps`, and a list of an app's environments from the admin API.
 
 ## 0.2.1: hosting a large Rust backend
@@ -82,8 +82,8 @@ its own.
 In order. Each piece says what can go wrong first, then has tests, docs, an example, and a security review. Speed is measured before and after where it touches a hot path.
 
 0. **A test app, native first**: plain axum and sqlx, with its tests, so the count of changed lines is honest. `combd build` and `combd new` move to `wasm32-wasip1`, where Rust's clocks work. What an app prints goes to combd's log, always, with a limit for each app and a count of the lines dropped.
-1. **Postgres in binary, both ways**: the pool passes Postgres's own bytes through and the app's library reads them. JSON stays for `pg::query` and other languages and learns the same types, NaN and infinity too. Errors carry everything Postgres says (constraint, table, column, detail).
-2. **Private CAs** for pools, fetch, and sidecars, each for its own connection only. No way to skip the check.
+1. **Postgres in binary, both ways**. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/postgres.md`). The pool passes Postgres's own bytes through and the app's library reads them. JSON stays for `pg::query` and other languages and learns the same types, NaN and infinity too. Errors carry everything Postgres says (constraint, table, column, detail).
+2. **Private CAs** for pools, fetch, and sidecars, each for its own connection only. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: client certificates. No way to skip the check.
 3. **Streams in async handlers**, requests and answers.
 4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell.
 5. **Libraries like axum and sqlx**, apart from `combd-sdk`.
