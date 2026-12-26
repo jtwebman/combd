@@ -61,6 +61,12 @@ pub async fn worker(req: &Request<'_>, what: &str) -> Option<Response> {
             assert!(req.query("crash").is_none(), "after it's piped");
             a
         }
+        // It waits for the answer to what it goes on asking.
+        "forgets" => {
+            let up = Fetch::new("PUT", &to(req)).streamed(None).open_async().await;
+            let _ = up.read().await;
+            Response::text(200, "")
+        }
         "leave" => {
             let _up = get(req).await;
             let up = get(req).await;

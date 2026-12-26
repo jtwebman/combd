@@ -305,6 +305,28 @@ fn async_streams_in_any_order_compiled() {
     random(&eng, &format!("{APP}\n[modules.sdk]\nengine = \"compiled\"\n"), 15);
 }
 
+/// What a request waits for a server isn't its own time, but only once it
+/// has asked: one that waits for the answer to half a question gets a 504.
+#[test]
+fn a_fetch_waits_only_for_what_it_asked() {
+    let app = "[app]\nname = \"x\"\n[http.w]\nmodule = \"sdk\"\nroutes = [\"/a/*\"]\nmax_concurrent = 5\n";
+    for (path, asked) in [("/take", true), ("/forgets", false)] {
+        driven_app(&crate::interp::Interp { max_pages: 16384 }, None, app, &[("sdk", built("guest-sdk"))], |c| {
+            c.on_down(Down::Worker { origin: Origin::Token(1), proc: 0, req: format!("api GET {path}").into(), stream: false });
+            let h = turn(c).iter().find_map(|u| if let Up::FetchOpen { token, .. } = u { Some(*token) } else { None }).unwrap();
+            c.ev[0].as_mut().unwrap().reqs.values_mut().for_each(|q| q.start = Instant::now() - Duration::from_secs(61));
+            c.ev_tick();
+            let ups = turn(c);
+            if asked {
+                return assert!(ups.is_empty(), "{ups:?}");
+            }
+            assert!(ups.iter().any(|u| matches!(u, Up::Answer { token: 1, reply } if reply.status == 504)), "{ups:?}");
+            assert!(ups.iter().any(|u| matches!(u, Up::FetchClose(t) if *t == h)), "{ups:?}");
+            assert!(c.flows.is_empty());
+        });
+    }
+}
+
 /// A request that's stopped while it waits on a fetch, in each way it can
 /// wait: the fetch is closed, and nothing is left. A fetch's answer that
 /// comes after is nothing.

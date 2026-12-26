@@ -2193,6 +2193,10 @@ as a Postgres handle is, and closes when the request ends.
 **Time.** A whole fetch has `timeout_ms` in all, as now. A stream has it for
 each wait on the server: to connect, for the answer's head, for the next
 bytes. What the cell or its client takes isn't counted.
+Once the request is all sent, an answer's head has it in all, or a server
+could send one header a minute for good. And what a request waits for its
+server isn't its own time, unless it waits for the answer to something it
+never finished asking.
 
 **Connections are kept** for one app, one process's list (the very list: a
 deploy brings new ones), one scheme, host and port, one CA, one sidecar. The
@@ -2235,6 +2239,9 @@ node would save that, and needs a way to take back what's already on the line.)
 - A slow server or client holds up others, or holds more than its windows.
 - The cells' process lies: more than a window, a second end, an id that
   isn't there. As for a client's stream.
+- A pipe that can't be made looks like one that ended. What was to get the
+  rest breaks off. And a fetch outlives its cell only while its answer goes to
+  a client that's there.
 - A cell uses another request's handle, or one that's closed.
 - The client goes away while its request's fetch is at work. A stream
   stops. A whole one goes on, as the request does: it may be a payment.

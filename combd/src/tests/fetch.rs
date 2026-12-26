@@ -1166,6 +1166,9 @@ fn a_streams_time_is_the_servers() {
         if head.contains(" /never ") {
             return std::thread::sleep(Duration::from_secs(5));
         }
+        while head.contains(" /soon ") && s.write_all(b"HTTP/1.1 102 Soon\r\n\r\n").is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
         for _ in 0..8 {
             std::thread::sleep(Duration::from_millis(100));
@@ -1184,6 +1187,9 @@ fn a_streams_time_is_the_servers() {
     assert_eq!((up.head()["status"].as_u64(), up.body()), (Some(200), (b"........".to_vec(), End::Cut)));
     assert!(t.elapsed() < Duration::from_secs(4));
     assert_eq!(Up::local(&f, ask("never", false)).head()["kind"], "timeout");
+    let t = Instant::now();
+    assert_eq!(Up::local(&f, ask("soon", false)).head()["kind"], "timeout");
+    assert!(t.elapsed() < Duration::from_secs(2), "its answer is no nearer");
     // A second between the parts of its body.
     let mut up = Up::local(&f, ask("", true));
     std::thread::sleep(Duration::from_millis(1000));

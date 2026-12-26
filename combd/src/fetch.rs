@@ -966,6 +966,9 @@ impl Wire {
 fn run(w: &mut Wire, slot: &Arc<Slot>, list: &Arc<List>, mut ask: Ask, live: Option<&Live>) -> Result<Vec<u8>, Failed> {
     let mut sent = false;
     for _ in 0..=ask.redirects {
+        if live.is_some() {
+            w.until = Instant::now() + w.limit;
+        }
         let a = once(w, slot, list, &ask, live).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
         sent = true;
         if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
@@ -1199,6 +1202,7 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
     // The answer began before the request was all out: such a server may
     // take the rest of it or not, so nobody knows where the next begins.
     let mut early = false;
+    let mut asked = false;
     loop {
         let mut moved = false;
         if stuck.is_some() {
@@ -1331,7 +1335,10 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
             let was = std::mem::replace(&mut ours, (full || more.is_some()) && stuck.is_none() && gone == head.len() + body.len());
             if ours {
                 w.until = Instant::now() + Duration::from_secs(1 << 30);
-            } else if was || moved {
+            } else if was || moved && (answer.is_some() || !std::mem::replace(&mut asked, more.is_none() && gone == head.len() + body.len())) {
+                // (Once all is sent, an answer's head has this long in all:
+                // else a server could send one header a minute, or `100`s,
+                // for good.)
                 w.until = Instant::now() + w.limit;
             }
         }

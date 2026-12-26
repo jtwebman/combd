@@ -462,6 +462,15 @@ fn slow_fetches_hold_up_nobody() {
     others(port);
 }
 
+/// A CPU worker's too, on its thread.
+#[test]
+fn a_cpu_worker_relays() {
+    let (port, _keep) = node_of(interp(), &sync_guest(), 1100, &format!("{FETCH}cpu = true\n"), |c, _| c);
+    for f in [carries, pipes_carry, breaks, pipes_break, ends, slow] {
+        f(port, false);
+    }
+}
+
 /// The same, compiled (slow: it compiles). `--features aot-lite -- --ignored`.
 #[cfg(feature = "aot-lite")]
 #[test]

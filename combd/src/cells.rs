@@ -529,9 +529,11 @@ impl<E: Engine> Flow<E> {
         Flow { rx: Default::default(), tx: Default::default(), started: fetch.is_some(), gone: false, cut: false, read: None, write: None, fetch, to: None, from: None, done: false }
     }
 
-    /// A cell waits on it.
+    /// A cell waits on it. (Not for the answer to what it hasn't finished
+    /// asking: that could be for good.)
     fn waited_on(&self) -> bool {
-        self.read.is_some() || self.write.is_some() || self.fetch.as_ref().is_some_and(|x| x.asks.is_some())
+        let asked = self.fetch.as_ref().is_none_or(|x| x.ended || self.from.is_some());
+        self.write.is_some() || asked && (self.read.is_some() || self.fetch.as_ref().is_some_and(|x| x.asks.is_some()))
     }
 }
 
@@ -1449,7 +1451,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 // time: the node gives up on a client that does nothing. Nor
                 // is what its fetches wait for a server that does.
                 let waits = |k: &u64| self.flows.get(k).is_some_and(Flow::waited_on);
-                if q.stream().is_some_and(|k| self.flows.contains_key(&k) && (waits(&k) || q.handles.iter().any(waits))) {
+                if q.stream().is_some_and(|k| waits(&k) || q.handles.iter().any(waits)) {
                     q.start = now;
                 }
                 if !q.responded && (q.stopped || q.start.elapsed() > answer_in) {
@@ -1713,6 +1715,10 @@ impl<E: Engine> CellLoop<'_, E> {
             FetchOp::Answer => Want::Head,
             FetchOp::Read(cap) => Want::Read(cap),
         };
+        // It can't write while it waits for the answer, so that was all.
+        if own && !matches!(want, Want::Write(_)) {
+            self.fetch_do(by, proc, h, FetchOp::End);
+        }
         // It waits with the parked, where a stop finds it.
         self.next_park += 1;
         let park = self.next_park;

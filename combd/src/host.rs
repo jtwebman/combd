@@ -512,7 +512,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // A fetch that streams. `fetch_open(ptr, len)`: a handle, its
         // request's as a database's is (0: it can't have one). `fetch_write(h,
         // ptr, len)`: more of the request's body, and `fetch_end(h)`: all of
-        // it; `fetch_answer(h)`: the answer's head, for `pg_read`;
+        // it; `fetch_answer(h)`: the same, and the answer's head, for `pg_read`;
         // `fetch_read(h, cap)`: as `body_read`; `fetch_close(h)`: done with.
         // `pipe_body(h)`: the rest of the client's body goes there, and its
         // end; `pipe_answer(h)`: the rest of its answer goes to the client
