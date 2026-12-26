@@ -61,11 +61,91 @@ object's own SQLite, `{"rows": [[...]], "changes": n}`, or `{"error":
 "...", "code": "<SQLSTATE>"}`. In Rust an error is the SQLSTATE, then the
 message, like `23505 duplicate key value ...`.
 
+An error from Postgres also has its `detail`, `hint`, `constraint`, `table`,
+and `column`, each only when Postgres gives one. The detail often holds values
+from the row, so log it and don't show it to your users.
+
 A pooled statement's connection is not reset after it, as with
 PgBouncer's transaction mode and the pools apps keep themselves, like
 Postgrex, Rails, and Prisma. What a statement changes in the session, like
 a `SET`, a session advisory lock, or a temp table, stays for whichever
 statement uses that connection next. Undo it in the app, or use a session.
+
+## Types in JSON
+
+| Postgres | In JSON |
+|---|---|
+| `bool`, `int2`, `int4`, `int8`, `oid`, `float4`, `float8` | A boolean or a number |
+| A float's `NaN` and `Infinity` | `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| `numeric` | Text, like `"12.50"` |
+| `text`, `varchar`, `char`, `name`, `citext`, an enum | Text |
+| `json`, `jsonb` | As it is, big numbers and all |
+| `bytea` | `{"b64": "..."}` |
+| `uuid` | Text |
+| `date`, `time` | `"2026-12-25"`, `"19:23:00.123456"` |
+| `timestamp`, `timestamptz` | `"2026-12-25T19:23:00.123456"`, and the same with a `Z` at the end, in UTC |
+| `vector` | An array of numbers |
+| An array | An array, with others inside it if it has more dimensions |
+| A domain | As the type it is made from |
+
+A parameter takes the same forms. Any other type goes in as text, so
+`"1 day"` works for an `interval`. To read one, cast it to text.
+
+An `int8` is exact in the answer. JavaScript's `JSON.parse` rounds a number
+past 2^53, so cast it to text there. As a parameter it can be text.
+
+## Postgres's own bytes
+
+`pg::exec` skips JSON. Your values go to Postgres in its binary format, and
+its rows come back the same way. The node passes them through and doesn't
+read them. Every type works, and every value is exact.
+
+```rust
+use combd_sdk::pg::{self, Numeric};
+
+let rows = pg::exec(
+    "main",
+    "SELECT id, price FROM items WHERE id = ANY($1)",
+    &[vec![1i64, 2, 3].into()],
+)?;
+for r in 0..rows.len() {
+    let id: i64 = rows.get(r, 0)?;
+    let price: Option<Numeric> = rows.get(r, 1)?;
+}
+```
+
+| Rust | Postgres |
+|---|---|
+| `bool`, `i16`, `i32`, `i64`, `f32`, `f64` | `bool`, `int2`, `int4`, `int8`, `float4`, `float8` |
+| `&str`, `String` | `text` |
+| `Vec<u8>`, `&[u8]` | `bytea` |
+| `[u8; 16]` | `uuid` |
+| `Value` | `jsonb` |
+| `pg::Numeric` | `numeric`, as text |
+| `pg::Timestamptz`, `pg::Timestamp` | The same, in microseconds since 1970 |
+| `pg::Vector` | pgvector's `vector` |
+| `Vec<T>` | An array of one dimension |
+| `Option<T>` | One that may be `NULL` |
+
+- A parameter's Rust type is its Postgres type. An `i32` works for an `int8`
+  column, because Postgres is told that it's an `int4`.
+- For an enum, use `pg::Param::untyped("happy")`. Postgres takes the type from
+  the statement.
+- A column reads as its own type or a wider one. An `int8` won't read as an
+  `i32`. A text column, an enum, `json`, and `jsonb` read as text.
+- For any other type, `rows.raw(row, column)` has the bytes, and
+  `rows.columns` has each column's name, type number, and type name. A
+  parameter can be bytes too: `pg::Param { oid, bytes }`.
+- A type that has no binary format in Postgres gives an error. Cast it to
+  text.
+- The error is a `pg::Error`, with `code`, `message`, `detail`, `hint`,
+  `constraint`, `table`, and `column`.
+
+To read many rows, open a session, declare a cursor in a transaction, and
+fetch some at a time. An answer holds 16 MB at most.
+
+This needs combd 0.2.1 on every node. On an older one the call gives an error
+that says so, and the statement doesn't run.
 
 ## Sessions
 
@@ -143,7 +223,11 @@ server's certificate is checked against the public roots. libpq's
 `require` doesn't check that. A database with a
 private CA can't be checked yet. Without `sslmode=require`, connections are plain.
 
-## Example
+## Examples
+
+[`examples/ledger`](https://github.com/jtwebman/combd/tree/main/examples/ledger)
+keeps money in `numeric` with `pg::exec`, and answers by the constraint that
+failed.
 
 [`examples/x`](https://github.com/jtwebman/combd/tree/main/examples/x) is
 an X clone on Postgres: users, posts, follows, likes, a home timeline. It

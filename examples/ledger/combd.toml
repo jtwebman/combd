@@ -1,0 +1,20 @@
+# Money in Postgres: exact amounts, and errors by the rule they broke.
+[app]
+name = "ledger"
+# Locally, browsers (and curl) send ledger.localhost to 127.0.0.1.
+domains = ["ledger.localhost"]
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+
+[modules.ledger]
+engine = "interpreted"
+
+[http.web]
+module = "ledger"
+routes = ["/api/*"]
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+callers = ["web"]

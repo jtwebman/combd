@@ -152,7 +152,21 @@ its `callers`. An error starts with its SQLSTATE. Each statement is its
 own transaction, and its connection isn't reset after it. See
 [Postgres pools](postgres.md).
 
-This holds up the cell until the answer is in. In an async handler, use
+`pg::exec` does the same in Postgres's own bytes. It's exact for every type,
+and its error names the constraint, the table, and the column:
+
+```rust
+let r = pg::exec("main", "INSERT INTO users (email) VALUES ($1) RETURNING id", &["ann@x.org".into()]);
+match r {
+    Ok(rows) => rows.get::<i64>(0, 0),
+    Err(e) if e.constraint.as_deref() == Some("users_email_key") => Err("that email is taken".into()),
+    Err(e) => Err(e.to_string()),
+}
+```
+
+[Its types](postgres.md#postgress-own-bytes) are in the Postgres page.
+
+Both hold up the cell until the answer is in. In an async handler, use
 [`task::pg`](#async-handlers-task).
 
 ## `redis`
@@ -272,6 +286,7 @@ cell_async!(handle);
 | `task::send(&msg)` | Tell another process. It goes out now, whatever comes of the request after. |
 | `task::db::query(db, q, params).await`, `task::db::batch(db, statements).await` | A shared database, as `db`. |
 | `task::pg::query(pool, q, params).await` | A pooled statement, as `pg::query`. |
+| `task::pg::exec(pool, q, params).await` | The same in Postgres's own bytes, as `pg::exec`. A session has it too. |
 | `task::pg::open(pool).await` | A Postgres session: one connection, yours until it's dropped. |
 | `task::join(a, b).await` | Both at once. |
 | `task::join_all(list).await` | All of them at once, their results in order. |

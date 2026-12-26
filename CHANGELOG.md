@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1 (not released yet)
+
+- Postgres in its own bytes: `pg::exec`, `task::pg::exec`, and a session's
+  `exec` in `combd-sdk` pass parameters and rows in Postgres's binary format.
+  Every type goes through exact, and the node doesn't read the values.
+  `examples/ledger`.
+- `pg::query`, and `pg_query` for other languages, learned more types:
+  `numeric`, `date`, `time`, `timestamp`, `timestamptz`, `bytea`, `uuid`,
+  enums, domains, arrays, and pgvector's `vector`. A parameter can be of any
+  type, as text.
+- A Postgres error has its `detail`, `hint`, `constraint`, `table`, and
+  `column`, when Postgres gives them.
+- Changed: a float that is `NaN` or infinite reads as `"NaN"`, `"Infinity"`,
+  or `"-Infinity"`. It read as `null`.
+- Changed: `json` and `jsonb` come as Postgres writes them, with their spaces
+  and their keys in order. A number in one that's too big for 64 bits stays
+  whole. It was rounded.
+- Fixed: a server that isn't Postgres could end the node, with types made of
+  other types without end.
+
 ## 0.2.0 (2026-12-24)
 
 - Bodies are bytes. A request's body reaches a module as it came if the
