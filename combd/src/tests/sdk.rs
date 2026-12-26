@@ -200,6 +200,20 @@ fn fetch_reaches_what_the_manifest_lists() {
     assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
 }
 
+/// A fetch that's given up on is over: its connection closes, long before
+/// its time.
+#[test]
+fn a_fetch_thats_dropped_closes() {
+    let (port, _data) = app("guest-sdk", "guest", Some(GUEST_SDK));
+    let (to, open) = fetch::tests::holds(b"");
+    let ask = json!({ "method": "GET", "url": format!("http://127.0.0.1:{to}/"), "give_up_ms": 1000 });
+    let t = Instant::now();
+    let r = std::thread::spawn(move || post(port, "/fetch/1", ask));
+    assert!(eventually(900, || open.load(std::sync::atomic::Ordering::Relaxed) == 1));
+    assert_eq!(r.join().unwrap(), (200, json!("gave up")));
+    assert!(eventually(2000, || open.load(std::sync::atomic::Ordering::Relaxed) == 0) && t.elapsed() < Duration::from_secs(10));
+}
+
 /// Redis through a pool: from an async worker, from an object, and on a
 /// session of its own.
 #[test]

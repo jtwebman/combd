@@ -1654,6 +1654,7 @@ pub(crate) fn serve_linked(live: &Live, port: u16, mut cfg: Config, link: Option
                     restoring: 0,
                     restores: VecDeque::new(),
                     pg_handles: HashMap::new(),
+                    fetching: HashMap::new(),
                     next_handle: 0,
                     calls: HashMap::new(),
                     next_call: 0,
@@ -1766,6 +1767,8 @@ struct Loop<'a> {
     restores: VecDeque<Job>,
     /// The node's: leased connections, by handle.
     pg_handles: HashMap<u64, crate::pg::Lease>,
+    /// The cells' fetches at work, by who waits for each.
+    fetching: HashMap<CallTo, crate::fetch::Held>,
     next_handle: u64,
     /// `call`s out: id -> who waits, when it gives up, and whether that
     /// stops the CPU worker's job it asked for (`stop_on_timeout`).
@@ -2293,6 +2296,7 @@ impl Loop<'_> {
         for (_, lease) in self.pg_handles.drain() {
             lease.release();
         }
+        self.fetching.clear();
         if std::mem::take(&mut self.cells_behind) {
             self.sh.behind.fetch_sub(1, Relaxed);
         }
@@ -2641,7 +2645,9 @@ impl Loop<'_> {
         }
         if let DbAsk::Fetch(msg) = ask {
             let p = &self.app.procs[proc];
-            return self.sh.cfg.fetch.start(&self.app.tenants[p.tenant].key(), p.fetch.clone(), msg, p.timeout, Box::new(move |a| reply(DbDone::Answer(a))));
+            let held = self.sh.cfg.fetch.start(&self.app.tenants[p.tenant].key(), p.fetch.clone(), msg, p.timeout, Box::new(move |a| reply(DbDone::Answer(a))));
+            self.fetching.extend(held.map(|h| (to, h)));
+            return;
         }
         let Some(pools) = self.sh.pg.clone() else { return self.db_failed(to, "no database bindings are set up".into()) };
         let err = match ask {
@@ -2690,6 +2696,7 @@ impl Loop<'_> {
             }
             return;
         }
+        self.fetching.remove(&to);
         let back = match done {
             DbDone::Answer(a) => Back::Answer(a),
             DbDone::Pinned(Err(e)) => Back::Failed(e),
@@ -2979,6 +2986,12 @@ impl Loop<'_> {
             }
             Up::Db { to, proc, ask } => {
                 self.db_ask(to, proc, ask);
+                Ok(())
+            }
+            // (An object's may still wait for the object's writes, and not be
+            // here yet: it runs to its time then.)
+            Up::FetchStop(to) => {
+                self.fetching.remove(&to);
                 Ok(())
             }
             Up::DbClose(h) => {

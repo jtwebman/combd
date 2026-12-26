@@ -278,7 +278,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
     let req = |r: &mut Rng| pick(r, &seen.reqs, num);
     let act = |r: &mut Rng| pick(r, &seen.acts, num);
     let image = |r: &mut Rng| r.chance(0.3).then(|| (format!("{STRAY}{}", r.next()), bytes(r)));
-    match r.below(19) {
+    match r.below(20) {
         0..=3 => Up::Answer { token: pick(r, &seen.tokens, num), reply: reply(r) },
         4 => Up::Call { to: r.chance(0.5).then(|| pick(r, &seen.calls, call_to)), from: proc(r), msg: text(r).into_bytes() },
         5 => Up::Ws { name: name(r), out: ws_out(r, seen) },
@@ -307,6 +307,7 @@ fn up(r: &mut Rng, seen: &Seen) -> Up {
             Up::Part { name: name(r), wrote, ws: ws_out(r, seen) }
         }
         15 => Up::DbClose(num(r)),
+        19 => Up::FetchStop(pick(r, &seen.calls, call_to)),
         16 => Up::Stats(Counts { objects_live: num(r), procs: (0..r.below(3)).map(|_| (text(r), num(r), num(r), Kind::Compiled)).collect(), ..Default::default() }),
         // One that's let through, to a worker or an object: nobody may ever
         // answer it, and it gives up soon, with a stop or without.

@@ -707,6 +707,8 @@ pub(crate) struct CellLoop<'a, E: Engine> {
     next_job: u64,
     /// Requests whose bodies are streams, by token.
     flows: HashMap<u64, Flow<E>>,
+    /// Who waits for each `fetch` that's at work (`fetches_left`).
+    fetching: HashSet<CallTo>,
     /// The cells': each handle's object (it outlives requests), or `None`
     /// for a stateless request's (it closes when the request ends), and
     /// how long it may sit unused.
@@ -764,6 +766,7 @@ impl<'a, E: Engine> CellLoop<'a, E> {
             jobs: HashMap::new(),
             next_job: 0,
             flows: HashMap::new(),
+            fetching: HashSet::new(),
             pg_of: HashMap::new(),
             ev_mode: vec![],
             ev: vec![],
@@ -1013,6 +1016,7 @@ impl<E: Engine> CellLoop<'_, E> {
 
     fn round_end(&mut self) {
         self.wake_ready();
+        self.fetches_left();
     }
 
     /// An answer is ready (after the output gate): send it, then do the
@@ -1258,7 +1262,38 @@ impl<E: Engine> CellLoop<'_, E> {
             }
             AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => unreachable!("a stream's: `ev_finish` did it"),
         };
+        self.db_up(to, proc, ask);
+    }
+
+    fn db_up(&mut self, to: CallTo, proc: usize, ask: DbAsk) {
+        if let DbAsk::Fetch(_) = ask {
+            self.fetching.insert(to);
+        }
         let _ = self.up(Up::Db { to, proc, ask });
+    }
+
+    /// Stop the fetches that nobody waits for now, whatever became of who
+    /// did: cancelled, stopped, out of time, crashed.
+    fn fetches_left(&mut self) {
+        if self.fetching.is_empty() {
+            return;
+        }
+        let mut all = std::mem::take(&mut self.fetching);
+        all.retain(|&to| {
+            let there = match to {
+                CallTo::Park(p) => self.parked.get(&p).is_some_and(|w| self.of(w).is_some()),
+                CallTo::Ev(many::MANY, gen, t) => self.many.get(&gen).and_then(|n| self.objects.get(n)?.many.as_ref()).is_some_and(|m| m.waits(gen, t)),
+                CallTo::Ev(i, gen, t) => self.ev.get(i).and_then(Option::as_ref).is_some_and(|e| e.gen == gen && e.tickets.contains_key(&t)),
+            };
+            if !there {
+                if let CallTo::Park(p) = to {
+                    self.parked.remove(&p);
+                }
+                let _ = self.up(Up::FetchStop(to));
+            }
+            there
+        });
+        self.fetching = all;
     }
 
     /// An async call is back: queue its event for the instance.
@@ -1469,7 +1504,7 @@ impl<E: Engine> CellLoop<'_, E> {
         self.next_park += 1;
         let park = self.next_park;
         self.parked.insert(park, w);
-        let _ = self.up(Up::Db { to: CallTo::Park(park), proc, ask });
+        self.db_up(CallTo::Park(park), proc, ask);
     }
 
     /// Its object was dropped while it ran, and may be here again, restored:
@@ -1831,6 +1866,9 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// The cells' side of the line (`line.rs`): what the node tells them.
     fn on_down(&mut self, m: Down) {
+        if let Down::Back { to, .. } = &m {
+            self.fetching.remove(to);
+        }
         match m {
             Down::SockOpen(sock) => {
                 self.socks_open.insert(sock);

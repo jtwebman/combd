@@ -104,7 +104,8 @@ impl Fetch {
     }
 
     /// Send it, letting the instance's other requests run until the answer
-    /// is in. Dropped, it's no longer waited for (it may still arrive there).
+    /// is in. Dropped, it stops and its connection closes. (What went out
+    /// before that may still have arrived.)
     pub async fn wait(self) -> Result<Answer, Error> {
         let msg = self.pack();
         if msg.len() > MAX_ASK {

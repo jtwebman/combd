@@ -111,11 +111,12 @@ struct World<'c, 'a, E: Engine> {
     open: HashSet<u64>,
     next: u64,
     act: u64,
+    fetch_stops: usize,
 }
 
 impl<'c, 'a, E: Engine> World<'c, 'a, E> {
     fn new(c: &'c mut CellLoop<'a, E>, fleet: bool) -> Self {
-        let mut w = World { c, fleet, reqs: vec![], waits: vec![], open: HashSet::new(), next: 0, act: 0 };
+        let mut w = World { c, fleet, reqs: vec![], waits: vec![], open: HashSet::new(), next: 0, act: 0, fetch_stops: 0 };
         for kind in [One, Batch, Many] {
             for id in ["a", "b"] {
                 w.restore(&w.name(kind, id));
@@ -204,6 +205,10 @@ impl<'c, 'a, E: Engine> World<'c, 'a, E> {
                 Up::Ws { name, out } => self.outs(&name, out),
                 Up::Call { to: Some(to), .. } => self.waits.push((to, None)),
                 Up::Db { to, ask, .. } => self.waits.push((to, Some(ask))),
+                Up::FetchStop(to) => {
+                    self.waits.retain(|(t, _)| *t != to);
+                    self.fetch_stops += 1;
+                }
                 Up::DbClose(h) => assert!(self.open.remove(&h), "handle {h} closed twice"),
                 _ => {}
             }
@@ -322,7 +327,7 @@ impl<'c, 'a, E: Engine> World<'c, 'a, E> {
     fn clean(&mut self) {
         self.settle();
         let c = &self.c;
-        assert!(c.tasks.is_empty() && c.parked.is_empty() && c.jobs.is_empty() && c.flows.is_empty() && c.many.is_empty(), "left at work: {} tasks, {} parked, {} flows, {} many", c.tasks.len(), c.parked.len(), c.flows.len(), c.many.len());
+        assert!(c.tasks.is_empty() && c.parked.is_empty() && c.jobs.is_empty() && c.flows.is_empty() && c.fetching.is_empty() && c.many.is_empty(), "left at work: {} tasks, {} parked, {} flows, {} many", c.tasks.len(), c.parked.len(), c.flows.len(), c.many.len());
         for i in c.ev.iter().flatten() {
             assert!(i.cell.is_some() && i.reqs.is_empty() && i.tickets.is_empty() && i.queue.is_empty(), "left in an instance");
         }
@@ -463,6 +468,54 @@ fn one_of_many_stopped_in_its_stretch() {
         assert_eq!(w.reqs[i].got, [504]);
         w.clean();
     });
+}
+
+/// Whoever waited for a `fetch` is gone: the node hears it needn't go on.
+/// (`give_up` in guest-sdk drops its `wait`.)
+#[test]
+fn a_fetch_stops_with_who_waits_for_it() {
+    for fleet in [false, true] {
+        alone(fleet, |w| {
+            for (kind, path) in [(Busy, "/fetch/1"), (One, "/fetch")] {
+                let was = w.fetch_stops;
+                let [i, j] = [0; 2].map(|_| w.ask(kind, "a", "POST", path, None));
+                w.go(false);
+                assert!(matches!(w.waits[0].1, Some(DbAsk::Fetch(_))) && w.c.fetching.contains(&w.waits[0].0));
+                w.stop(&[i]);
+                w.go(false);
+                w.c.round_end(); // (a real loop's does this each time)
+                w.go(false);
+                assert_eq!(w.fetch_stops, was + 1, "{kind:?}");
+                // The other's is as it was, and its answer comes.
+                w.settle();
+                assert_eq!((w.reqs[j].got.len(), w.c.fetching.len(), w.fetch_stops), (1, 0, was + 1), "{kind:?}");
+            }
+            w.reqs.clear();
+            // Given up by its own request, which goes on; and its cell crashes.
+            let req = CellReq::with_head("api POST /fetch/1".into(), "", br#"{"give_up_ms":1}"#);
+            w.c.on_down(Down::Worker { origin: Origin::Token(900), proc: w.proc(Busy), req, stream: false });
+            let ups = turn(w.c);
+            assert!(ups.iter().any(|u| matches!(u, Up::Db { ask: DbAsk::Fetch(_), .. })));
+            let mut all = vec![];
+            for _ in 0..500 {
+                std::thread::sleep(Duration::from_millis(1));
+                w.c.round_begin();
+                all.extend(turn(w.c));
+            }
+            assert!(matches!(&all[..], [Up::Answer { .. }, Up::FetchStop(_)] | [Up::FetchStop(_), Up::Answer { .. }]), "{all:?}");
+            let i = w.ask(Busy, "", "POST", "/fetch/1", None);
+            w.go(false);
+            w.waits.clear();
+            let k = w.c.ev.iter().position(|e| e.as_ref().is_some_and(|e| !e.reqs.is_empty())).unwrap();
+            w.c.ev_crash(k);
+            assert!(!w.c.busy());
+            w.c.round_end();
+            assert_eq!(w.c.fetching.len(), 0);
+            w.go(false);
+            assert_eq!(w.reqs[i].got, [500]);
+            w.clean();
+        });
+    }
 }
 
 /// A batch is one transaction: it ends if all of it is to stop, not for

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Where an answer goes on the cells' side: a parked cell, or an event
 /// cell's ticket (instance, generation, ticket).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallTo {
     Park(u64),
     Ev(usize, u64, u64),
@@ -154,6 +154,8 @@ pub enum Up {
     Db { to: CallTo, proc: usize, ask: DbAsk },
     /// A handle is done with: its connection goes back.
     DbClose(u64),
+    /// Nobody waits for this one's `fetch` any more.
+    FetchStop(CallTo),
     /// The cells' counts, as asked (`Down::Stats`).
     Stats(crate::cells::Counts),
     /// The cell read this much of its request's body: room for more.
@@ -730,6 +732,10 @@ impl Up {
                 w.u64(*token);
                 w.end(*end);
             }
+            Up::FetchStop(to) => {
+                w.u8(19);
+                w.call_to(to);
+            }
             Up::Part { name, wrote, ws } => {
                 w.u8(18);
                 w.str(name);
@@ -776,6 +782,7 @@ impl Up {
             15 => Up::AnswerStart { token: r.u64()?, reply: r.reply()? },
             16 => Up::AnswerBytes { token: r.u64()?, bytes: r.bytes()? },
             17 => Up::AnswerEnd { token: r.u64()?, end: r.end()? },
+            19 => Up::FetchStop(r.call_to()?),
             18 => Up::Part { name: r.str()?, wrote: r.opt(alarm)?, ws: r.list(Rd::ws)? },
             _ => return None,
         };
@@ -1314,6 +1321,7 @@ mod tests {
             Up::Db { to: CallTo::Park(3), proc: 1, ask: DbAsk::QueryOn(5, vec![1]) },
             Up::Db { to: CallTo::Ev(1, 2, 3), proc: 0, ask: DbAsk::Fetch(b"{}\n\0\xff".to_vec()) },
             Up::DbClose(6),
+            Up::FetchStop(CallTo::Ev(1, 2, 3)),
             Up::Stats(crate::cells::Counts { objects_live: 3, fsync_max_us: u64::MAX, procs: vec![("a/b/c".into(), 1, 2, Kind::Compiled)], ..Default::default() }),
             Up::BodyMore { token: 9, n: 1 << 17 },
             Up::AnswerStart { token: 9, reply: Reply::with_head(200, "content-type: audio/mpeg", "") },

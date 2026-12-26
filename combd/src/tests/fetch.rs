@@ -60,7 +60,7 @@ fn send_to(f: &Arc<Fetcher>, list: List, ask: Value, body: &[u8]) -> (Value, Vec
     msg.push(b'\n');
     msg.extend_from_slice(body);
     let (tx, rx) = channel();
-    f.start("acme/app", Arc::new(list), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
+    let _held = f.start("acme/app", Arc::new(list), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
     let a = rx.recv_timeout(Duration::from_secs(60)).expect("an answer, always");
     let end = a.iter().position(|&b| b == b'\n').unwrap_or(a.len());
     (serde_json::from_slice(&a[..end]).unwrap(), a.get(end + 1..).unwrap_or(&[]).to_vec())
@@ -262,26 +262,23 @@ fn redirects_are_checked_and_keys_stay_home() {
     settled(&f);
 }
 
-/// What `read_answer` makes of `say`, coming `step` bytes at a time.
+/// What `Reader` makes of `say`, coming `step` bytes at a time.
 fn read(say: &[u8], step: usize, head: bool) -> Result<Answer, Bad> {
-    struct Bits<'a>(&'a [u8], usize);
-    impl Read for Bits<'_> {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.1.min(self.0.len()).min(b.len());
-            b[..n].copy_from_slice(&self.0[..n]);
-            self.0 = &self.0[n..];
-            Ok(n)
+    let (mut r, mut a) = (Reader::new(head), None);
+    for b in say.chunks(step) {
+        r.buf.extend_from_slice(b);
+        if a.is_none() {
+            a = r.head()?;
+        }
+        if let Some(a) = &mut a {
+            r.body(&mut a.body, usize::MAX)?;
+        }
+        if r.done() {
+            return Ok(a.unwrap());
         }
     }
-    impl Write for Bits<'_> {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    read_answer(&mut Bits(say, step), head, &mut |_| Ok(()))
+    r.eof()?;
+    Ok(a.unwrap())
 }
 
 /// An answer is whole or it's an error, however it's cut up on the way, and
@@ -313,11 +310,19 @@ fn an_answer_cut_short_is_never_whole() {
     }
     assert!(get(&format!("HTTP/1.1 200 OK\r\nx: {}", "y".repeat(MAX_HEAD + 1))).is_err());
     assert!(get(&format!("HTTP/1.1 200 OK\r\n{}\r\n", "x: y\r\n".repeat(MAX_HEADERS + 1))).is_err());
+}
+
+/// However the answer says how long it is.
+#[test]
+fn an_answer_over_10_mb_isnt_kept() {
+    let f = local();
     let big = "z".repeat(MAX_BODY + 1);
     for h in [format!("content-length: {}\r\n\r\n", big.len()), "\r\n".into(), format!("transfer-encoding: chunked\r\n\r\n{:x}\r\n", big.len())] {
-        let e = format!("{:?}", get(&format!("HTTP/1.1 200 OK\r\n{h}{big}")).unwrap_err());
-        assert!(e.contains("over 10 MB"), "{e}");
+        let (p, _a) = server(vec![format!("HTTP/1.1 200 OK\r\n{h}{big}").into_bytes()]);
+        let (r, _) = send(&f, LOCAL, json!({ "url": format!("http://127.0.0.1:{p}/") }), b"");
+        assert!(r["error"].as_str().unwrap().contains("over 10 MB"), "{r}");
     }
+    settled(&f);
 }
 
 /// A server that sends a byte now and then is cut off at the request's time,
@@ -546,4 +551,73 @@ fn a_ca_stays_behind_on_a_redirect() {
     assert_eq!(go("/", &[(start, &a), (end, &a)])["kind"], "failed");
     assert_eq!(go("/plain", &[(start, &a), (end, &b)])["kind"], "denied");
     settled(&f);
+}
+
+/// Connections a server has open, once each has sent it something. It says
+/// `say`, then reads on, and hears when each is closed.
+pub fn holds(say: &'static [u8]) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (port, open) = (l.local_addr().unwrap().port(), Arc::<std::sync::atomic::AtomicUsize>::default());
+    let n = open.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming().map_while(Result::ok) {
+            let n = n.clone();
+            std::thread::spawn(move || {
+                let (mut s, mut b) = (s, [0u8; 4096]);
+                let _ = s.read(&mut b);
+                let _ = s.write_all(say);
+                n.fetch_add(1, Relaxed);
+                while s.read(&mut b).is_ok_and(|n| n > 0) {}
+                n.fetch_sub(1, Relaxed);
+            });
+        }
+    });
+    (port, open)
+}
+
+/// Dropped, a request stops wherever it is: its connection closes, its
+/// place is free at once, and nobody hears of it.
+#[test]
+fn one_thats_dropped_stops() {
+    let f = local();
+    let until = |what: &str, ok: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // Waiting for a head, for the rest of a head, for a body with a length,
+    // chunked, and with neither.
+    for say in ["", "HTTP/1.1 200 OK\r\nx:", "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nhi", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nh", "HTTP/1.1 200 OK\r\n\r\nhi"] {
+        let (port, open) = holds(say.as_bytes());
+        let (tx, rx) = channel();
+        let msg = |body: usize| [json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/") }).to_string().as_bytes(), b"\n", &vec![b'x'; body]].concat();
+        let list = Arc::new(List { rules: rules(LOCAL), cas: vec![] });
+        let start = |body| {
+            let tx = tx.clone();
+            f.start("acme/app", list.clone(), msg(body), Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap())).unwrap()
+        };
+        let all: Vec<Held> = (0..5).map(|_| start(100)).collect();
+        until("the server has them", &|| open.load(Relaxed) == 5);
+        drop(all);
+        until("their connections close", &|| open.load(Relaxed) == 0);
+        settled(&f);
+        // Before it has done anything at all.
+        drop(start(MAX_BODY));
+        settled(&f);
+        drop(tx);
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_err(), "nobody hears of it");
+    }
+    // One that can't send any more, to a server that doesn't read.
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let msg = [json!({ "method": "POST", "url": format!("http://{}/", l.local_addr().unwrap()) }).to_string().as_bytes(), b"\n", &vec![b'x'; MAX_BODY]].concat();
+    let held = f.start("acme/app", Arc::new(List { rules: rules(LOCAL), cas: vec![] }), msg, Duration::from_secs(60), Box::new(|_| panic!("it was dropped")));
+    let (mut s, _) = l.accept().unwrap();
+    let mut b = vec![0; 1 << 20];
+    s.read_exact(&mut b[..1000]).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(held);
+    settled(&f);
+    while s.read(&mut b).is_ok_and(|n| n > 0) {}
 }

@@ -123,6 +123,10 @@ async fn worker(req: Request<'_>) -> Response {
         // The body says what to ask of the outside; `n` times at once.
         ("POST", "fetch") => {
             let v = req.json();
+            if let Some(ms) = v["give_up_ms"].as_u64() {
+                give_up(asked(&v).wait(), ms).await;
+                return ok(json!("gave up"));
+            }
             let all = task::join_all((0..num(1)).map(|_| asked(&v).wait())).await;
             told(&v, all.into_iter().last().unwrap())
         }
@@ -249,6 +253,16 @@ fn heard(v: &Value) -> String {
         (.., Value::String(m)) => format!("{}:{m}{}", v["channel"].as_str().unwrap(), v["pattern"].as_str().unwrap_or("")),
         _ => "bytes".into(),
     }
+}
+
+/// Wait for `f`, but `ms` at the longest.
+async fn give_up<F: std::future::Future>(f: F, ms: u64) {
+    let (mut f, mut t) = (std::pin::pin!(f), std::pin::pin!(task::sleep(ms)));
+    std::future::poll_fn(|cx| match (f.as_mut().poll(cx), t.as_mut().poll(cx)) {
+        (std::task::Poll::Pending, std::task::Poll::Pending) => std::task::Poll::Pending,
+        _ => std::task::Poll::Ready(()),
+    })
+    .await
 }
 
 fn asked(v: &Value) -> fetch::Fetch {

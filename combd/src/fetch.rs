@@ -31,8 +31,10 @@ use crate::pg::{v4, within};
 use crate::stream::Chunked;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use mio::net::TcpStream;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -394,13 +396,16 @@ impl Ask {
         h + "connection: close\r\n\r\n"
     }
 
+    /// Where this answer sends it, if it's a redirect to follow.
+    fn leads<'a>(&self, a: &'a Answer) -> Option<&'a str> {
+        let follow = self.redirects > 0 && matches!(a.status, 301 | 302 | 303 | 307 | 308);
+        a.headers.iter().find(|(k, _)| follow && k == "location").map(|(_, to)| to.as_str())
+    }
+
     /// Become the request a redirect asks for. False: this answer isn't one
     /// to follow, so it's the one to give.
     fn next(&mut self, a: &Answer) -> Result<bool, Failed> {
-        if self.redirects == 0 || !matches!(a.status, 301 | 302 | 303 | 307 | 308) {
-            return Ok(false);
-        }
-        let Some((_, to)) = a.headers.iter().find(|(k, _)| k == "location") else { return Ok(false) };
+        let Some(to) = self.leads(a) else { return Ok(false) };
         let to = self.url.join(to).map_err(|e| Failed::new("failed", format!("{} redirects somewhere combd won't go: {e}", self.at())))?;
         // Asked for by name, so that's all it gets. (Where to isn't said:
         // it may be the owner's network.)
@@ -423,7 +428,7 @@ impl Ask {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
@@ -637,22 +642,28 @@ impl Fetcher {
 
     /// Make the request `msg` for `app`, which may reach what `list` says, in
     /// `most` at the longest. `done` gets the answer, on another thread or
-    /// (refused at once) this one.
-    // ponytail: a thread and a connection for each; keep connections, and one
-    // loop for all, when a measurement asks for it.
-    pub fn start(self: &Arc<Self>, app: &str, list: Arc<List>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) {
+    /// (refused at once: `None`) this one. A request that's stopped gives none.
+    // ponytail: a thread for each, 512 KB of stack; one loop for all when a
+    // node needs more than `per_node` at once.
+    #[must_use = "dropped, the request stops"]
+    pub fn start(self: &Arc<Self>, app: &str, list: Arc<List>, msg: Vec<u8>, most: Duration, done: Box<dyn FnOnce(Vec<u8>) + Send>) -> Option<Held> {
         let ready = Ask::parse(msg).map_err(|e| Failed::new("bad", e)).and_then(|mut ask| {
             allowed(&list, &ask)?;
             self.find(app, &mut ask)?;
             let slot = self.slot(app)?;
             slot.hold(ask.body.len())?;
-            Ok((ask, slot))
+            let until = Instant::now() + ask.timeout.min(most);
+            let wire = Wire::new(until).map_err(|_| Failed::new("busy", "the node has no room for it: try again"))?;
+            Ok((ask, slot, wire))
         });
-        let (ask, slot) = match ready {
+        let (ask, slot, mut wire) = match ready {
             Ok(r) => r,
-            Err(e) => return done(e.pack()),
+            Err(e) => {
+                done(e.pack());
+                return None;
+            }
         };
-        let until = Instant::now() + ask.timeout.min(most);
+        let held = Held(wire.door.clone());
         // `done` is shared, for when there's no thread to be had.
         let done = Arc::new(Mutex::new(Some(done)));
         let theirs = done.clone();
@@ -664,11 +675,17 @@ impl Fetcher {
         };
         let work = move || {
             let slot = Arc::new(slot);
-            say(&theirs, run(&slot, &list, ask, until).unwrap_or_else(Failed::pack));
+            let got = run(&mut wire, &slot, &list, ask);
+            // Its place is free by the time the answer's there.
+            drop(slot);
+            if !wire.door.gone.load(Relaxed) {
+                say(&theirs, got.unwrap_or_else(Failed::pack));
+            }
         };
         if std::thread::Builder::new().name("fetch".into()).stack_size(512 << 10).spawn(work).is_err() {
             say(&done, Failed::new("busy", "the node has no thread for it: try again").pack());
         }
+        Some(held)
     }
 }
 
@@ -685,10 +702,86 @@ fn allowed(list: &List, ask: &Ask) -> Result<(), Failed> {
 
 // ---- Making it ----
 
-fn run(slot: &Arc<Slot>, list: &List, mut ask: Ask, until: Instant) -> Result<Vec<u8>, Failed> {
+/// What reaches a request's thread from outside.
+struct Door {
+    gone: AtomicBool,
+    waker: mio::Waker,
+}
+
+/// A request at work. Dropped, it stops: its connection closes, and its place
+/// is free. (One that's done doesn't mind.)
+pub struct Held(Arc<Door>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Relaxed);
+        let _ = self.0.waker.wake();
+    }
+}
+
+const SOCKET: mio::Token = mio::Token(0);
+const DOOR: mio::Token = mio::Token(1);
+
+/// What a request's thread sleeps on: its socket, which never blocks, and
+/// `Door`. Nothing here waits past `until`, or for a request that's gone.
+struct Wire {
+    poll: mio::Poll,
+    events: mio::Events,
+    door: Arc<Door>,
+    until: Instant,
+}
+
+impl Wire {
+    fn new(until: Instant) -> std::io::Result<Wire> {
+        let poll = mio::Poll::new()?;
+        let waker = mio::Waker::new(poll.registry(), DOOR)?;
+        Ok(Wire { poll, events: mio::Events::with_capacity(4), door: Arc::new(Door { gone: AtomicBool::new(false), waker }), until })
+    }
+
+    /// How long it still has.
+    fn left(&self) -> std::io::Result<Duration> {
+        if self.door.gone.load(Relaxed) {
+            return Err(std::io::Error::other("stopped"));
+        }
+        let d = self.until.saturating_duration_since(Instant::now());
+        if d.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(d) }
+    }
+
+    /// Until something may have changed, for `most` at the longest. (What the
+    /// socket has to say is said once: try both ways before the next wait.)
+    fn wait(&mut self, most: Duration) -> std::io::Result<()> {
+        let left = self.left()?.min(most);
+        match self.poll.poll(&mut self.events, Some(left)) {
+            Err(e) if e.kind() != ErrorKind::Interrupted => Err(e),
+            _ => self.left().map(|_| ()),
+        }
+    }
+
+    /// Connect to `a`, for `most` at the longest.
+    fn connect(&mut self, a: SocketAddr, most: Duration) -> std::io::Result<TcpStream> {
+        let started = Instant::now();
+        let mut s = TcpStream::connect(a)?;
+        self.poll.registry().register(&mut s, SOCKET, mio::Interest::READABLE | mio::Interest::WRITABLE)?;
+        loop {
+            if let Some(e) = s.take_error()? {
+                return Err(e);
+            }
+            if s.peer_addr().is_ok() {
+                return Ok(s);
+            }
+            let left = most.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.wait(left)?;
+        }
+    }
+}
+
+fn run(w: &mut Wire, slot: &Arc<Slot>, list: &List, mut ask: Ask) -> Result<Vec<u8>, Failed> {
     let mut sent = false;
     for _ in 0..=ask.redirects {
-        let a = once(slot, list, &ask, until).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
+        let a = once(w, slot, list, &ask).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
         sent = true;
         if !ask.next(&a).map_err(|e| Failed { sent, ..e })? {
             return Ok(pack(&ask, a));
@@ -720,25 +813,28 @@ fn pack(ask: &Ask, mut a: Answer) -> Vec<u8> {
 /// its own, so it's asked on a thread that can be left behind; that one keeps
 /// its slot, so they can't pile up. A sidecar's address is the owner's word:
 /// it's not checked.
-fn addresses(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Result<Vec<SocketAddr>, Failed> {
+fn addresses(w: &mut Wire, slot: &Arc<Slot>, rules: &[Rule], ask: &Ask) -> Result<Vec<SocketAddr>, Failed> {
     let (u, at) = (&ask.url, ask.at());
     let all: Vec<IpAddr> = match &u.host {
         Host::Ip(ip) => vec![*ip],
         Host::Name(n) => {
             let (tx, rx) = std::sync::mpsc::channel();
-            let (name, slot) = (n.clone(), slot.clone());
+            let (name, slot, door) = (n.clone(), slot.clone(), w.door.clone());
             let look = move || {
                 let got = (name.as_str(), 0).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect::<Vec<_>>());
                 let _ = tx.send(got);
                 drop(slot);
+                let _ = door.waker.wake();
             };
             if std::thread::Builder::new().name("fetch-dns".into()).stack_size(512 << 10).spawn(look).is_err() {
                 return Err(Failed::new("busy", "the node has no thread for it: try again"));
             }
-            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Ok(a)) => a,
-                Ok(Err(_)) => return Err(Failed::new("failed", format!("{at}: no such host, or DNS didn't answer"))),
-                Err(_) => return Err(Failed::new("timeout", format!("{at}: DNS took too long"))),
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(a)) => break a,
+                    Ok(Err(_)) => return Err(Failed::new("failed", format!("{at}: no such host, or DNS didn't answer"))),
+                    Err(_) => w.wait(Duration::MAX).map_err(|_| Failed::new("timeout", format!("{at}: DNS took too long")))?,
+                }
             }
         }
     };
@@ -752,46 +848,55 @@ fn addresses(slot: &Arc<Slot>, rules: &[Rule], ask: &Ask, until: Instant) -> Res
     Ok(ok)
 }
 
-/// A socket whose every read and write ends by `until`, so nobody holds it
-/// longer by going slowly.
-struct Timed {
+/// A connection to a server. It never blocks: what can't be done now is
+/// `WouldBlock`.
+struct Conn {
     s: TcpStream,
-    until: Instant,
+    tls: Option<Box<rustls::ClientConnection>>,
+    /// Some of a request went out on it.
+    went: bool,
 }
 
-impl Timed {
-    fn left(&self) -> std::io::Result<Duration> {
-        let d = self.until.saturating_duration_since(Instant::now());
-        if d.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(d) }
-    }
-}
-
-fn late(e: std::io::Error) -> std::io::Error {
-    if e.kind() == ErrorKind::WouldBlock { ErrorKind::TimedOut.into() } else { e }
-}
-
-impl Read for Timed {
+impl Conn {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        self.s.set_read_timeout(Some(self.left()?))?;
-        self.s.read(b).map_err(late)
+        let Some(t) = &mut self.tls else { return self.s.read(b) };
+        loop {
+            // (An end without TLS's goodbye is an error here, not a 0.)
+            match t.reader().read(b) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            t.read_tls(&mut self.s)?;
+            t.process_new_packets().map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+        }
     }
-}
 
-impl Write for Timed {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.s.set_write_timeout(Some(self.left()?))?;
-        self.s.write(b).map_err(late)
+        self.flush()?;
+        let Some(t) = &mut self.tls else {
+            let n = self.s.write(b)?;
+            self.went |= n > 0;
+            return Ok(n);
+        };
+        let n = t.writer().write(b)?;
+        match self.flush() {
+            Err(e) if e.kind() != ErrorKind::WouldBlock => Err(e),
+            _ => Ok(n),
+        }
     }
+
+    /// Everything TLS has for the socket.
     fn flush(&mut self) -> std::io::Result<()> {
-        self.s.flush()
+        while let Some(t) = self.tls.as_mut().filter(|t| t.wants_write()) {
+            self.went |= t.write_tls(&mut self.s)? > 0;
+        }
+        Ok(())
     }
 }
 
-trait Both: Read + Write {}
-impl<T: Read + Write> Both for T {}
-
-/// One request and its answer, on a connection of its own.
-fn once(slot: &Arc<Slot>, list: &List, ask: &Ask, until: Instant) -> Result<Answer, Failed> {
+/// A new connection to where `ask` goes, its address checked, and its
+/// handshake done: none of the request has gone out.
+fn open(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Conn, Failed> {
     let at = ask.at();
     let fail = |what: &str, e: &std::io::Error| match e.kind() {
         ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
@@ -807,171 +912,257 @@ fn once(slot: &Arc<Slot>, list: &List, ask: &Ask, until: Instant) -> Result<Answ
     };
     let mut last = None;
     let mut s = None;
-    for a in addresses(slot, &list.rules, ask, until)? {
-        let left = until.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
+    for a in addresses(w, slot, &list.rules, ask)? {
         // One address that says nothing leaves time for the next.
-        match TcpStream::connect_timeout(&a, left.min(Duration::from_secs(5))) {
+        match w.connect(a, Duration::from_secs(5)) {
             Ok(c) => {
                 s = Some(c);
                 break;
             }
             Err(e) => last = Some(e),
         }
+        if w.left().is_err() {
+            break;
+        }
     }
-    let Some(s) = s else { return Err(fail("connecting", &last.unwrap_or(ErrorKind::TimedOut.into()))) };
+    let Some(mut s) = s else { return Err(fail("connecting", &last.unwrap_or(ErrorKind::TimedOut.into()))) };
     let _ = s.set_nodelay(true);
-    let mut s: Box<dyn Both> = if ask.url.tls {
-        let name = match &ask.url.host {
-            Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| Failed::new("bad", format!("{at}: no certificate could be for it")))?,
-            Host::Ip(ip) => rustls::pki_types::ServerName::from(*ip),
-        };
-        let mut conn = rustls::ClientConnection::new(tls, name).map_err(|e| Failed::new("failed", format!("{at}: TLS: {e}")))?;
-        let mut s = Timed { s, until };
-        // The handshake first: until it's done, none of the request went out.
-        while conn.is_handshaking() {
-            conn.complete_io(&mut s).map_err(|e| fail("TLS", &e))?;
-        }
-        Box::new(rustls::StreamOwned::new(conn, s))
-    } else {
-        Box::new(Timed { s, until })
+    if !ask.url.tls {
+        return Ok(Conn { s, tls: None, went: false });
+    }
+    let name = match &ask.url.host {
+        Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| Failed::new("bad", format!("{at}: no certificate could be for it")))?,
+        Host::Ip(ip) => rustls::pki_types::ServerName::from(*ip),
     };
-    let wrote = s.write_all(ask.head().as_bytes()).and_then(|()| s.write_all(&ask.body)).and_then(|()| s.flush());
-    // A server may answer before it has read it all (413), and hang up: hear
-    // it out before calling the write a failure.
-    let sent = |e: Failed| Failed { sent: true, ..e };
-    if let Err(e) = &wrote {
-        if e.kind() == ErrorKind::TimedOut {
-            return Err(sent(fail("sending", e)));
+    let mut t = rustls::ClientConnection::new(tls, name).map_err(|e| Failed::new("failed", format!("{at}: TLS: {e}")))?;
+    let mut shake = || -> std::io::Result<()> {
+        let wait = |r: std::io::Result<usize>| match r {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
+            r => r.map(Some),
+        };
+        loop {
+            while t.wants_write() && wait(t.write_tls(&mut s))?.is_some() {}
+            if !t.is_handshaking() {
+                return Ok(());
+            }
+            match wait(t.read_tls(&mut s))? {
+                None => w.wait(Duration::MAX)?,
+                Some(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Some(_) => {
+                    if let Err(e) = t.process_new_packets() {
+                        // Tell the server why, if it will hear it.
+                        let _ = t.write_tls(&mut s);
+                        return Err(std::io::Error::new(ErrorKind::InvalidData, e));
+                    }
+                }
+            }
         }
-    }
-    read_answer(&mut *s, ask.method == "HEAD", &mut |n| slot.hold(n)).map_err(|e| {
-        sent(match (e, &wrote) {
-            (Bad::Io(_), Err(w)) => fail("sending", w),
-            (Bad::Io(e), _) => fail("its answer", &e),
-            (Bad::Said(why), _) => Failed::new("failed", format!("{at}: {why}")),
-            (Bad::Failed(f), _) => f,
-        })
-    })
+    };
+    shake().map_err(|e| fail("TLS", &e))?;
+    Ok(Conn { s, tls: Some(Box::new(t)), went: false })
 }
 
+/// One request and its answer, on a connection of its own. A redirect to
+/// follow is only its head.
+fn once(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Answer, Failed> {
+    let mut c = open(w, slot, list, ask)?;
+    exchange(w, slot, ask, &mut c).map_err(|e| Failed { sent: c.went, ..e })
+}
+
+fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, c: &mut Conn) -> Result<Answer, Failed> {
+    let at = ask.at();
+    let fail = |what: &str, e: &std::io::Error| match e.kind() {
+        ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
+        _ => Failed::new("failed", format!("{at}: {what}: {e}")),
+    };
+    let head = ask.head().into_bytes();
+    let (mut gone, all) = (0, head.len() + ask.body.len());
+    // Why the rest of the request can't go. A server may answer before it has
+    // read it all (413), and hang up: hear it out before that's the failure.
+    let mut stuck = None;
+    let mut r = Reader::new(ask.method == "HEAD");
+    let (mut answer, mut part) = (None, [0u8; 16 << 10]);
+    loop {
+        let mut moved = false;
+        while gone < all && stuck.is_none() {
+            match c.write(head.get(gone..).filter(|h| !h.is_empty()).unwrap_or_else(|| &ask.body[gone - head.len()..])) {
+                Ok(n) => (gone, moved) = (gone + n, true),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => stuck = Some(e),
+            }
+        }
+        if let Err(e) = c.flush() {
+            if e.kind() != ErrorKind::WouldBlock {
+                stuck.get_or_insert(e);
+            }
+        }
+        let said = |b: Bad| Failed::new("failed", format!("{at}: {}", b.0));
+        match c.read(&mut part) {
+            Ok(0) => {
+                r.eof().map_err(|b| stuck.as_ref().map_or_else(|| said(b), |e| fail("sending", e)))?;
+                moved = true;
+            }
+            Ok(n) => {
+                r.buf.extend_from_slice(&part[..n]);
+                moved = true;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => moved = true,
+            Err(e) => return Err(stuck.map_or_else(|| fail("its answer", &e), |e| fail("sending", &e))),
+        }
+        if answer.is_none() {
+            answer = r.head().map_err(said)?;
+        }
+        if let Some(a) = &mut answer {
+            if ask.leads(a).is_some() {
+                return Ok(Answer { body: vec![], ..std::mem::take(a) });
+            }
+            let too_big = || Failed::new("failed", format!("{at}: its answer is over {} MB", MAX_BODY >> 20));
+            if r.length().is_some_and(|n| n > MAX_BODY as u64) {
+                return Err(too_big());
+            }
+            let was = a.body.len();
+            // One byte of room past the most: enough to see it's too big.
+            r.body(&mut a.body, MAX_BODY + 1 - was).map_err(said)?;
+            slot.hold(a.body.len() - was)?;
+            if a.body.len() > MAX_BODY {
+                return Err(too_big());
+            }
+            if r.done() {
+                return Ok(std::mem::take(a));
+            }
+        }
+        if !moved {
+            w.wait(Duration::MAX).map_err(|e| fail(if gone < all { "sending" } else { "its answer" }, &e))?;
+        } else {
+            w.left().map_err(|e| fail("its answer", &e))?;
+        }
+    }
+}
+
+/// What makes an answer no good.
 #[derive(Debug)]
-enum Bad {
-    Io(std::io::Error),
-    Said(String),
-    Failed(Failed),
-}
+struct Bad(String);
 
-impl From<std::io::Error> for Bad {
-    fn from(e: std::io::Error) -> Bad {
-        Bad::Io(e)
+impl From<&str> for Bad {
+    fn from(s: &str) -> Bad {
+        Bad(s.into())
     }
 }
 
-fn cut() -> Bad {
-    Bad::Said("the connection closed before the answer's end".into())
+/// An answer as it comes: bytes in at `buf`, then its head and its body out.
+struct Reader {
+    /// To a HEAD, which has no body whatever its headers say.
+    to_head: bool,
+    buf: Vec<u8>,
+    left: Left,
 }
 
-/// An answer, whole or not at all. `head`: to a HEAD, which has no body
-/// whatever its headers say. `hold` is asked before each new part is kept.
-fn read_answer(s: &mut dyn Both, head: bool, hold: &mut dyn FnMut(usize) -> Result<(), Failed>) -> Result<Answer, Bad> {
-    let said = |s: &str| Bad::Said(s.into());
-    let mut buf = vec![];
-    let mut part = [0u8; 16 << 10];
-    let (status, headers) = loop {
-        let n = s.read(&mut part)?;
-        if n == 0 {
-            return Err(cut());
-        }
-        buf.extend_from_slice(&part[..n]);
+/// What's still to come.
+enum Left {
+    Head,
+    Bytes(u64),
+    Chunked(Chunked),
+    /// A body with no length: it ends as the connection does.
+    Open,
+    Nothing,
+}
+
+impl Reader {
+    fn new(to_head: bool) -> Reader {
+        Reader { to_head, buf: vec![], left: Left::Head }
+    }
+
+    /// Its status and headers, once they're all here.
+    fn head(&mut self) -> Result<Option<Answer>, Bad> {
         // Any `100 Continue`s go by first.
-        let got = loop {
+        let (status, headers) = loop {
             let mut hs = [httparse::EMPTY_HEADER; MAX_HEADERS];
             let mut r = httparse::Response::new(&mut hs);
-            match r.parse(&buf) {
-                Ok(httparse::Status::Partial) if buf.len() <= MAX_HEAD => break None,
-                Ok(httparse::Status::Partial) => return Err(said("its headers are too long")),
-                Err(httparse::Error::TooManyHeaders) => return Err(said("it has too many headers")),
-                Err(_) => return Err(said("it didn't answer in HTTP")),
+            match r.parse(&self.buf) {
+                Ok(httparse::Status::Partial) if self.buf.len() <= MAX_HEAD => return Ok(None),
+                Ok(httparse::Status::Partial) => return Err("its headers are too long".into()),
+                Err(httparse::Error::TooManyHeaders) => return Err("it has too many headers".into()),
+                Err(_) => return Err("it didn't answer in HTTP".into()),
                 Ok(httparse::Status::Complete(at)) => {
                     let status = r.code.unwrap_or(0);
                     let hs: Vec<(String, String)> = r.headers.iter().map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
-                    buf.drain(..at);
+                    self.buf.drain(..at);
                     match status {
-                        101 => return Err(said("it switched protocols, unasked")),
-                        100..=199 => continue,
-                        200..=999 => break Some((status, hs)),
-                        _ => return Err(said("it didn't answer in HTTP")),
+                        101 => return Err("it switched protocols, unasked".into()),
+                        100..=199 => {}
+                        200..=999 => break (status, hs),
+                        _ => return Err("it didn't answer in HTTP".into()),
                     }
                 }
             }
         };
-        if let Some(g) = got {
-            break g;
-        }
-    };
-    let all = |k: &str| headers.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
-    let mut body = vec![];
-    if head || status == 204 || status == 304 {
-        return Ok(Answer { status, headers, body });
-    }
-    let too_big = || Bad::Said(format!("its answer is over {} MB", MAX_BODY >> 20));
-    let (te, cl) = (all("transfer-encoding"), all("content-length"));
-    if !te.is_empty() {
-        if te.len() != 1 || !te[0].eq_ignore_ascii_case("chunked") {
-            return Err(said("it answered in a transfer-encoding that wasn't asked for"));
-        }
-        let mut c = Chunked::default();
-        loop {
-            let was = body.len();
-            // One byte of room past the most: enough to see it's too big.
-            let used = c.feed(&buf, &mut body, MAX_BODY + 1 - was).map_err(|e| Bad::Said(e.0.into()))?;
-            hold(body.len() - was).map_err(Bad::Failed)?;
-            if body.len() > MAX_BODY {
-                return Err(too_big());
+        let all = |k: &str| headers.iter().filter(|(n, _)| n == k).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        let (te, cl) = (all("transfer-encoding"), all("content-length"));
+        self.left = if self.to_head || status == 204 || status == 304 {
+            Left::Nothing
+        } else if !te.is_empty() {
+            if te.len() != 1 || !te[0].eq_ignore_ascii_case("chunked") {
+                return Err("it answered in a transfer-encoding that wasn't asked for".into());
             }
-            buf.drain(..used);
-            if c.done() {
-                return Ok(Answer { status, headers, body });
+            Left::Chunked(Chunked::default())
+        } else {
+            // Lengths that differ, or that aren't one: no telling where it ends.
+            match cl.first() {
+                None => Left::Open,
+                Some(&n) if cl.iter().all(|&m| m == n) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Left::Bytes(n.parse().unwrap_or(u64::MAX)),
+                Some(_) => return Err("its content-length makes no sense".into()),
             }
-            let n = s.read(&mut part)?;
-            if n == 0 {
-                return Err(cut());
+        };
+        Ok(Some(Answer { status, headers, body: vec![] }))
+    }
+
+    /// How much more there is, if it says so.
+    fn length(&self) -> Option<u64> {
+        if let Left::Bytes(n) = self.left { Some(n) } else { None }
+    }
+
+    /// The next of its body, `room` bytes at most, onto `out`.
+    fn body(&mut self, out: &mut Vec<u8>, room: usize) -> Result<(), Bad> {
+        match &mut self.left {
+            Left::Chunked(c) => {
+                let used = c.feed(&self.buf, out, room).map_err(|e| Bad::from(e.0))?;
+                self.buf.drain(..used);
+                if c.done() {
+                    self.left = Left::Nothing;
+                }
             }
-            buf.extend_from_slice(&part[..n]);
+            Left::Bytes(n) => {
+                let k = self.buf.len().min(room).min(usize::try_from(*n).unwrap_or(usize::MAX));
+                out.extend(self.buf.drain(..k));
+                *n -= k as u64;
+                if *n == 0 {
+                    self.left = Left::Nothing;
+                }
+            }
+            Left::Open => out.extend(self.buf.drain(..room.min(self.buf.len()))),
+            Left::Head | Left::Nothing => {}
         }
+        Ok(())
     }
-    // Lengths that differ, or that aren't one: no telling where it ends.
-    let want = match cl.first() {
-        None => None,
-        Some(&n) if cl.iter().all(|&m| m == n) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => Some(n.parse::<usize>().unwrap_or(usize::MAX)),
-        Some(_) => return Err(said("its content-length makes no sense")),
-    };
-    if want.is_some_and(|n| n > MAX_BODY) {
-        return Err(too_big());
+
+    /// It has all been read.
+    fn done(&self) -> bool {
+        matches!(self.left, Left::Nothing)
     }
-    let mut more = buf;
-    loop {
-        more.truncate(want.map_or(usize::MAX, |w| w - body.len()));
-        hold(more.len()).map_err(Bad::Failed)?;
-        body.append(&mut more);
-        if body.len() > MAX_BODY {
-            return Err(too_big());
+
+    /// The connection closed: that's an end only for a body with no length.
+    fn eof(&mut self) -> Result<(), Bad> {
+        match self.left {
+            Left::Open if self.buf.is_empty() => self.left = Left::Nothing,
+            Left::Nothing | Left::Open => {}
+            _ => return Err("the connection closed before the answer's end".into()),
         }
-        if want == Some(body.len()) {
-            return Ok(Answer { status, headers, body });
-        }
-        match s.read(&mut part)? {
-            // Over TLS, an end without a goodbye is an error before this.
-            0 if want.is_none() => return Ok(Answer { status, headers, body }),
-            0 => return Err(cut()),
-            n => more.extend_from_slice(&part[..n]),
-        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 #[path = "tests/fetch.rs"]
-mod tests;
+pub mod tests;
