@@ -41,8 +41,7 @@
 - A fleet's bucket can be on Google Cloud Storage, with an HMAC key. Google's
   conditions on a write go by an object's generation, and it slows down more
   than one write a second to one object, so combd speaks its own form of the
-  API there. S3 and R2 work as before. It's tested on a server that follows
-  Google's documents, and not yet on a real bucket.
+  API there. S3 and R2 work as before. It was tried on a real bucket.
 - On Google's machines a fleet's bucket needs no key: `COMBD_S3_KEY=host` uses
   the machine's own service account, by tokens that last an hour. It's only for
   a bucket on Google Cloud Storage, and never the default. It's tested on a

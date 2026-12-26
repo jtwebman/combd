@@ -260,8 +260,10 @@ with the token it has until that one ends.
   same address, so this should work there. We haven't tried it. Every container
   in the pod has the pod's rights, a sidecar too.
 
-All of this is new in 0.2.1. It's tested on servers that follow Google's
-documents, and not yet on Google itself.
+All of this is new in 0.2.1. A bucket with an HMAC key was tried on Google itself,
+with three nodes, one of them killed in the middle of writes, and none was lost.
+`COMBD_S3_KEY=host` is tested on a server that acts as Google's, and not yet on a
+real machine.
 
 ## Starting a node
 

@@ -92,9 +92,11 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
    - reqwest 0.12 (`sdk/reqwest`, `docs/src/reqwest.md`) and redis 1.x (`sdk/redis`, `docs/src/redis-crate.md`): done on the branch `0.2.1`.
    - Left for later: reqwest 0.13, a client's certificate (for a fetch, and for a pool), HTTP/2 to the outside.
 6. **Move the test app**, and say how many lines changed and why. Done on the branch `0.2.1` (`examples/orders`), but for its live feed. Then the guide, and the list of what can't move.
-7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source. The bucket, and the credentials for it, are built on the branch `0.2.1` and not yet run on Google itself: plan.md has the commands ("A fleet's bucket on Google Cloud Storage"). Pub/Sub is designed there. Left for later: **AWS's roles** for a bucket on S3, from a machine (IMDSv2), a container (ECS), or a pod (EKS). It's another protocol, with a session token in the signature, and three places to ask.
+7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source. The bucket is done on the branch `0.2.1`, and was tried on a real one (plan.md, "A fleet's bucket on Google Cloud Storage"). Credentials from the host are built there, and not yet tried on a real machine: plan.md has the commands ("Credentials from the host"). Pub/Sub is designed there. Left for later: **AWS's roles** for a bucket on S3, from a machine (IMDSv2), a container (ECS), or a pod (EKS). It's another protocol, with a session token in the signature, and three places to ask.
 
 Left out of 0.2.1, so it isn't lost: **a pool's settings aren't in the messages between nodes.** During an update, a node on 0.2.0 may lend a connection that it made without the pool's new `ca`. Updating every node before the setting is used covers it, and the docs say so. A hash of the settings in those messages would close it: a node that has other settings says no.
+
+Left out of 0.2.1 too: **a node that's asked to stop doesn't hand its objects over.** `SIGTERM` ends it as a crash does, so each object it has waits for the lease to run out (10 s unless set) at every update. Nothing acknowledged is lost. Seen in the drill on Google's bucket, and the same on S3: 3 to 5 s with a lease of 3 s. A move already seals an object and lets the next node claim it at once (`own.rs`, `try_leave`), so stopping could do that for each.
 
 After it: native processes, then traces over OTLP.
 
