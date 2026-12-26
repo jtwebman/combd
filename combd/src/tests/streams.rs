@@ -182,7 +182,7 @@ fn lost(port: u16, held: &mut usize) -> u32 {
 fn hears(port: u16, held: &mut usize, was: u32) {
     let t = std::time::Instant::now();
     while lost(port, held) <= was {
-        assert!(t.elapsed() < Duration::from_secs(10), "the cell never heard its client was gone");
+        assert!(t.elapsed() < PATIENCE, "the cell never heard its client was gone");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -438,8 +438,9 @@ fn streams_over_tls() {
 /// slow isn't.
 #[test]
 fn a_client_that_stops_is_given_up_on() {
-    for wasm in guests() {
-        let lim = http::Limits { read_timeout: Duration::from_millis(1500), ..http::Limits::default() };
+    const LIMIT: Duration = Duration::from_secs(3);
+    let try_with = |wasm: Vec<u8>| {
+        let lim = http::Limits { read_timeout: LIMIT, ..http::Limits::default() };
         let (port, _keep) = node_of(interp(), &wasm, 16, "", |c, _| http::Config { limits: lim.clone(), ..c });
         let mut held = 1;
         let mut s = dial(port);
@@ -451,16 +452,20 @@ fn a_client_that_stops_is_given_up_on() {
         write!(s, "GET /pour HTTP/1.1\r\nhost: a\r\n\r\n").unwrap();
         hears(port, &mut held, 1);
         drop(s);
-        // Slow: twice the limit in all, never that long between bytes.
+        // Slow: over the limit in all, a thirtieth of it between two bytes.
         let mut s = dial(port);
-        write!(s, "POST /count HTTP/1.1\r\nhost: a\r\ncontent-length: 30\r\n\r\n").unwrap();
-        for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(100));
-            s.write_all(b"x").unwrap();
+        write!(s, "POST /count HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n").unwrap();
+        let (t, mut n) = (std::time::Instant::now(), 0u64);
+        while t.elapsed() < LIMIT * 3 / 2 {
+            std::thread::sleep(LIMIT / 30);
+            s.write_all(b"1\r\nx\r\n").unwrap();
+            n += 1;
         }
+        s.write_all(b"0\r\n\r\n").unwrap();
         assert!(head(&mut s).starts_with("HTTP/1.1 200"));
-        assert_eq!(body(&mut s), (30u64.to_le_bytes().to_vec(), true));
-    }
+        assert_eq!(body(&mut s), (n.to_le_bytes().to_vec(), true));
+    };
+    std::thread::scope(|s| guests().into_iter().for_each(|wasm| drop(s.spawn(|| try_with(wasm)))));
 }
 
 /// The cells' process dies in the middle: the answer breaks off, an upload

@@ -1175,8 +1175,11 @@ fn a_stream_nobody_reads_holds_its_window() {
 
 /// A stream's time is for each wait on the server: one that keeps sending may
 /// take longer, one that stops may not, and what the cell takes isn't counted.
+/// (None of these servers hangs up, so an end is the limit's doing. The limit
+/// is thirty times what lies between two parts of an answer, for a busy machine.)
 #[test]
 fn a_streams_time_is_the_servers() {
+    const LIMIT: Duration = Duration::from_secs(3);
     let to = serve(|mut s| {
         let (head, mut b) = head_of(&mut s);
         while !b.ends_with(b"0\r\n\r\n") && head.starts_with("POST") {
@@ -1184,40 +1187,56 @@ fn a_streams_time_is_the_servers() {
             let n = s.read(&mut more).unwrap();
             b.extend_from_slice(&more[..n]);
         }
+        // Until the other side hangs up.
+        let hold = |mut s: std::net::TcpStream| while s.read(&mut [0; 100]).is_ok_and(|n| n > 0) {};
         if head.contains(" /never ") {
-            return std::thread::sleep(Duration::from_secs(5));
+            return hold(s);
         }
-        while head.contains(" /soon ") && s.write_all(b"HTTP/1.1 102 Soon\r\n\r\n").is_ok() {
+        while head.contains(" /soon ") {
+            if s.write_all(b"HTTP/1.1 102 Soon\r\n\r\n").is_err() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
-        for _ in 0..8 {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n.");
+        let t = Instant::now();
+        while head.contains(" /on ") && t.elapsed() < LIMIT * 3 / 2 {
             std::thread::sleep(Duration::from_millis(100));
             let _ = s.write_all(b".");
         }
         if head.contains(" /stops ") {
-            std::thread::sleep(Duration::from_secs(5));
+            hold(s);
         }
     });
     let f = local();
-    let ask = |path: &str, stream: bool| if stream { json!({ "method": "POST", "url": format!("{to}{path}"), "timeout_ms": 400, "stream": true }) } else { json!({ "url": format!("{to}{path}"), "timeout_ms": 400 }) };
-    let mut up = Up::local(&f, ask("", false));
-    assert_eq!((up.head()["status"].as_u64(), up.body()), (Some(200), (b"........".to_vec(), End::Whole)));
-    let t = Instant::now();
-    let mut up = Up::local(&f, ask("stops", false));
-    assert_eq!((up.head()["status"].as_u64(), up.body()), (Some(200), (b"........".to_vec(), End::Cut)));
-    assert!(t.elapsed() < Duration::from_secs(4));
-    assert_eq!(Up::local(&f, ask("never", false)).head()["kind"], "timeout");
-    let t = Instant::now();
-    assert_eq!(Up::local(&f, ask("soon", false)).head()["kind"], "timeout");
-    assert!(t.elapsed() < Duration::from_secs(2), "its answer is no nearer");
-    // A second between the parts of its body.
-    let mut up = Up::local(&f, ask("", true));
-    std::thread::sleep(Duration::from_millis(1000));
-    up.write(b"x");
-    std::thread::sleep(Duration::from_millis(1000));
-    up.end(End::Whole);
-    assert_eq!((up.head()["status"].as_u64(), up.body().1), (Some(200), End::Whole));
+    let up = |path: &str, stream: bool| {
+        let mut ask = json!({ "url": format!("{to}{path}"), "timeout_ms": LIMIT.as_millis() as u64 });
+        if stream {
+            (ask["method"], ask["stream"]) = ("POST".into(), true.into());
+        }
+        Up::local(&f, ask)
+    };
+    let answer = |mut up: Up| (up.head()["status"].as_u64(), up.body());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let t = Instant::now();
+            let (status, (dots, end)) = answer(up("on", false));
+            assert!((status, end) == (Some(200), End::Whole) && dots.len() > 1 && t.elapsed() > LIMIT, "{status:?} {end:?} after {:?}", t.elapsed());
+        });
+        s.spawn(|| assert_eq!(answer(up("stops", false)), (Some(200), (b".".to_vec(), End::Cut))));
+        s.spawn(|| assert_eq!(up("never", false).head()["kind"], "timeout"));
+        // Its answer is no nearer, for all it says.
+        s.spawn(|| assert_eq!(up("soon", false).head()["kind"], "timeout"));
+        // Longer than the limit between the parts of the request's body.
+        s.spawn(|| {
+            let mut up = up("", true);
+            std::thread::sleep(LIMIT * 5 / 4);
+            up.write(b"x");
+            std::thread::sleep(LIMIT * 5 / 4);
+            up.end(End::Whole);
+            assert_eq!(answer(up), (Some(200), (b".".to_vec(), End::Whole)));
+        });
+    });
     settled(&f);
 }
 
