@@ -87,6 +87,9 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
 3. **Streams in async handlers**, requests and answers. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/rust-sdk.md`).
 4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell.
 5. **Libraries like axum and sqlx**, apart from `combd-sdk`.
+   - sqlx: done on the branch `0.2.1` (`sdk/sqlx`, `docs/src/sqlx.md`). sqlx 0.9 is left for later.
+   - axum: done on the branch `0.2.1` (`sdk/axum`, `docs/src/axum.md`), but for its WebSockets. plan.md has three ways to do those, and one is to be chosen ("axum in a cell").
+   - Left for later: Redis and HTTP client libraries. HTTP needs 4.
 6. **Move the test app**, and say how many lines changed and why. Then the guide, and the list of what can't move.
 7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source.
 
