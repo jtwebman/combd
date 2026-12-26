@@ -34,6 +34,10 @@ pub mod stream;
 pub mod task;
 pub mod ws;
 
+/// The most a statement with its values, or a request to the outside, may
+/// be: the host's own limit. Over it, it would crash the cell.
+pub(crate) const MAX_BIG: usize = (10 << 20) + (64 << 10);
+
 /// JSON text, written straight into a buffer: `Value::to_string()` goes
 /// through `Display` (a `fmt` call and an io adapter per piece), several
 /// times slower.

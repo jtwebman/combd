@@ -113,7 +113,7 @@ line tool.
 | `LISTEN`, `PgListener` | An error. Use a [source](sources.md). |
 | `COPY` | An error. Insert many rows with `UNNEST`, and read many with `fetch`. |
 | `Connection::describe` | An error. The macros don't need it in a cell. |
-| A statement and its values of over 1 MB | An error. Send less at a time. |
+| A statement and its values of over 10 MB | An error. Send less at a time. |
 | One row of over 16 MB | An error. |
 | TLS features | The app doesn't build. The pool does [TLS](postgres.md#tls). |
 | Other databases, `sqlx::any` | They aren't here. |

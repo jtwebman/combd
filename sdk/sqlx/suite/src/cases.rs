@@ -470,6 +470,14 @@ impl Parts for sqlx::postgres::PgDatabaseError {
 pub async fn large_parameter(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
     out.got("900 KB", sqlx::query_scalar::<_, i32>("SELECT length($1)").bind("x".repeat(900 << 10)).fetch_one(db).await);
     out.got("2 MB", sqlx::query_scalar::<_, i32>("SELECT length($1)").bind("x".repeat(2 << 20)).fetch_one(db).await);
+    let bytes = vec![7u8; 10 << 20];
+    out.got("10 MB", sqlx::query_scalar::<_, i32>("SELECT length($1)").bind(&bytes).fetch_one(db).await);
+    let mut tx = db.begin().await?;
+    out.got("in a transaction", sqlx::query_scalar::<_, i32>("SELECT length($1)").bind(&bytes).fetch_one(&mut *tx).await);
+    drop(tx);
+    let many: Vec<String> = (0..50_000).map(|i| format!("{i:0100}")).collect();
+    out.got("UNNEST", sqlx::query_scalar::<_, i64>("SELECT count(DISTINCT v) FROM unnest($1::text[]) v").bind(many).fetch_one(db).await);
+    out.got("11 MB", sqlx::query_scalar::<_, i32>("SELECT length($1)").bind(vec![7u8; 11 << 20]).fetch_one(db).await);
     out.got("the pool goes on", sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(db).await);
     Ok(())
 }

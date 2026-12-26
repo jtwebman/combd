@@ -14,6 +14,12 @@
 - `combd-sdk`: `task::pg::describe` says what a statement takes and gives. A
   session has `pages`, for a result of any size, and `script`, for many
   statements at once.
+- A statement with its values, and a request to Redis, may be 10 MB. It was
+  1 MB. An app can have 64 MB of requests over 1 MB on their way from one
+  node. On a node from before, a larger one ends the instance, so update
+  every node first.
+- Fixed: a pooled `SELECT` with a result far over 16 MB was read to its end
+  before it failed. It fails as soon as it's over, and its connection closes.
 - `pg::query`, and `pg_query` for other languages, learned more types:
   `numeric`, `date`, `time`, `timestamp`, `timestamptz`, `bytea`, `uuid`,
   enums, domains, arrays, and pgvector's `vector`. A parameter can be of any

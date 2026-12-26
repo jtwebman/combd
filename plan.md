@@ -2281,7 +2281,21 @@ pool each don't use up the database.
 - A result over 16 MB outside a transaction. The statement is run again, on
   a session, so it must be one that can't write: in a read-only transaction.
 - A page left unread (the client hung up on an export) keeps a connection
-  busy with rows nobody wants. That connection is closed.
+  busy with rows nobody wants. That connection is closed, or if they're in a
+  cursor, reset.
+- A slow client's time counts as the statement's. The first try left the rows
+  waiting in the connection, with the statement still running, so an export
+  that took over 5 s was cut off. (Found in review.) With a cursor nothing
+  runs between two pages. How many rows a `FETCH` asks for comes from the size
+  of those before, since Postgres can't be asked for a megabyte.
+- What can't have a cursor (a write with `RETURNING`, a read that locks rows)
+  is asked for one and fails its transaction. So a statement with a word like
+  `update` in it never is. It's read 16 MB at a time.
+- The next holder of a connection reads on in the last one's cursor.
+- A pooled read of far over 16 MB is read to its end only to be thrown away,
+  and times out first. That connection is closed instead.
+- Many statements of 10 MB at once take the node's memory. An app's big ones
+  are held to 64 MB on a node.
 - A request ends, and its lease with it, while sqlx still keeps the
   connection for the next one.
 - `LISTEN` and `COPY`, which would wait forever. They're refused at once.
@@ -2293,8 +2307,8 @@ for the list in `sdk/sqlx/differences.txt`, which the check holds it to. A
 changed table turned out better than planned: the server tells sqlx its new
 columns before the rows, so there's no error. The other checks: 100 requests
 at once on one pool of sqlx's, transactions dropped with the request, and an
-instance that crashes in one. `LISTEN`, `COPY`, a statement over 1 MB, and a
-row over 16 MB are errors. The 1 MB is the host's limit for a call.
+instance that crashes in one. `LISTEN`, `COPY`, a statement over 10 MB, and a
+row over 16 MB are errors.
 
 sqlx 0.9 needs `async-io` 2 and two more crates in place of `async-std`. It
 isn't done. The server in the cell wouldn't change.

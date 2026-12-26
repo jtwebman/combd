@@ -88,4 +88,4 @@ An error's `sent` says whether the commands may have run anyway: the answer
 timed out, or the connection broke. combd never sends them twice by itself.
 Before you do, make sure that's safe. `SET` usually is and `INCR` isn't.
 
-A request is at most 1 MB and 10,000 commands, and an answer 16 MB.
+A request is at most 10 MB and 10,000 commands, and an answer 16 MB.

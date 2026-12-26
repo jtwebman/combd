@@ -52,8 +52,9 @@ fn request_ms() -> u64 {
 
 /// The host's longest timer. A longer `sleep` is several.
 const MAX_TIMER_MS: u64 = 30_000;
-/// The host's largest message (a statement, a call). Over it, the host
-/// crashes the instance and every request on it: here it's an error.
+/// The host's largest message to another process. Over it, the host crashes
+/// the instance and every request on it: here it's an error. (A statement
+/// may be `MAX_BIG`.)
 const MAX_ASK: usize = 1 << 20;
 /// What one callback may hand the host in all (its cap is 16 MB; the rest
 /// is room for a short error).
@@ -414,8 +415,8 @@ impl<F> Drop for Wait<F> {
 /// cleans up if this is dropped first.
 async fn ask<M: AsRef<[u8]> + Unpin>(msg: M, late: Option<Cleanup>, start: impl FnOnce(u64, &M) -> u64 + Unpin) -> Result<Vec<u8>, String> {
     let len = msg.as_ref().len();
-    if len > MAX_ASK {
-        return Err("too large: a statement or a message is at most 1 MB".into());
+    if len > crate::MAX_BIG {
+        return Err("too large: a statement and its values are at most 10 MB".into());
     }
     if !spend(len) {
         return Err("too much at once: 16 MB of statements, messages, and answers".into());
@@ -459,6 +460,9 @@ pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Resul
 pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
     let msg = to_json(msg);
     async move {
+        if msg.len() > MAX_ASK {
+            return crate::json!({ "error": "too large: a message is at most 1 MB" });
+        }
         match ask(msg, None, |req, m| host::call(req, m)).await {
             Ok(answer) => serde_json::from_slice(&answer).unwrap_or(Value::Null),
             Err(e) => crate::json!({ "error": e }),
@@ -1369,9 +1373,9 @@ mod tests {
     #[test]
     fn what_the_host_would_crash_on_is_an_error() {
         on_request(1, async {
-            let big = "x".repeat(MAX_ASK);
-            let one = pg::query("main", &big, &[]).await.unwrap_err();
-            assert!(!send(&json!(big)));
+            let one = pg::query("main", &"x".repeat(crate::MAX_BIG), &[]).await.unwrap_err();
+            let big = json!("x".repeat(MAX_ASK));
+            assert!(!send(&big) && call(&big).await["error"] == "too large: a message is at most 1 MB");
             let some = "x".repeat(MAX_ASK - 100);
             let all = join_all((0..17).map(|_| call(&json!(some)))).await;
             format!("200 {one} {}", all[16])
@@ -1380,7 +1384,7 @@ mod tests {
         for t in 1..=15 {
             done(t, "{}");
         }
-        assert_eq!(said(), ["1 respond 200 too large: a statement or a message is at most 1 MB {\"error\":\"too much at once: 16 MB of statements, messages, and answers\"}"]);
+        assert_eq!(said(), ["1 respond 200 too large: a statement and its values are at most 10 MB {\"error\":\"too much at once: 16 MB of statements, messages, and answers\"}"]);
         on_request(2, async { "x".repeat(17 << 20) });
         assert_eq!(said(), ["2 respond 500 {\"error\":\"the answer is too large\"}"]);
     }
