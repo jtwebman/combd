@@ -85,8 +85,14 @@ a transaction every result does. Outside of one, sqlx's first try gets nothing,
 and the statement runs a second time, in a read-only transaction. After that
 the instance knows, and asks for pages at once.
 
+The time your app takes over the rows doesn't count towards the pool's
+`statement_timeout_ms`, so a slow client can download a long export. The
+whole transaction still has `lease_ms`, 60 s by default. Raise that if clients
+may take longer.
+
 A statement that writes, and returns over 16 MB, gives an error outside a
-transaction. What it wrote is saved.
+transaction. What it wrote is saved. In a transaction it works, but past 16 MB
+your app's time does count.
 
 ## The macros
 
@@ -107,7 +113,7 @@ line tool.
 | `LISTEN`, `PgListener` | An error. Use a [source](sources.md). |
 | `COPY` | An error. Insert many rows with `UNNEST`, and read many with `fetch`. |
 | `Connection::describe` | An error. The macros don't need it in a cell. |
-| A statement and its values of over 1 MB | An error. Send less at a time. |
+| A statement and its values of over 10 MB | An error. Send less at a time. |
 | One row of over 16 MB | An error. |
 | TLS features | The app doesn't build. The pool does [TLS](postgres.md#tls). |
 | Other databases, `sqlx::any` | They aren't here. |
@@ -119,6 +125,7 @@ line tool.
 |---|---|---|
 | A statement that fails after some rows, outside a transaction | The rows, then the error | The error |
 | In a transaction, the same | The rows, then the error | Most of the rows, then the error |
+| A `fetch` your app reads slowly | Its time counts towards `statement_timeout` | It doesn't |
 | A script (`raw_sql`) that fails | The results before it, then the error | The error |
 | A script of many statements that returns rows | Each column has its type | Each column is `TEXT` |
 | A table changed since a connection first read it | An error, `cached plan must not change result type` | The new columns |

@@ -626,7 +626,10 @@ impl Server {
                             if let Some((shape, _)) = known {
                                 self.remember(key, (shape, true));
                             }
-                            return Err(Fail::Lost("result too large: over 16 MB, from a statement that writes. What it wrote is saved. Run it in a transaction to get a result of any size".into()));
+                            // (A read that calls a function that writes: the
+                            // node hung up on it, so nobody knows.)
+                            let saved = if p.kind.reads && p.kind.first != "with" { "may be" } else { "is" };
+                            return Err(Fail::Lost(format!("result too large: over 16 MB, from a statement that writes. What it wrote {saved} saved. Run it in a transaction to get a result of any size")));
                         }
                         r => r,
                     }

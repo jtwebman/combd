@@ -387,8 +387,8 @@ What to know:
 - A wait you drop, like the loser of a race with a `sleep`, is cancelled
   and holds nothing up. What was already asked of a database, a process, or
   another service may still happen there.
-- A statement or a message over 1 MB is an error. So is more than 16 MB of
-  them started in one go.
+- A message over 1 MB is an error, and so is a statement over 10 MB with its
+  values. So is more than 16 MB of them started in one go.
 
 `cell_async!(worker, object)` takes a second, ordinary handler, for the
 durable objects and WebSocket sessions in the same module.

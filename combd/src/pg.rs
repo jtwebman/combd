@@ -451,13 +451,57 @@ pub struct Pools {
     stop: Arc<AtomicBool>,
     /// Round trips (ms) from here to other nodes, for picking the nearest.
     pub rtt: Arc<Mutex<HashMap<u32, u64>>>,
+    big: Big,
+}
+
+/// Bytes of big requests on their way, by app. An instance may have
+/// thousands of requests in flight, and each may be `fetch::MAX_ASK`.
+type Big = Arc<Mutex<HashMap<String, usize>>>;
+/// From this size a request counts, to at most `MAX_BIG` for an app. (The
+/// small ones are held to by their number alone.)
+const BIG: usize = 1 << 20;
+const MAX_BIG: usize = 64 << 20;
+
+/// A big request's bytes, given back when its answer is there, or it's
+/// dropped.
+struct Held(Big, String, usize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut all = self.0.lock().unwrap();
+        let Some(n) = all.get_mut(&self.1) else { return };
+        *n -= self.2;
+        if *n == 0 {
+            all.remove(&self.1);
+        }
+    }
 }
 
 impl Pools {
+    /// `reply`, for a request of `app`'s with `len` bytes, if there's room
+    /// for them.
+    pub fn room(&self, app: impl FnOnce() -> String, len: usize, reply: Reply) -> Result<Reply, String> {
+        if len < BIG {
+            return Ok(reply);
+        }
+        let app = app();
+        let mut all = self.big.lock().unwrap();
+        let n = all.entry(app.clone()).or_default();
+        if *n + len > MAX_BIG {
+            return Err("too many bytes on their way to the app's databases at once: try again".into());
+        }
+        *n += len;
+        let held = Held(self.big.clone(), app, len);
+        Ok(Box::new(move |a| {
+            drop(held);
+            reply(a)
+        }))
+    }
+
     /// With `fleet`, each pool is one for the whole fleet (one manager, its
     /// members on every node); without, one on this node.
     pub fn start(cfg: &PgCfg, fleet: Option<PoolFleet>, stop: Arc<AtomicBool>) -> Pools {
-        let p = Pools { pools: Mutex::new(HashMap::new()), fleet: fleet.map(Arc::new), stop, rtt: Arc::default() };
+        let p = Pools { pools: Mutex::new(HashMap::new()), fleet: fleet.map(Arc::new), stop, rtt: Arc::default(), big: Arc::default() };
         p.ensure(&cfg.pools);
         p
     }
@@ -1487,7 +1531,7 @@ impl Link {
     fn broken(&self) -> bool {
         match self {
             // (Or it's in the middle of a result nobody will read.)
-            Link::Pg(p) => p.broken || p.stmts.open.is_some(),
+            Link::Pg(p) => p.broken || p.stmts.busy(),
             Link::Redis(c) => c.broken,
         }
     }
@@ -1496,6 +1540,7 @@ impl Link {
     fn reset(&mut self) -> bool {
         match self {
             Link::Pg(p) => {
+                p.stmts.reset();
                 p.broken |= p.rt.block_on(p.client.batch_execute(RESET)).is_err();
                 !p.broken
             }
@@ -1523,6 +1568,7 @@ impl Link {
         let answer = if dirty {
             // The reset, then the statement, sent back to back: the
             // server runs them in order, so it starts clean.
+            p.stmts.reset();
             let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req, leased)));
             if r.is_err() {
                 p.broken = true;
@@ -1658,7 +1704,7 @@ fn run_member(id: Key, to: Target, egress: Option<Egress>, retries: u32, first: 
 
 /// Run two futures at once, polling `a` first each time, so whatever `a`
 /// sends goes out before `b`'s (the client sends in the order it's asked).
-async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+pub async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
     use std::task::Poll;
     let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
     let (mut ra, mut rb) = (None, None);
@@ -1748,6 +1794,7 @@ mod tls_tests {
 
     /// A session given back in the middle of a result: its connection closes,
     /// and isn't kept busy with rows nobody reads. (`COPY` closes it too.)
+    /// A read's rows are in a cursor, so its connection has nothing to read.
     #[test]
     fn half_a_result_ends_the_connection() {
         use combd_sdk::pg::host;
@@ -1757,8 +1804,10 @@ mod tls_tests {
         };
         let to = target(&PoolCfg::new("main", &url)).unwrap();
         let rows = "SELECT repeat('x', 100000) FROM generate_series(1, 20)";
-        for (kind, q, more, broken) in [(host::PAGES, rows, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
+        let writes = "WITH a AS (INSERT INTO w SELECT generate_series(1, 200) RETURNING id) SELECT repeat('x', 100000) FROM a";
+        for (kind, q, more, broken) in [(host::PAGES, rows, true, false), (host::PAGES, writes, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
             let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+            host::told(link.exec(&host::asks(host::RUN, "CREATE TEMP TABLE w (id int)", &[]), false, true)).unwrap();
             let r = host::told(link.exec(&host::asks(kind, q, &[]), false, true));
             assert_eq!((r.is_ok_and(|r| r.more), link.broken()), (more, broken), "{q}");
         }
@@ -1769,6 +1818,31 @@ mod tls_tests {
             r = host::told(link.exec(&host::asks(host::NEXT, "", &[]), false, true)).unwrap();
         }
         assert!(!link.broken() && link.reset());
+        // The next holder doesn't get the last one's, reset with its first
+        // statement or before.
+        for dirty in [true, false] {
+            assert!(host::told(link.exec(&host::asks(host::PAGES, rows, &[]), false, true)).unwrap().more);
+            assert!(dirty || link.reset());
+            assert!(host::told(link.exec(&host::asks(host::NEXT, "", &[]), dirty, true)).is_err());
+        }
+        // A pooled read far over the limit isn't read to its end.
+        let endless = "SELECT repeat('x', 1000000) FROM generate_series(1, 1000000)";
+        let e = host::told(link.exec(&host::asks(host::RUN, endless, &[]), false, false)).unwrap_err();
+        assert!(e.message == "result too large" && link.broken(), "{e}");
+    }
+
+    /// Big requests are held to a total for each app, and give their place
+    /// back when they're answered or dropped.
+    #[test]
+    fn big_requests_have_a_limit() {
+        let pools = Pools::start(&PgCfg::default(), None, Arc::default());
+        let ask = |app: &str, len| pools.room(|| app.into(), len, Box::new(|_| {}));
+        let mut all: Vec<Reply> = (0..6).map(|_| ask("a/b", 10 << 20).unwrap_or_else(|e| panic!("{e}"))).collect();
+        assert!(ask("a/b", 10 << 20).is_err() && ask("a/b", BIG - 1).is_ok() && ask("a/c", 10 << 20).is_ok());
+        all.pop().unwrap()(vec![]);
+        assert!(ask("a/b", 10 << 20).is_ok());
+        drop(all);
+        assert!(pools.big.lock().unwrap().is_empty());
     }
 
     /// A pool's `ca` alone vouches for its server: over TLS, whatever its URL

@@ -141,8 +141,7 @@ impl Batch {
             v["db"] = json!(db);
         }
         let msg = crate::to_json(&v);
-        // The host's own limit. Over it, it would crash the cell.
-        if msg.len() > 1 << 20 { Err(unsent("too large: a request to Redis is at most 1 MB".into())) } else { Ok(msg) }
+        if msg.len() > crate::MAX_BIG { Err(unsent("too large: a request to Redis is at most 10 MB".into())) } else { Ok(msg) }
     }
 }
 
@@ -299,7 +298,7 @@ mod tests {
         assert_eq!(unpack(br#"{"results":null}"#), Ok(None), "a watched key changed");
         assert_eq!(unpack(br#"{"error":"no","sent":false}"#), Err(unsent("no".into())));
         assert!(unpack(b"").unwrap_err().sent && one(Some(vec![Reply::Refused("x".into())])).is_err());
-        assert!(!pipe().cmd(cmd("SET").arg("x".repeat(1 << 20))).pack(None).unwrap_err().sent);
+        assert!(!pipe().cmd(cmd("SET").arg("x".repeat(crate::MAX_BIG))).pack(None).unwrap_err().sent);
         for n in 0..70 {
             let b: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect();
             assert_eq!(unbase64(&base64(&b)), b);

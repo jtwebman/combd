@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{private::BytesMut, Format, FromSql, IsNull, Kind, ToSql, Type};
-use tokio_postgres::{Client, RowStream, SimpleQueryMessage, Statement};
+use tokio_postgres::{Client, Row, RowStream, SimpleQueryMessage, Statement};
 
 /// A member's prepared statements, by their SQL (and the types they were
 /// asked for with, in binary): a statement it has seen before skips the
@@ -30,21 +30,88 @@ use tokio_postgres::{Client, RowStream, SimpleQueryMessage, Statement};
 /// few statements over and over.
 #[derive(Default)]
 pub struct Stmts {
-    all: HashMap<Vec<u8>, Statement>,
-    /// A result being read in pages: the rest of it is still to come on the
-    /// connection, which waits.
-    pub open: Option<Open>,
+    /// (And how many of its rows make a page, as far as we've seen.)
+    all: HashMap<Vec<u8>, (Statement, usize)>,
+    /// A result being read in pages.
+    open: Option<Open>,
     /// The server is out of step with us (it waits for a `COPY`'s data).
     pub lost: bool,
 }
 const MAX_STMTS: usize = 256;
 
-pub struct Open {
-    rows: std::pin::Pin<Box<RowStream>>,
-    stmt: Statement,
+/// A result in pages. A read is a cursor, and a page is one `FETCH` from it:
+/// between two of them the database does nothing, so the time an app takes
+/// over a page isn't the statement's (`statement_timeout`). Anything else
+/// runs once, and what's over `MAX_ANSWER` waits on the connection.
+struct Open {
+    cols: Statement,
+    /// What the server is sending: a `FETCH`'s rows, or all of them.
+    rows: Option<std::pin::Pin<Box<RowStream>>>,
+    /// Read, and too much for the last page.
+    held: Option<Row>,
+    cursor: Option<Cursor>,
 }
-/// A page ends with the row that takes it past this.
+
+struct Cursor {
+    /// Its statement's, in `Stmts`.
+    key: Vec<u8>,
+    /// How many rows this `FETCH` asked for, and how many came.
+    n: usize,
+    got: usize,
+    bytes: usize,
+    /// Rows in all.
+    all: u64,
+    /// It was asked for outside a transaction, so it has one of its own.
+    own: bool,
+}
+
+/// How big a page should be, how many rows the first of a new statement asks
+/// for, and how many times more the next may: with rows of up to 8 MB none
+/// asks for more than one answer holds.
 const PAGE: usize = 1 << 20;
+const FIRST: usize = 2;
+const MORE: usize = 16;
+
+impl Stmts {
+    /// The server is still sending a result.
+    pub fn busy(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.rows.is_some())
+    }
+
+    /// The session was reset, and its cursor went with it.
+    pub fn reset(&mut self) {
+        self.open = None;
+    }
+
+    /// Nobody reads the rest of a result. (Of what the server is sending,
+    /// the client reads past it.)
+    async fn close(&mut self, c: &Client) {
+        use futures_util::FutureExt;
+        match self.open.take().and_then(|o| o.cursor) {
+            Some(cur) if cur.own => drop(c.batch_execute("COMMIT").await),
+            // Sent with the next statement, and its answer isn't waited for.
+            Some(_) => drop(c.batch_execute("CLOSE combd_pages").now_or_never()),
+            None => {}
+        }
+    }
+}
+
+/// Is it a read, and one a cursor can have? One that locks rows, or has a
+/// word that might write, isn't: a wrong no only costs it its cursor, and a
+/// wrong yes would fail its transaction.
+fn reads(q: &str) -> bool {
+    let mut from = q;
+    loop {
+        from = from.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+        from = match (from.strip_prefix("--"), from.strip_prefix("/*")) {
+            (Some(s), _) => s.split_once('\n').map_or("", |s| s.1),
+            (_, Some(s)) => s.split_once("*/").map_or("", |s| s.1),
+            _ => break,
+        };
+    }
+    let mut words = from.split(|c: char| !(c.is_alphanumeric() || c == '_')).map(str::to_ascii_lowercase);
+    matches!(&words.next().unwrap_or_default()[..], "select" | "with" | "values" | "table") && !words.any(|w| matches!(&w[..], "insert" | "update" | "delete" | "merge" | "into" | "share"))
+}
 
 type Boxed = Box<dyn std::error::Error + Sync + Send>;
 
@@ -112,7 +179,7 @@ fn failed(stmts: &mut Stmts, e: tokio_postgres::Error) -> Error {
 /// has the connection to itself.
 pub async fn run(c: &Client, stmts: &mut Stmts, req: &[u8], leased: bool) -> Vec<u8> {
     let binary = host::is(req);
-    let r = if binary { exec_binary(c, stmts, req, leased).await } else { exec_json(c, stmts, req).await };
+    let r = if binary { exec_binary(c, stmts, req, leased).await } else { exec_json(c, stmts, req, leased).await };
     r.unwrap_or_else(|e| tell(binary, &e))
 }
 
@@ -125,16 +192,16 @@ async fn exec_binary(c: &Client, stmts: &mut Stmts, req: &[u8], leased: bool) ->
         host::SCRIPT => return script(c, stmts, r.q).await,
         host::NEXT => {
             let open = stmts.open.take().ok_or_else(|| said("no result is open on this session"))?;
-            return page(stmts, open).await.map_err(|e| failed(stmts, e))?;
+            return page(c, stmts, open).await;
         }
         host::PAGES => How::Pages,
         k => return Err(said(format!("no request {k}: this node may be older than the cell"))),
     };
     let args: Vec<Arg> = r.values.iter().map(|v| Arg { v: v.map(Cow::Borrowed), format: Format::Binary }).collect();
-    exec(c, stmts, r.key, r.q, &r.oids, how, |_| Ok(Cow::Borrowed(&args))).await
+    exec(c, stmts, r.key, r.q, &r.oids, how, leased, |_| Ok(Cow::Borrowed(&args))).await
 }
 
-async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>, Error> {
+async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8], leased: bool) -> Result<Vec<u8>, Error> {
     #[derive(serde::Deserialize)]
     struct Ask<'a> {
         #[serde(borrow)]
@@ -145,7 +212,7 @@ async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>,
     let ask: Ask = serde_json::from_slice(req).map_err(|e| said(format!("bad request: {e}")))?;
     let q = ask.q.ok_or_else(|| said("missing q"))?;
     let ps: Vec<&RawValue> = ask.p.map_or(Ok(vec![]), |p| serde_json::from_str(p.get())).map_err(|_| said("p must be an array"))?;
-    exec(c, stmts, q.as_bytes(), &q, &[], How::Json, |types| {
+    exec(c, stmts, q.as_bytes(), &q, &[], How::Json, leased, |types| {
         if types.len() != ps.len() {
             return Ok(Cow::Owned(ps.iter().map(|_| Arg { v: None, format: Format::Text }).collect())); // counted below
         }
@@ -157,9 +224,9 @@ async fn exec_json(c: &Client, stmts: &mut Stmts, req: &[u8]) -> Result<Vec<u8>,
 
 /// Prepare `q` (or find it), and run it with what `args` makes of its
 /// parameters' types.
-async fn exec<'a>(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32], how: How, args: impl Fn(&[Type]) -> Result<Cow<'a, [Arg<'a>]>, Error>) -> Result<Vec<u8>, Error> {
-    // The rest of a result nobody asked for. (The client reads past it.)
-    stmts.open = None;
+#[allow(clippy::too_many_arguments)]
+async fn exec<'a>(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32], how: How, leased: bool, args: impl Fn(&[Type]) -> Result<Cow<'a, [Arg<'a>]>, Error>) -> Result<Vec<u8>, Error> {
+    stmts.close(c).await;
     // Twice at most: a cached statement gone stale is prepared again, once.
     let mut again = true;
     loop {
@@ -170,18 +237,26 @@ async fn exec<'a>(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u3
             return Err(said(format!("the statement takes {} parameters, got {}", stmt.params().len(), args.len())));
         }
         let r = match how {
+            How::Pages if reads(q) && !stmt.columns().is_empty() => return cursor(c, stmts, key, q, stmt, &args).await,
             How::Pages => match c.query_raw(&stmt, &*args).await {
-                Ok(rows) => page(stmts, Open { rows: Box::pin(rows), stmt }).await,
+                Ok(rows) => return page(c, stmts, Open { cols: stmt, rows: Some(Box::pin(rows)), held: None, cursor: None }).await,
                 Err(e) => Err(e),
             },
-            _ => rows(c, &stmt, &args, matches!(how, How::Binary)).await,
+            // Of a read that's over the limit, the rest could take as long
+            // as it likes to come. On a pooled connection nothing else is
+            // lost with it. (A session's transaction would be.)
+            _ => rows(c, &stmt, &args, matches!(how, How::Binary), !leased && reads(q)).await,
         };
         match r {
             Err(e) if again && cached && stale(&e) => {
                 again = false;
                 stmts.all.remove(key);
             }
-            r => return r.map_err(|e| failed(stmts, e))?,
+            Ok(Err((e, cut))) => {
+                stmts.lost |= cut;
+                return Err(e);
+            }
+            r => return r.map_err(|e| failed(stmts, e))?.map_err(|e| e.0),
         }
     }
 }
@@ -196,13 +271,13 @@ enum How {
 /// Its prepared statement, made now if it's new.
 async fn find(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) -> Result<Statement, Error> {
     if let Some(s) = stmts.all.get(key) {
-        return Ok(s.clone());
+        return Ok(s.0.clone());
     }
     let s = prepare(c, q, oids).await?;
     if stmts.all.len() >= MAX_STMTS {
         stmts.all.clear();
     }
-    stmts.all.insert(key.into(), s.clone());
+    stmts.all.insert(key.into(), (s.clone(), FIRST));
     Ok(s)
 }
 
@@ -210,7 +285,7 @@ async fn find(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) 
 /// rows, whose first `changes` columns are its parameters. Always asked
 /// anew, since a table may have changed since it was prepared.
 async fn describe(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u32]) -> Result<Vec<u8>, Error> {
-    stmts.open = None;
+    stmts.close(c).await;
     stmts.all.remove(key);
     let s = find(c, stmts, key, q, oids).await?;
     let params = s.params().iter().map(|t| ("", t.oid(), t.name()));
@@ -224,7 +299,7 @@ async fn describe(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, oids: &[u3
 /// file: one row for each, which is its own answer, with its values as text.
 async fn script(c: &Client, stmts: &mut Stmts, q: &str) -> Result<Vec<u8>, Error> {
     use futures_util::TryStreamExt;
-    stmts.open = None;
+    stmts.close(c).await;
     let all = c.simple_query_raw(q).await.map_err(err)?;
     let mut all = std::pin::pin!(all);
     let mut out = host::answer([("answer", 17, "bytea")].into_iter());
@@ -245,27 +320,143 @@ async fn script(c: &Client, stmts: &mut Stmts, q: &str) -> Result<Vec<u8>, Error
     if big { Err(too_large()) } else { Ok(out) }
 }
 
-/// The next rows of `open`, about `PAGE` of them. It stays open if there are
-/// more.
-async fn page(stmts: &mut Stmts, mut open: Open) -> Result<Result<Vec<u8>, Error>, tokio_postgres::Error> {
-    use futures_util::TryStreamExt;
-    let cols = open.stmt.columns();
-    let mut out = host::answer(cols.iter().map(|c| (c.name(), c.type_().oid(), c.type_().name())));
-    while let Some(row) = open.rows.try_next().await? {
-        for i in 0..cols.len() {
-            host::push(&mut out, row.try_get::<_, Option<Raw>>(i)?.map(|r| r.0));
-        }
-        if out.len() > MAX_ANSWER {
-            return Ok(Err(too_large()));
-        }
-        if out.len() > PAGE {
-            host::more(&mut out);
-            stmts.open = Some(open);
-            return Ok(Ok(out));
+/// `q`'s result, from a cursor: its first page.
+async fn cursor(c: &Client, stmts: &mut Stmts, key: &[u8], q: &str, stmt: Statement, args: &[Arg<'_>]) -> Result<Vec<u8>, Error> {
+    let n = stmts.all.get(key).map_or(FIRST, |s| s.1);
+    let declare = format!("DECLARE combd_pages NO SCROLL CURSOR FOR {q}");
+    let typed: Vec<_> = args.iter().zip(stmt.params()).map(|(a, t)| (a as &(dyn ToSql + Sync), t.clone())).collect();
+    let mut own = false;
+    loop {
+        // Sent one after the other, with no wait between them.
+        let (made, rows) = crate::pg::in_order(c.execute_typed(&declare, &typed), fetch(c, n)).await;
+        match made {
+            // A cursor lives in a transaction, and there's none.
+            Err(e) if !own && e.code() == Some(&SqlState::NO_ACTIVE_SQL_TRANSACTION) => {
+                c.batch_execute("BEGIN").await.map_err(err)?;
+                own = true;
+            }
+            Err(e) => {
+                let e = failed(stmts, e);
+                return Err(over(c, stmts, own, e).await);
+            }
+            Ok(_) => {
+                let cur = Cursor { key: key.into(), n, got: 0, bytes: 0, all: 0, own };
+                let rows = match rows {
+                    Ok(r) => Some(Box::pin(r)),
+                    Err(e) => {
+                        stmts.lost |= e.code.is_none();
+                        return Err(over(c, stmts, own, e).await);
+                    }
+                };
+                return page(c, stmts, Open { cols: stmt, rows, held: None, cursor: Some(cur) }).await;
+            }
         }
     }
-    host::changes(&mut out, open.rows.rows_affected().unwrap_or(0));
-    Ok(Ok(out))
+}
+
+async fn fetch(c: &Client, n: usize) -> Result<RowStream, Error> {
+    let q = format!("FETCH {n} FROM combd_pages");
+    few_waits(c.query_typed_raw(&q, std::iter::empty::<(i32, Type)>())).await
+}
+
+/// A result in pages failed: its own transaction, if it had one, goes too.
+async fn over(c: &Client, stmts: &mut Stmts, own: bool, e: Error) -> Error {
+    if own {
+        stmts.lost |= c.batch_execute("ROLLBACK").await.is_err();
+    }
+    e
+}
+
+/// The next rows of `open`, about `PAGE` of them. It stays open if there may
+/// be more.
+async fn page(c: &Client, stmts: &mut Stmts, mut open: Open) -> Result<Vec<u8>, Error> {
+    let own = open.cursor.as_ref().is_some_and(|c| c.own);
+    match fill(c, stmts, &mut open).await {
+        Ok((mut out, true)) => {
+            host::more(&mut out);
+            stmts.open = Some(open);
+            Ok(out)
+        }
+        Ok((mut out, false)) => {
+            let n = match &open.cursor {
+                Some(cur) => cur.all,
+                None => open.rows.as_ref().and_then(|r| r.rows_affected()).unwrap_or(0),
+            };
+            host::changes(&mut out, n);
+            open.rows = None;
+            stmts.open = Some(open);
+            stmts.close(c).await;
+            Ok(out)
+        }
+        // (Its cursor is as good as gone: its transaction failed, or `CLOSE`.)
+        Err((e, ours)) => {
+            if ours && !own {
+                stmts.open = Some(open);
+                stmts.close(c).await;
+            }
+            Err(over(c, stmts, own, e).await)
+        }
+    }
+}
+
+/// A page, and whether there may be more. An error: is it only ours, so its
+/// transaction goes on?
+async fn fill(c: &Client, stmts: &mut Stmts, open: &mut Open) -> Result<(Vec<u8>, bool), (Error, bool)> {
+    use futures_util::TryStreamExt;
+    if let (None, Some(cur)) = (&open.rows, &mut open.cursor) {
+        let rows = fetch(c, cur.n).await.map_err(|e| {
+            stmts.lost |= e.code.is_none();
+            (e, false)
+        })?;
+        open.rows = Some(Box::pin(rows));
+    }
+    let rows = open.rows.as_mut().expect("a result is open");
+    let mut out = vec![];
+    let mut n = 0;
+    loop {
+        let row = match open.held.take() {
+            Some(r) => Some(r),
+            None => rows.try_next().await.map_err(|e| (failed(stmts, e), false))?,
+        };
+        let Some(row) = row else { break };
+        if out.is_empty() {
+            // (The table may have changed since the statement was prepared.)
+            out = host::answer(row.columns().iter().map(|c| (c.name(), c.type_().oid(), c.type_().name())));
+        }
+        let was = out.len();
+        for i in 0..row.len() {
+            host::push(&mut out, row.try_get::<_, Option<Raw>>(i).map_err(|e| (err(e), true))?.map(|r| r.0));
+        }
+        if out.len() > MAX_ANSWER {
+            if n == 0 {
+                return Err((too_large(), true));
+            }
+            // ponytail: rows much bigger than those before them. The rest of
+            // this `FETCH` waits on the connection, so here the app's time
+            // does count.
+            out.truncate(was);
+            open.held = Some(row);
+            return Ok((out, true));
+        }
+        n += 1;
+        if let Some(cur) = &mut open.cursor {
+            (cur.got, cur.all, cur.bytes) = (cur.got + 1, cur.all + 1, cur.bytes + out.len() - was);
+        }
+    }
+    if out.is_empty() {
+        out = host::answer(open.cols.columns().iter().map(|c| (c.name(), c.type_().oid(), c.type_().name())));
+    }
+    let Some(cur) = &mut open.cursor else { return Ok((out, false)) };
+    let more = cur.got == cur.n;
+    if cur.got > 0 {
+        cur.n = (PAGE / (cur.bytes / cur.got).max(1)).clamp(1, cur.n * MORE);
+        if let Some(s) = stmts.all.get_mut(&cur.key) {
+            s.1 = cur.n;
+        }
+    }
+    (cur.got, cur.bytes) = (0, 0);
+    open.rows = None;
+    Ok((out, more))
 }
 
 /// The most times a prepare may wait on the server. The client asks it what
@@ -280,7 +471,11 @@ pub const STACK: usize = 16 << 20;
 async fn prepare(c: &Client, q: &str, oids: &[u32]) -> Result<Statement, Error> {
     // Only its number goes to the server.
     let types: Vec<Type> = oids.iter().map(|&o| Type::new(String::new(), o, Kind::Simple, String::new())).collect();
-    let mut work = std::pin::pin!(c.prepare_typed(q, &types));
+    few_waits(c.prepare_typed(q, &types)).await
+}
+
+async fn few_waits<T>(work: impl Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T, Error> {
+    let mut work = std::pin::pin!(work);
     let mut waits = 0;
     std::future::poll_fn(|cx| {
         waits += 1;
@@ -336,8 +531,9 @@ impl<'a> FromSql<'a> for Raw<'a> {
 }
 
 /// A statement's rows, written out as each one comes: past `MAX_ANSWER` none
-/// is kept, and the rest are only read, so the connection stays in step.
-async fn rows(c: &Client, stmt: &Statement, args: &[Arg<'_>], binary: bool) -> Result<Result<Vec<u8>, Error>, tokio_postgres::Error> {
+/// is kept, and the rest are only read, so the connection stays in step (or
+/// with `cut`, not read, and it isn't: the error says so).
+async fn rows(c: &Client, stmt: &Statement, args: &[Arg<'_>], binary: bool, cut: bool) -> Result<Result<Vec<u8>, (Error, bool)>, tokio_postgres::Error> {
     use futures_util::TryStreamExt;
     let mut all = std::pin::pin!(c.query_raw(stmt, args).await?);
     let cols = stmt.columns();
@@ -362,7 +558,11 @@ async fn rows(c: &Client, stmt: &Statement, args: &[Arg<'_>], binary: bool) -> R
                 }
                 column(&mut out, col.type_(), v).map_err(|e| e.unwrap_or_else(|| said(format!("column {} is {}, which we can't read yet: cast it to text", i + 1, col.type_()))))
             };
-            bad = done.err().or_else(|| (out.len() > MAX_ANSWER).then(too_large));
+            let big = out.len() > MAX_ANSWER;
+            bad = done.err().or_else(|| big.then(too_large));
+            if big && cut {
+                return Ok(Err((too_large(), true)));
+            }
             if bad.is_some() {
                 out = vec![];
                 break;
@@ -373,7 +573,7 @@ async fn rows(c: &Client, stmt: &Statement, args: &[Arg<'_>], binary: bool) -> R
         }
     }
     if let Some(e) = bad {
-        return Ok(Err(e));
+        return Ok(Err((e, false)));
     }
     let changed = all.rows_affected().unwrap_or(0);
     if binary {
@@ -383,7 +583,7 @@ async fn rows(c: &Client, stmt: &Statement, args: &[Arg<'_>], binary: bool) -> R
         out.splice(0..0, head.into_bytes());
         out.extend(b"]}");
     }
-    Ok(if out.len() > MAX_ANSWER { Err(too_large()) } else { Ok(out) })
+    Ok(if out.len() > MAX_ANSWER { Err((too_large(), false)) } else { Ok(out) })
 }
 
 /// What a domain is a domain of.
@@ -871,7 +1071,8 @@ mod tests {
             r = ask(host::NEXT, "", &[]).unwrap();
             pages += 1;
         }
-        assert_eq!((n, r.changes, pages), (400, 400, 37));
+        assert_eq!((n, r.changes), (400, 400));
+        assert!((30..60).contains(&pages), "{pages}");
         assert!(ask(host::NEXT, "", &[]).unwrap_err().message.contains("no result is open"));
         // Left half-read, the next statement still gets its own answer.
         assert!(ask(host::PAGES, q, &[100i32.into()]).unwrap().more);
@@ -887,6 +1088,80 @@ mod tests {
         for (kind, ok) in [(host::DESCRIBE, true), (host::SCRIPT, false), (host::PAGES, false), (host::NEXT, false)] {
             let b = db.rt.block_on(run(&db.c, &mut db.stmts, &host::asks(kind, "SELECT 1", &[]), false));
             assert_eq!(host::told(b).is_ok(), ok, "{kind}");
+        }
+    }
+
+    /// The time an app takes over a page isn't its statement's, and a slow
+    /// statement still ends.
+    #[test]
+    fn a_page_can_be_read_slowly() {
+        let Some(mut db) = Db::new("COMBD_PG_TEST") else { return };
+        db.c.batch_execute_now(&db.rt, "SET statement_timeout = 500; CREATE TEMP TABLE w (id int)");
+        let mut ask = |kind, q: &str, p: &[Param]| host::told(db.run(&host::asks(kind, q, p)));
+        // All of `q`'s rows, with a wait in the middle.
+        let slowly = |ask: &mut dyn FnMut(u8, &str, &[Param]) -> Result<Rows, Error>, q: &str| {
+            let mut r = ask(host::PAGES, q, &[])?;
+            let (mut n, mut page) = (r.len(), 0);
+            while r.more {
+                if [1, 5].contains(&page) {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+                r = ask(host::NEXT, "", &[])?;
+                (n, page) = (n + r.len(), page + 1);
+            }
+            assert_eq!(r.changes, n as u64, "{q}");
+            Ok::<_, Error>(n)
+        };
+        let big = "SELECT i, repeat('x', 100000) FROM generate_series(1, 400) i";
+        let huge = "-- a note\n(WITH a AS (SELECT 1) SELECT repeat('x', 7000000) FROM generate_series(1, 6));";
+        // In a transaction, and in none.
+        for (begin, end) in [("BEGIN", "COMMIT"), ("SELECT 1", "SELECT 1")] {
+            ask(host::RUN, begin, &[]).unwrap();
+            for (q, n) in [(big, 400), (big, 400), (huge, 6), ("SELECT 1 WHERE false", 0), ("VALUES (1), (2)", 2), ("TABLE w", 0)] {
+                assert_eq!(slowly(&mut ask, q), Ok(n), "{q}");
+            }
+            // One that writes has no cursor, but up to a whole answer's worth
+            // is read at once.
+            assert_eq!(slowly(&mut ask, "INSERT INTO w SELECT 1 FROM generate_series(1, 100) RETURNING id, repeat('x', 100000)"), Ok(100));
+            ask(host::RUN, "DELETE FROM w", &[]).unwrap();
+            let slow = "SELECT i, pg_sleep(0.02) FROM generate_series(1, 1000) i";
+            assert_eq!(slowly(&mut ask, slow).unwrap_err().code.as_deref(), Some("57014"));
+            ask(host::RUN, if end == "COMMIT" { "ROLLBACK" } else { end }, &[]).unwrap();
+        }
+        // None of that left a transaction open, or ended one that was.
+        assert_eq!(ask(host::SCRIPT, "SAVEPOINT a", &[]).unwrap_err().code.as_deref(), Some("25P01"));
+        ask(host::RUN, "BEGIN", &[]).unwrap();
+        ask(host::RUN, "INSERT INTO w VALUES (1)", &[]).unwrap();
+        assert!(ask(host::PAGES, big, &[]).unwrap().more);
+        ask(host::RUN, "SAVEPOINT a", &[]).unwrap();
+        assert!(ask(host::PAGES, big, &[]).unwrap().more);
+        ask(host::RUN, "ROLLBACK TO a", &[]).unwrap();
+        assert_eq!(ask(host::PAGES, "SELECT repeat('x', 17000000)", &[]), Err(too_large()));
+        assert_eq!(ask(host::PAGES, "SELECT id FROM w", &[]).unwrap().len(), 1);
+        ask(host::RUN, "COMMIT", &[]).unwrap();
+        // A new holder gets nothing of the last one's.
+        assert!(ask(host::PAGES, big, &[]).unwrap().more && !db.stmts.busy());
+        db.stmts.reset();
+        assert!(host::told(db.run(&host::asks(host::NEXT, "", &[]))).is_err());
+    }
+
+    #[test]
+    fn what_a_cursor_can_have() {
+        for (q, yes) in [
+            ("SELECT 1", true),
+            ("/* a */ -- b\n ( select updated_at from inserts", true),
+            ("with a as (select 1) select * from a", true),
+            ("SELECT * FROM t FOR UPDATE", false),
+            ("select * from t for key share", false),
+            ("WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a", false),
+            ("SELECT * INTO u FROM t", false),
+            ("INSERT INTO t VALUES (1) RETURNING id", false),
+            ("SHOW work_mem", false),
+            ("-- SELECT", false),
+            ("/* SELECT", false),
+            ("", false),
+        ] {
+            assert_eq!(reads(q), yes, "{q}");
         }
     }
 

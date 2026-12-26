@@ -92,7 +92,7 @@ impl Fetch {
     #[cfg(target_arch = "wasm32")]
     pub fn send(self) -> Result<Answer, Error> {
         let msg = self.pack();
-        if msg.len() > MAX_ASK {
+        if msg.len() > crate::MAX_BIG {
             return Err(too_large());
         }
         let n = unsafe { crate::host::fetch(msg.as_ptr(), msg.len() as u32) };
@@ -107,7 +107,7 @@ impl Fetch {
     /// is in. Dropped, it's no longer waited for (it may still arrive there).
     pub async fn wait(self) -> Result<Answer, Error> {
         let msg = self.pack();
-        if msg.len() > MAX_ASK {
+        if msg.len() > crate::MAX_BIG {
             return Err(too_large());
         }
         match crate::task::ask_fetch(msg).await {
@@ -133,9 +133,6 @@ impl Fetch {
         out
     }
 }
-
-/// The host's own limit. Over it, it would crash the cell.
-const MAX_ASK: usize = (10 << 20) + (64 << 10);
 
 fn too_large() -> Error {
     Error { kind: Kind::Bad, message: "too large: a body is at most 10 MB".into(), sent: false }

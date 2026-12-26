@@ -2644,6 +2644,7 @@ impl Loop<'_> {
             return self.sh.cfg.fetch.start(&self.app.tenants[p.tenant].key(), p.fetch.clone(), msg, p.timeout, Box::new(move |a| reply(DbDone::Answer(a))));
         }
         let Some(pools) = self.sh.pg.clone() else { return self.db_failed(to, "no database bindings are set up".into()) };
+        let app = || self.app.tenants[self.app.procs[proc].tenant].key();
         let err = match ask {
             DbAsk::Fetch(_) => unreachable!("above"),
             DbAsk::Open(r) => match binding(&r).filter(|b| pools.has(&self.app.pool_key(proc, b))) {
@@ -2653,18 +2654,25 @@ impl Loop<'_> {
                     Err(e) => e,
                 },
             },
+            // (`room` is by app: it keeps big ones to a total.)
             DbAsk::Query(r) => match binding(&r) {
                 // (The next one's words, to a cell that asked in binary, mean
                 // a node before 0.2.1.)
                 None if host::is(&r) => format!("{query}: bad request"),
                 None => format!("{query}: name a database binding (\"db\"), or use a handle"),
                 Some(b) => match self.may_lease(proc, &b) {
-                    Ok(()) => return pools.query(&self.app.pool_key(proc, &b), r, Box::new(move |a| reply(DbDone::Answer(a)))),
+                    Ok(()) => match pools.room(app, r.len(), Box::new(move |a| reply(DbDone::Answer(a)))) {
+                        Ok(reply) => return pools.query(&self.app.pool_key(proc, &b), r, reply),
+                        Err(e) => e,
+                    },
                     Err(e) => e,
                 },
             },
             DbAsk::QueryOn(h, r) => match self.pg_handles.get(&h) {
-                Some(lease) => return lease.query(r, Box::new(move |a| reply(DbDone::Answer(a)))),
+                Some(lease) => match pools.room(app, r.len(), Box::new(move |a| reply(DbDone::Answer(a)))) {
+                    Ok(reply) => return lease.query(r, reply),
+                    Err(e) => e,
+                },
                 None => format!("{query}: no such handle {h}"),
             },
         };

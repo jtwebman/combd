@@ -46,9 +46,8 @@ pub fn query(db: &str, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, Str
 /// The same, in Postgres's own bytes, with everything it says of an error.
 pub fn exec(db: &str, q: &str, params: &[Param]) -> Result<Rows, Error> {
     let msg = request(host::RUN, db, q, params);
-    // The host's own limit. Over it, it would crash the cell.
-    if msg.len() > 1 << 20 {
-        return Err(Error::said("too large: a statement is at most 1 MB"));
+    if msg.len() > super::MAX_BIG {
+        return Err(Error::said("too large: a statement and its values are at most 10 MB"));
     }
     answer(raw(&msg))
 }

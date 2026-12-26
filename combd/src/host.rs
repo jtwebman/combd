@@ -437,7 +437,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                 return Err(format!("{name}: an object with max_concurrent waits with {name}_async (combd-sdk's `task`)"));
             }
             let req = |p: u64, l: u64| -> Result<Vec<u8>, String> {
-                if l > if name == "fetch" { crate::fetch::MAX_ASK as u64 } else { 1 << 20 } {
+                if l > if matches!(name, "fetch" | "pg_query") { crate::fetch::MAX_ASK as u64 } else { 1 << 20 } {
                     return Err(format!("{name}: request too large"));
                 }
                 mem.read(p as u32, l as u32).ok_or_else(|| format!("{name}: bad pointer"))
@@ -532,7 +532,7 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                         1
                     }
                     "pg_open_async" => ticket(AsyncOp::PgOpen(read(arg(1)?, arg(2)?, 1 << 20)?), st),
-                    "pg_query_async" => ticket(AsyncOp::PgQuery(arg(1)?, read(arg(2)?, arg(3)?, 1 << 20)?), st),
+                    "pg_query_async" => ticket(AsyncOp::PgQuery(arg(1)?, read(arg(2)?, arg(3)?, crate::fetch::MAX_ASK)?), st),
                     "call_async" => ticket(AsyncOp::Call(read(arg(1)?, arg(2)?, 1 << 20)?), st),
                     "fetch_async" => ticket(AsyncOp::Fetch(read(arg(1)?, arg(2)?, crate::fetch::MAX_ASK)?), st),
                     "body_read_async" => ticket(AsyncOp::BodyRead(arg(1)? as u32 as usize), st),
@@ -716,6 +716,19 @@ mod tests {
             assert!(queued <= MAX_WS_OUT, "queued {queued} bytes");
         }
         assert_eq!(queued, MAX_WS_OUT);
+        // A statement may be as big as a request to the outside, and counts
+        // the same.
+        let query = Import { module: "combd".into(), name: "pg_query_async".into(), results: 1 };
+        let most = crate::fetch::MAX_ASK as u64;
+        st.ev_bytes = 0;
+        assert!(call(&query, &[1, 0, 0, most + 1], &mut Fake, &mut st).unwrap_err().contains("too large"));
+        st.ev_bytes = 0;
+        assert!(call(&query, &[1, 0, 0, most], &mut Fake, &mut st).is_ok());
+        assert!(call(&query, &[1, 0, 0, most], &mut Fake, &mut st).unwrap_err().contains("too much at once"));
+        let wait = Import { name: "pg_query".into(), ..query };
+        let mut plain = HostState { can_park: true, ..HostState::default() };
+        assert!(call(&wait, &[0, 0, most], &mut Fake, &mut plain).is_ok());
+        assert!(call(&wait, &[0, 0, most + 1], &mut Fake, &mut plain).unwrap_err().contains("too large"));
         // The next callback starts from nothing (the loop resets `ev_bytes`).
         st.ev_bytes = 0;
         assert!(call(&send_async, &[1, 0, per], &mut Fake, &mut st).is_ok());

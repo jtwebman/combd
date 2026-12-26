@@ -4,11 +4,13 @@
 > wrong_types too few: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: the statement takes 2 parameters, got 1"
 < errors a zero byte: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: insufficient data left in message"
 > errors a zero byte: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: invalid message format"
+< streams read slowly: "Other Some(\"57014\") Error table None column None constraint None detail None hint None: canceling statement due to statement timeout"
 < streams then an error: 3
 < streams then an error: 5
 < streams then an error: 10
+> streams read slowly: 320
 < streams rows before it, in a transaction: 299
-> streams rows before it, in a transaction: 297
+> streams rows before it, in a transaction: 290
 < scripts typed, of two: 2
 > scripts typed, of two: "error occurred while decoding column 0: mismatched types; Rust type `i32` (as SQL type `INT4`) is not compatible with SQL type `TEXT`"
 < locks_and_temp_tables one left on a pool's connection is free: false
@@ -29,8 +31,8 @@
 > said_of_errors_and_columns schema: None
 > said_of_errors_and_columns a column's table: false
 > said_of_errors_and_columns results before a script's error: 0
-< large_parameter 2 MB: 2097152
-> large_parameter 2 MB: "error communicating with database: too large: a statement or a message is at most 1 MB"
+< large_parameter 11 MB: 11534336
+> large_parameter 11 MB: "error communicating with database: too large: a statement and its values are at most 10 MB"
 < one_large_value 20 MB: 20971520
 < one_large_value rows from a write: 200
 > one_large_value 20 MB: "error communicating with database: result too large"
