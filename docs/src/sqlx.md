@@ -52,6 +52,9 @@ URL has those.
 
 It works in async handlers, `cell_async!`, and not in `cell!`.
 
+Every node needs combd 0.2.1. On an older one the cell crashes when it first
+connects, and the node's log says `exit 71`.
+
 ## Connections
 
 sqlx's connections cost nothing in a cell. One takes a real connection only
