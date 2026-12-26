@@ -45,6 +45,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "async-io"
+version = "1.13.0"
+dependencies = [
+ "combd-sdk",
+]
+
+[[package]]
+name = "async-std"
+version = "1.13.0"
+dependencies = [
+ "combd-sdk",
+]
+
+[[package]]
 name = "atoi"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -94,7 +108,7 @@ dependencies = [
  "serde_urlencoded",
  "sha1",
  "sync_wrapper",
- "tokio",
+ "tokio 1.999.0",
  "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
@@ -264,6 +278,24 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "combd-axum"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "combd-sdk",
+ "http-body",
+ "tokio 1.999.0",
+ "tower-service",
+]
+
+[[package]]
+name = "combd-sdk"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -651,11 +683,6 @@ dependencies = [
 [[package]]
 name = "home"
 version = "0.5.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
-dependencies = [
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "http"
@@ -718,7 +745,7 @@ dependencies = [
  "itoa",
  "pin-project-lite",
  "smallvec",
- "tokio",
+ "tokio 1.999.0",
  "want",
 ]
 
@@ -732,7 +759,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
- "tokio",
+ "tokio 1.999.0",
  "tokio-rustls",
  "tower-service",
  "webpki-roots 1.0.12",
@@ -758,7 +785,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
- "tokio",
+ "tokio 1.999.0",
  "tower-service",
  "tracing",
 ]
@@ -921,7 +948,7 @@ checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
 dependencies = [
  "cfg-if",
  "futures-util",
- "tokio",
+ "tokio 1.999.0",
  "wasm-bindgen",
 ]
 
@@ -1110,13 +1137,14 @@ dependencies = [
  "argon2",
  "axum",
  "chrono",
+ "combd-axum",
  "futures-util",
- "reqwest",
+ "reqwest 0.12.999",
  "rust_decimal",
  "serde",
  "serde_json",
  "sqlx",
- "tokio",
+ "tokio 1.999.0",
  "tokio-tungstenite 0.27.0",
  "tower-http",
  "tracing",
@@ -1269,7 +1297,7 @@ dependencies = [
  "rustls",
  "socket2",
  "thiserror",
- "tokio",
+ "tokio 1.999.0",
  "tracing",
  "web-time",
 ]
@@ -1454,8 +1482,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reqwest"
 version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+source = "git+https://github.com/seanmonstar/reqwest?tag=v0.12.28#d97859910c357827ad5993d37ce750ad595f4fff"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1477,7 +1504,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
- "tokio",
+ "tokio 1.999.0",
  "tokio-rustls",
  "tower",
  "tower-http",
@@ -1487,6 +1514,28 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "webpki-roots 1.0.12",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.12.999"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "combd-sdk",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "mime",
+ "percent-encoding",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "url",
 ]
 
 [[package]]
@@ -1785,6 +1834,8 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6798b1838b6a0f69c007c133b8df5866302197e404e8b6ee8ed3e3a5e68dc6"
 dependencies = [
+ "async-io",
+ "async-std",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -1810,7 +1861,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "thiserror",
- "tokio",
+ "tokio 1.999.0",
  "tokio-stream",
  "tracing",
  "url",
@@ -1837,6 +1888,7 @@ version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19a9c1841124ac5a61741f96e1d9e2ec77424bf323962dd894bdb93f37d5219b"
 dependencies = [
+ "async-std",
  "dotenvy",
  "either",
  "heck",
@@ -1852,7 +1904,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "tokio",
+ "tokio 1.999.0",
  "url",
 ]
 
@@ -2080,8 +2132,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "tokio"
 version = "1.55.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+source = "git+https://github.com/tokio-rs/tokio?tag=tokio-1.55.0#5fb19a83dcd29e63fbd1c185c3a478607b67bd67"
 dependencies = [
  "bytes",
  "libc",
@@ -2091,6 +2142,15 @@ dependencies = [
  "socket2",
  "tokio-macros",
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "tokio"
+version = "1.999.0"
+dependencies = [
+ "combd-sdk",
+ "pin-project-lite",
+ "tokio 1.55.0",
 ]
 
 [[package]]
@@ -2111,7 +2171,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
- "tokio",
+ "tokio 1.999.0",
 ]
 
 [[package]]
@@ -2122,7 +2182,7 @@ checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
 dependencies = [
  "futures-core",
  "pin-project-lite",
- "tokio",
+ "tokio 1.999.0",
 ]
 
 [[package]]
@@ -2133,7 +2193,7 @@ checksum = "489a59b6730eda1b0171fcfda8b121f4bee2b35cba8645ca35c5f7ba3eb736c1"
 dependencies = [
  "futures-util",
  "log",
- "tokio",
+ "tokio 1.999.0",
  "tungstenite 0.27.0",
 ]
 
@@ -2145,7 +2205,7 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
- "tokio",
+ "tokio 1.999.0",
  "tungstenite 0.29.0",
 ]
 
@@ -2189,7 +2249,7 @@ dependencies = [
  "futures-util",
  "pin-project-lite",
  "sync_wrapper",
- "tokio",
+ "tokio 1.999.0",
  "tower-layer",
  "tower-service",
  "tracing",

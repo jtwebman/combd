@@ -1,0 +1,29 @@
+# A small shop's backend: axum, sqlx, and reqwest, moved from a server.
+[app]
+name = "orders"
+# Locally, browsers (and curl) send orders.localhost to 127.0.0.1.
+domains = ["orders.localhost"]
+
+[vars]
+DATABASE_URL = "postgres://main"   # the pool below
+SITE = "http://localhost:3000"
+PAYMENTS_URL = "https://payments.example.com/charge"
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+
+[modules.orders]
+engine = "interpreted"
+
+[http.web]
+module = "orders"
+routes = ["/*"]
+stream_mb = 6                  # the app's own limit, 5 MB, says no first
+max_concurrent = 100
+fetch = ["payments.example.com"]
+cron = ["* * * * *"]           # orders nobody paid for
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+callers = ["web"]

@@ -91,7 +91,7 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
    - axum: done on the branch `0.2.1` (`sdk/axum`, `docs/src/axum.md`), but for its WebSockets. plan.md has three ways to do those, and one is to be chosen ("axum in a cell").
    - reqwest 0.12 (`sdk/reqwest`, `docs/src/reqwest.md`) and redis 1.x (`sdk/redis`, `docs/src/redis-crate.md`): done on the branch `0.2.1`.
    - Left for later: reqwest 0.13, a client's certificate (for a fetch, and for a pool), HTTP/2 to the outside.
-6. **Move the test app**, and say how many lines changed and why. Then the guide, and the list of what can't move.
+6. **Move the test app**, and say how many lines changed and why. Done on the branch `0.2.1` (`examples/orders`), but for its live feed. Then the guide, and the list of what can't move.
 7. **Google Cloud**: the bucket, credentials from the host, Pub/Sub as a source.
 
 After it: native processes, then traces over OTLP.

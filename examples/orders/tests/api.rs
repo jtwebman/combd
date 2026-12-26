@@ -1,5 +1,8 @@
 //! The whole API, over HTTP, each test with a database of its own:
 //! DATABASE_URL=postgres://... cargo test
+//! (And in a cell: see `cell`.)
+
+mod cell;
 
 use axum::{routing::post, Json, Router};
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +25,8 @@ struct Shop {
     http: Client,
     app: App,
     token: String,
+    /// It's in one.
+    cell: Option<cell::Cell>,
 }
 
 /// A shop with one user, and a payment provider that takes up to 100.
@@ -31,8 +36,16 @@ async fn shop(db: PgPool) -> Shop {
         post(|Json(ask): Json<Value>| async move { Json(json!({ "ok": ask["amount"].as_str().unwrap().parse::<f64>().unwrap() <= 100.0 })) }),
     );
     let payments_url = format!("{}/charge", listen(provider).await);
+    let cell = match cell::combd() {
+        Some(combd) => Some(cell::start(&combd, &db, &payments_url).await),
+        None => None,
+    };
     let app = App::new(db, Config { payments_url, site: "https://shop.example".into(), expire_after: Duration::from_secs(900) });
-    let mut shop = Shop { at: listen(router(app.clone())).await, http: Client::new(), app, token: String::new() };
+    let at = match &cell {
+        Some(c) => c.at.clone(),
+        None => listen(router(app.clone())).await,
+    };
+    let mut shop = Shop { at, http: Client::new(), app, token: String::new(), cell };
     let (status, session) = shop.post("/signup", json!({ "email": "ann@example.com", "password": "correct horse" })).await;
     assert_eq!(status, StatusCode::CREATED);
     shop.token = session["token"].as_str().unwrap().into();
@@ -147,6 +160,9 @@ async fn nothing_is_sold_twice(db: PgPool) {
 async fn unpaid_orders_expire_and_watchers_hear(db: PgPool) {
     let shop = shop(db).await;
     let pen = shop.product("pen", "2.00", 5).await;
+    if shop.cell.is_some() {
+        return expires_in_a_cell(shop, pen).await;
+    }
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/live", shop.at.replace("http", "ws"))).await.unwrap();
     ws.send(Message::text("ping")).await.unwrap();
     assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("pong"));
@@ -160,6 +176,18 @@ async fn unpaid_orders_expire_and_watchers_hear(db: PgPool) {
     assert_eq!(heard().await, json!({ "order": order["id"], "status": "expired", "total": "4.00" }));
     job.abort();
     assert_eq!(shop.stock(pen).await, 5);
+}
+
+/// Nobody can watch there yet, and the job comes each minute.
+async fn expires_in_a_cell(shop: Shop, pen: i64) {
+    assert!(shop.http.get(format!("{}/live", shop.at)).send().await.unwrap().status().is_client_error());
+    assert_eq!(shop.get("/").await.0, StatusCode::NOT_FOUND, "the job isn't for everyone");
+    let (_, order) = shop.post("/orders", json!([{ "product_id": pen, "quantity": 2 }])).await;
+    assert_eq!(shop.stock(pen).await, 3);
+    sqlx::query("UPDATE orders SET created_at = now() - interval '1 hour'").execute(&shop.app.db).await.unwrap();
+    let back = async { while shop.stock(pen).await != 5 { tokio::time::sleep(Duration::from_millis(500)).await } };
+    tokio::time::timeout(Duration::from_secs(150), back).await.expect("it never expired");
+    assert_eq!(shop.get(&format!("/orders/{}", order["id"].as_str().unwrap())).await.1["status"], "expired");
 }
 
 #[sqlx::test]

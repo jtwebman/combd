@@ -3211,7 +3211,8 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// The env vars a process's cells get: its app's (no manifest: the node's).
     /// ... plus the host's own: `COMBD_ORG`, `COMBD_APP`, `COMBD_PROCESS`,
-    /// `COMBD_NODE` (an app can't declare `COMBD_` names).
+    /// `COMBD_NODE` (an app can't declare `COMBD_` names). And `NO_COLOR`, as
+    /// what it prints goes to a log. (An app's own comes first, and wins.)
     fn environ_for(&self, proc: usize) -> Arc<Vec<Vec<u8>>> {
         if self.app.router.legacy {
             return self.set.environ.clone();
@@ -3220,7 +3221,7 @@ impl<E: Engine> CellLoop<'_, E> {
         let t = &self.app.tenants[p.tenant];
         let node = self.set.node.unwrap_or(0);
         let mut e = (*self.code.environ[p.tenant]).clone();
-        e.extend([format!("COMBD_ORG={}", t.org), format!("COMBD_APP={}", t.app), format!("COMBD_PROCESS={}", p.name), format!("COMBD_NODE={node}"), format!("COMBD_TIMEOUT_MS={}", p.timeout.as_millis())].map(String::into_bytes));
+        e.extend([format!("COMBD_ORG={}", t.org), format!("COMBD_APP={}", t.app), format!("COMBD_PROCESS={}", p.name), format!("COMBD_NODE={node}"), format!("COMBD_TIMEOUT_MS={}", p.timeout.as_millis()), "NO_COLOR=1".into()].map(String::into_bytes));
         Arc::new(e)
     }
 

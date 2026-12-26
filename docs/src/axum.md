@@ -23,7 +23,9 @@ tokio = { git = "https://github.com/jtwebman/combd" }
 target = "wasm32-wasip1"
 ```
 
-If your app has a `Cargo.lock` already, run `cargo update tokio` once.
+If your app has a `Cargo.lock` already, run `cargo update tokio` once. Without
+it, the build stops at the real tokio with `Only features
+sync,macros,io-util,rt,time are supported on wasm`.
 
 Then serve the router, in `src/lib.rs`:
 
@@ -76,8 +78,23 @@ Crates on top of tokio get it too, such as `tokio-util` and `tokio-stream`.
 A task belongs to the request that spawned it. It can go on after the answer,
 for up to 60 s after the request came, or longer with a longer `timeout_ms`. A
 job that runs forever doesn't work, even one that `app()` starts. Neither does
-a crate that needs one, such as tower's `Buffer`. Use a durable object with an
-[alarm](rust-sdk.md#alarm) for a job that comes back.
+a crate that needs one, such as tower's `Buffer`.
+
+For a job that comes back, give the process a [`cron`](queues.md#cron). It
+comes as a request to `/` with the method `CRON`, which nobody outside can
+send:
+
+```rust
+combd_axum::serve!(app().await.route("/", any(|method: Method| async move {
+    if method.as_str() != "CRON" {
+        return StatusCode::NOT_FOUND;
+    }
+    clean_up().await
+})));
+```
+
+To run one more often than each minute, use a durable object with an
+[alarm](rust-sdk.md#alarm).
 
 ## Bodies
 
@@ -148,13 +165,9 @@ tests that compare the two.
 
 ## Logging
 
-`tracing-subscriber` prints to combd's log. Turn its colors off:
-
-```rust
-tracing_subscriber::fmt().with_ansi(false).init();
-```
-
-`EnvFilter` works too, with a var of your app's.
+`tracing-subscriber` prints to combd's log. A cell has `NO_COLOR=1` in its
+environment, so it prints no color codes there. `EnvFilter` works too, with a
+var of your app's.
 
 ## With reqwest and redis
 
@@ -176,3 +189,6 @@ home = { git = "https://github.com/jtwebman/combd" }
 
 [`examples/parcels`](https://github.com/jtwebman/combd/tree/main/examples/parcels)
 is a small app on both, that also runs on your own machine.
+[`examples/orders`](https://github.com/jtwebman/combd/tree/main/examples/orders)
+is a larger one that ran on a server first, with a list of every line that
+changed to move it.

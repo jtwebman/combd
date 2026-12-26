@@ -257,7 +257,12 @@ nothing is checked.
 
 With `sslmode=require` in the URL, a connection is TLS or nothing. The
 server's certificate is checked against the public roots. libpq's
-`require` doesn't check that. Without `sslmode=require`, connections are plain.
+`require` doesn't check that. `verify-full` and `verify-ca` mean the same here.
+Without one of them, connections are plain.
+
+Leave out what another library adds to the URL, such as sqlx's
+`statement-cache-capacity`. With an option it doesn't know, the pool doesn't
+start, and the log says so.
 
 ### A private CA
 

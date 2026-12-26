@@ -20,7 +20,7 @@ combd_axum::serve!(app().await);
 
 /// The app, connected and ready. In a cell, once for each instance.
 pub async fn app() -> Router {
-    tracing_subscriber::fmt().with_ansi(false).init();
+    tracing_subscriber::fmt().init();
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let db = PgPoolOptions::new().connect(&url).await.expect("a database");
     sqlx::migrate!().run(&db).await.expect("the tables");

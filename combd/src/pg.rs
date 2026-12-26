@@ -593,7 +593,9 @@ fn target(p: &PoolCfg) -> Result<Target, String> {
             None => to,
         }, times));
     }
-    let mut pg: Config = p.url.parse().map_err(|_| "its url isn't a Postgres URL")?;
+    // What libpq calls these is what `require` is here, or less.
+    let url = p.url.replace("sslmode=verify-full", "sslmode=require").replace("sslmode=verify-ca", "sslmode=require");
+    let mut pg: Config = url.parse().map_err(|_| "its url isn't a Postgres URL, or it has an option after the ? that combd doesn't know")?;
     // Startup options are what RESET (and so DISCARD ALL) goes back
     // to. A session left in a transaction (its node died) ends on the
     // server soon after its lease would have.
@@ -1916,6 +1918,14 @@ mod tls_tests {
         let cfg = |ca: &Ca| PoolCfg { ca: Some(ca.pem()), ..PoolCfg::new("main", "postgres://u@h/x") };
         assert!(cfg(&ours) == cfg(&ours) && cfg(&ours) != cfg(&other));
         assert!(target(&PoolCfg { ca: Some("ca.pem".into()), ..PoolCfg::new("main", "postgres://u@h/x") }).is_err());
+        // libpq's names for what `require` checks here, and an option that isn't
+        // the database's.
+        for mode in ["require", "verify-ca", "verify-full"] {
+            let Ok(Target::Pg(pg, _)) = target(&PoolCfg::new("main", &format!("postgres://u:sekret@h/x?sslmode={mode}"))) else { panic!("{mode}") };
+            assert!(matches!(pg.get_ssl_mode(), tokio_postgres::config::SslMode::Require), "{mode}");
+        }
+        let e = target(&PoolCfg::new("main", "postgres://u:sekret@h/x?statement-cache-capacity=100")).err().unwrap();
+        assert!(e.contains("option") && !e.contains("sekret"), "{e}");
     }
 }
 

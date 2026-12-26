@@ -47,6 +47,13 @@
   1 MB. An app can have 64 MB of requests over 1 MB on their way from one
   node. On a node from before, a larger one ends the instance, so update
   every node first.
+- `examples/orders`, an axum and sqlx backend that ran on a server, moved to
+  combd, with a list of every line that changed.
+- A cell has `NO_COLOR=1` in its environment, unless the app sets its own, so
+  libraries print no color codes to combd's log.
+- `sslmode=verify-full` and `sslmode=verify-ca` in a pool's URL mean what
+  `require` does: TLS, with the certificate and the host checked. The pool
+  didn't start with them before.
 - Fixed: one slow statement on a Postgres or Redis pool could hold up quick
   ones, with room for more connections under `max`. A statement that has waited
   20 ms gets one more connection now, if there's room.

@@ -69,6 +69,8 @@ cargo build --release -q
 if [ -n "$COMBD_PG_TEST" ]; then
     ../sdk/sqlx/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: sqlx in a cell failed"; exit 1; }
     grep "^sqlx: " "$out"
+    # An app that ran on a server first: its tests there, and in a cell.
+    (cd ../examples/orders && ../../combd/target/release/combd build . && export DATABASE_URL="$COMBD_PG_TEST" && cargo test -- --test-threads=4 && COMBD=../../combd/target/release/combd cargo test --test api -- --test-threads=4) >"$out" 2>&1 || { tail -40 "$out"; echo "check: examples/orders failed"; exit 1; }
 fi
 # axum in a cell, against axum under a server of its own.
 ../sdk/axum/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: axum in a cell failed"; exit 1; }

@@ -10,9 +10,11 @@ pub mod orders;
 pub mod products;
 
 use axum::http::{header, HeaderValue, Method};
+#[cfg(target_family = "wasm")]
+use axum::routing::any;
 use axum::routing::{get, post, put};
 use axum::{middleware, Router};
-use sqlx::PgPool;
+use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -20,6 +22,31 @@ use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
+
+// In a cell. (`main.rs` is for everywhere else.)
+combd_axum::serve!({
+    let app = start().await.expect("the app");
+    router(app.clone()).route("/", any(move |method: Method| jobs::on_schedule(app.clone(), method)))
+});
+
+/// The app with its settings and its database, ready.
+pub async fn start() -> Result<App, Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt().with_env_filter(var("RUST_LOG", "info,tower_http=debug")).init();
+    let db = PgPoolOptions::new().max_connections(10).connect(&std::env::var("DATABASE_URL")?).await?;
+    sqlx::migrate!().run(&db).await?;
+    Ok(App::new(
+        db,
+        Config {
+            payments_url: var("PAYMENTS_URL", "http://127.0.0.1:9100/charge"),
+            site: var("SITE", "http://localhost:3000"),
+            expire_after: Duration::from_secs(var("EXPIRE_AFTER_SECS", "900").parse()?),
+        },
+    ))
+}
+
+pub fn var(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.into())
+}
 
 pub struct Config {
     /// Where to charge a card.
