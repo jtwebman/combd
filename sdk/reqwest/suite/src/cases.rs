@@ -215,6 +215,13 @@ pub async fn timeouts(c: &Client, out: &mut Out) -> Done {
     let t = Instant::now();
     out.got("to connect", f.get("https://127.0.0.1:19475/").send().await.map(|r| r.status()));
     out.say("and no later", t.elapsed() < ms(2000));
+    // As good as none.
+    for far in [Duration::MAX, Duration::from_secs(u64::MAX / 2), Duration::from_secs(u64::MAX / 1000 + 1)] {
+        let g = Client::builder().timeout(far).read_timeout(far).connect_timeout(far).build()?;
+        out.got("for ever", g.get(at("chunks/2/50")).send().await?.bytes().await);
+        out.got("for ever, for one", g.get(at("wait/600")).timeout(far).send().await.map(|r| r.status()));
+        out.got("for ever, to connect", g.get(GONE).send().await.map(|r| r.status()));
+    }
     Ok(())
 }
 
@@ -304,6 +311,8 @@ pub async fn redirect_headers(c: &Client, out: &mut Out) -> Done {
     out.echo("same origin", ask(c, "/echo".into()).await).await;
     out.echo("another", ask(c, far("echo")).await).await;
     out.echo("there and back", ask(c, far(&format!("to/302?{}", at("echo")))).await).await;
+    out.echo("a password in the next URL", c.get(at("to/302?http://ann:pw@127.0.0.1:19471/echo")).send().await).await;
+    out.echo("a password in the last one", c.get(at(&format!("to/302?http://ann:pw@127.0.0.1:19471/to/302?{}", far("echo")))).send().await).await;
     out.echo("no referer", ask(&Client::builder().referer(false).build()?, "/echo".into()).await).await;
     Ok(())
 }

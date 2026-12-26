@@ -351,8 +351,9 @@ impl Client {
     pub(crate) fn run(self, request: Result<Request>) -> impl Future<Output = Result<Response>> {
         let all: Pin<Box<dyn Future<Output = Result<Response>>>> = Box::pin(async move {
             let (r, now) = (request?, Instant::now());
-            let until = r.timeout.or(self.0.timeout).map(|t| now + t);
-            let head_by = [until, self.0.read_timeout.map(|t| now + t)].into_iter().flatten().min();
+            // (A time past what the clock can say is no limit.)
+            let until = r.timeout.or(self.0.timeout).and_then(|t| now.checked_add(t));
+            let head_by = [until, self.0.read_timeout.and_then(|t| now.checked_add(t))].into_iter().flatten().min();
             let url = r.url.clone();
             match within(head_by, self.0.follow(r, until)).await {
                 Ok(r) => r.map_err(|e| e.or_url(&url)),
@@ -446,9 +447,10 @@ impl Config {
         }
         // As long as it may be, for each wait on the server: the times the
         // app set are kept here.
-        let mut f = Fetch::new(method.as_str(), url.as_str()).redirects(0).timeout_ms(300_000);
+        const LONGEST: u64 = 300_000;
+        let mut f = Fetch::new(method.as_str(), nameless(url).as_str()).redirects(0).timeout_ms(LONGEST);
         if let Some(t) = self.connect_timeout {
-            f = f.connect_timeout_ms(t.as_micros().div_ceil(1000) as u64);
+            f = f.connect_timeout_ms(t.as_micros().div_ceil(1000).min(LONGEST as u128) as u64);
         }
         let mut length = None;
         for (k, v) in headers.iter().chain(cookie.as_ref().map(|c| (&header::COOKIE, c))) {
@@ -499,6 +501,15 @@ impl Config {
         let (status, headers) = head(up.answer().await.map_err(error::request)?)?;
         Ok(Hop { status, headers, up, whole: None })
     }
+}
+
+/// `url` without a name and password, which stay here. (One in a `Location`
+/// isn't sent, as with reqwest. One in the app's own URL is a header by now.)
+pub(crate) fn nameless(url: &Url) -> Url {
+    let mut url = url.clone();
+    // (Neither fails for http and https.)
+    let _ = (url.set_username(""), url.set_password(None));
+    url
 }
 
 /// What becomes of a header that says how a message is framed, which is the
