@@ -2266,8 +2266,8 @@ pool each don't use up the database.
 - Describe a statement: its parameters' types and its columns. sqlx asks
   that of every statement before it binds. The answer is kept per instance.
 - Run a script, several statements with no parameters. Migrations need it.
-- On a session, give a result in pages, so it isn't held to 16 MB. The rows
-  wait in the connection until the app asks. No cursor, no second statement.
+- On a session, give a result in pages, so it isn't held to 16 MB. A read
+  has a cursor, and a page is one `FETCH`.
 
 **What can go wrong, each with a test:**
 - It looks like sqlx but acts differently. One suite runs natively against

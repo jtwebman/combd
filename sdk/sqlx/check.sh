@@ -7,11 +7,12 @@
 # combd (COMBD, or ../../combd/target/release/combd).
 set -e
 cd "$(dirname "$0")"
+here=$PWD
 combd=${COMBD:-$PWD/../../combd/target/release/combd}
 [ -n "$COMBD_PG_TEST" ] || { echo "sqlx: skipped: set COMBD_PG_TEST"; exit 0; }
 [ -d "$(rustc --print target-libdir --target wasm32-wasip1 2>/dev/null)" ] || { echo "sqlx: skipped: rustup target add wasm32-wasip1"; exit 0; }
 out=$(mktemp -d)
-trap 's=$?; [ -z "$node" ] || kill "$node" 2>/dev/null || true; rm -rf "$out" suite/combd.dev.toml; [ $s = 0 ] || echo "sqlx: stopped (exit $s)"' EXIT
+trap 's=$?; [ -z "$node" ] || kill "$node" 2>/dev/null || true; rm -rf "$out" "$here/suite/combd.dev.toml"; [ $s = 0 ] || echo "sqlx: stopped (exit $s)"' EXIT
 (cd async-io && cargo test -q >/dev/null) || { echo "sqlx: async-io's tests failed"; exit 1; }
 (cd ../../examples/bookings && cargo build -q --release --target wasm32-wasip1) || { echo "sqlx: examples/bookings doesn't build"; exit 1; }
 cd suite

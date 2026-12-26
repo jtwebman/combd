@@ -139,6 +139,23 @@ pub async fn streams(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
     out.got("big in a transaction", sqlx::query_as(big).bind(320).fetch(&mut *tx).try_fold((0, 0), sum).await);
     out.got("the transaction goes on", sqlx::query_scalar::<_, i64>("SELECT count(*) FROM users WHERE name = 'stream'").fetch_one(&mut *tx).await);
     tx.commit().await?;
+    // The app takes longer over some rows than a statement may.
+    let mut tx = db.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = 500").execute(&mut *tx).await?;
+    let mut s = sqlx::query_as::<_, (i32, String)>(big).bind(320).fetch(&mut *tx);
+    let mut n = 0;
+    let end = loop {
+        match s.try_next().await {
+            Ok(Some(_)) => n += 1,
+            end => break end.map(|_| n),
+        }
+        if [1, 100].contains(&n) {
+            sqlx::__rt::sleep(Duration::from_millis(1000)).await;
+        }
+    };
+    out.got("read slowly", end);
+    drop(s);
+    drop(tx);
     // An error after a few rows.
     let mut s = sqlx::query_scalar::<_, i32>("SELECT 10 / (4 - i) FROM generate_series(1, 9) i").fetch(db);
     while let Some(r) = s.next().await {

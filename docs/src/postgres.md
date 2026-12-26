@@ -159,8 +159,19 @@ loop {
 }
 ```
 
-The database waits between pages. If the session closes before the last page,
-its connection closes too.
+A `SELECT` is read with a cursor, so nothing runs between two pages, and the
+time you take over one doesn't count towards `statement_timeout_ms`. The
+session still ends at `lease_ms`, 60 s by default, however far it got. Raise
+that for a long export to a slow client. The database doesn't end a session
+that waits in a transaction any sooner.
+
+A statement that writes, or locks its rows with `FOR UPDATE`, has no cursor.
+Its rows come up to 16 MB at a time, and past the first 16 MB your time does
+count. If the session closes before the last of those, its connection closes
+too.
+
+A statement and its values are 10 MB at most. An app can have 64 MB of
+requests over 1 MB on their way from one node, and one more gives an error.
 
 This needs combd 0.2.1 on every node. On an older one the call gives an error
 that says so, and the statement doesn't run.

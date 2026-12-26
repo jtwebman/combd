@@ -478,6 +478,26 @@ impl Pools {
                     continue;
                 }
             };
+    /// `reply`, for a request of `app`'s with `len` bytes, if there's room
+    /// for them.
+    pub fn room(&self, app: impl FnOnce() -> String, len: usize, reply: Reply) -> Result<Reply, String> {
+        if len < BIG {
+            return Ok(reply);
+        }
+        let app = app();
+        let mut all = self.big.lock().unwrap();
+        let n = all.entry(app.clone()).or_default();
+        if *n + len > MAX_BIG {
+            return Err("too many bytes on their way to the app's databases at once: try again".into());
+        }
+        *n += len;
+        let held = Held(self.big.clone(), app, len);
+        Ok(Box::new(move |a| {
+            drop(held);
+            reply(a)
+        }))
+    }
+
             let (tx, rx) = channel();
             let work: Arc<Work<Item>> = Arc::default();
             let agent = Agent::new(p.clone(), to, self.fleet.clone(), tx.clone(), self.stop.clone(), self.rtt.clone(), work.clone());
@@ -1487,7 +1507,7 @@ impl Link {
     fn broken(&self) -> bool {
         match self {
             // (Or it's in the middle of a result nobody will read.)
-            Link::Pg(p) => p.broken || p.stmts.open.is_some(),
+            Link::Pg(p) => p.broken || p.stmts.busy(),
             Link::Redis(c) => c.broken,
         }
     }
@@ -1520,6 +1540,7 @@ impl Link {
         if p.broken {
             return pgstmt::refuse(req, LOST);
         }
+                p.stmts.reset();
         let answer = if dirty {
             // The reset, then the statement, sent back to back: the
             // server runs them in order, so it starts clean.
@@ -1547,6 +1568,7 @@ fn run_member(id: Key, to: Target, egress: Option<Egress>, retries: u32, first: 
     let mut link = match to.open(egress, retries) {
         Ok(l) => l,
         Err(full) => return drop(pool.send(Msg::Started(id, Err(full)))),
+            p.stmts.reset();
     };
     let mut lease = Some((first, Instant::now() + Duration::from_millis(lease_ms)));
     let _ = pool.send(Msg::Started(id, Ok(())));
@@ -1658,7 +1680,7 @@ fn run_member(id: Key, to: Target, egress: Option<Egress>, retries: u32, first: 
 
 /// Run two futures at once, polling `a` first each time, so whatever `a`
 /// sends goes out before `b`'s (the client sends in the order it's asked).
-async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
+pub async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B) -> (A::Output, B::Output) {
     use std::task::Poll;
     let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
     let (mut ra, mut rb) = (None, None);
@@ -1757,7 +1779,8 @@ mod tls_tests {
         };
         let to = target(&PoolCfg::new("main", &url)).unwrap();
         let rows = "SELECT repeat('x', 100000) FROM generate_series(1, 20)";
-        for (kind, q, more, broken) in [(host::PAGES, rows, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
+        let writes = "WITH a AS (INSERT INTO w SELECT generate_series(1, 200) RETURNING id) SELECT repeat('x', 100000) FROM a";
+        for (kind, q, more, broken) in [(host::PAGES, rows, true, false), (host::PAGES, writes, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
             let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
             let r = host::told(link.exec(&host::asks(kind, q, &[]), false, true));
             assert_eq!((r.is_ok_and(|r| r.more), link.broken()), (more, broken), "{q}");
@@ -1772,6 +1795,7 @@ mod tls_tests {
     }
 
     /// A pool's `ca` alone vouches for its server: over TLS, whatever its URL
+    /// A read's rows are in a cursor, so its connection has nothing to read.
     /// says, and only for the pool that has it.
     #[test]
     fn a_private_ca() {
@@ -1783,6 +1807,7 @@ mod tls_tests {
             let yes = |s: &mut std::net::TcpStream| {
                 let mut ask = [0u8; 8];
                 s.read_exact(&mut ask).unwrap();
+            host::told(link.exec(&host::asks(host::RUN, "CREATE TEMP TABLE w (id int)", &[]), false, true)).unwrap();
                 assert_eq!(ask, [0, 0, 0, 8, 4, 210, 22, 47], "it asked for TLS first");
                 s.write_all(b"S").unwrap();
             };

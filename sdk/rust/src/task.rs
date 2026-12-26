@@ -628,7 +628,9 @@ pub mod pg {
 
         /// The same, a page of about 1 MB at a time, for a result of any
         /// size: while `more` is true, [`next`](Session::next) has the rest.
-        /// The database waits meanwhile. Another statement ends it.
+        /// A read has a cursor, so the time between two pages isn't the
+        /// statement's (the session still ends at `lease_ms`). Any other
+        /// comes up to 16 MB at a time. Another statement ends it.
         pub async fn pages(&mut self, q: &str, params: &[Param]) -> Result<Rows, Error> {
             run(self.handle, request(PAGES, "", q, params)).await
         }
