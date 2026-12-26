@@ -1,0 +1,23 @@
+# The best scores of a game: the redis crate in a cell, on a pool.
+[app]
+name = "scores"
+# Locally, browsers (and curl) send scores.localhost to 127.0.0.1.
+domains = ["scores.localhost"]
+
+[secrets]
+REDIS_URL = { secret = "redis-url", type = "url" }
+
+[modules.scores]
+engine = "interpreted"
+
+[http.web]
+module = "scores"
+routes = ["/*"]
+max_concurrent = 100
+
+# The code opens `redis://cache`, which is this pool's name.
+[pool.cache]
+module = "combd:redis"
+url = "$REDIS_URL"
+max = 10
+callers = ["web"]

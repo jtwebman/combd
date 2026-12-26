@@ -50,6 +50,7 @@ pub struct Fetch {
     sidecar: Option<String>,
     headers: Vec<(String, String)>,
     timeout_ms: Option<u64>,
+    connect_timeout_ms: Option<u64>,
     redirects: Option<u32>,
     body: Vec<u8>,
     stream: Option<Option<u64>>,
@@ -57,7 +58,7 @@ pub struct Fetch {
 
 impl Fetch {
     pub fn new(method: &str, url: &str) -> Fetch {
-        Fetch { method: method.into(), url: url.into(), sidecar: None, headers: vec![], timeout_ms: None, redirects: None, body: vec![], stream: None }
+        Fetch { method: method.into(), url: url.into(), sidecar: None, headers: vec![], timeout_ms: None, connect_timeout_ms: None, redirects: None, body: vec![], stream: None }
     }
 
     pub fn get(url: &str) -> Fetch {
@@ -109,6 +110,13 @@ impl Fetch {
     /// answer's head, for its next bytes.
     pub fn timeout_ms(mut self, ms: u64) -> Fetch {
         self.timeout_ms = Some(ms);
+        self
+    }
+
+    /// How long connecting may take, with DNS and TLS, within `timeout_ms`:
+    /// so a server that's gone is known soon, and a slow answer has its time.
+    pub fn connect_timeout_ms(mut self, ms: u64) -> Fetch {
+        self.connect_timeout_ms = Some(ms);
         self
     }
 
@@ -169,6 +177,9 @@ impl Fetch {
         }
         if let Some(ms) = self.timeout_ms {
             v["timeout_ms"] = ms.into();
+        }
+        if let Some(ms) = self.connect_timeout_ms {
+            v["connect_timeout_ms"] = ms.into();
         }
         if let Some(n) = self.redirects {
             v["redirects"] = n.into();

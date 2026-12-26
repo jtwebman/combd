@@ -1,0 +1,57 @@
+[package]
+name = "redis"
+# Over any real 1.x, so that cargo picks this one.
+version = "1.999.0"
+edition = "2021"
+publish = false
+description = "redis 1.x for a combd cell, on a combd pool (see README.md)"
+
+[workspace]
+
+# redis's own names, so an app's list of features stays as it is. What a cell
+# has a use for goes to the real crate there too.
+[features]
+default = ["acl", "streams", "geospatial", "script", "num-bigint"]
+acl = ["real/acl", "cell/acl"]
+aio = ["real/aio"]
+bb8 = ["real/bb8"]
+bloom = ["real/bloom", "cell/bloom"]
+cache-aio = ["real/cache-aio"]
+cluster = ["real/cluster"]
+cluster-async = ["real/cluster-async"]
+connection-manager = ["real/connection-manager", "cell/connection-manager"]
+entra-id = ["real/entra-id"]
+geospatial = ["real/geospatial", "cell/geospatial"]
+json = ["real/json", "cell/json"]
+num-bigint = ["real/num-bigint", "cell/num-bigint"]
+r2d2 = ["real/r2d2"]
+script = ["real/script", "cell/script"]
+search_unfinished = ["real/search_unfinished", "cell/search_unfinished"]
+sentinel = ["real/sentinel"]
+smol-comp = ["real/smol-comp"]
+smol-native-tls-comp = ["real/smol-native-tls-comp"]
+smol-rustls-comp = ["real/smol-rustls-comp"]
+streams = ["real/streams", "cell/streams"]
+tls-native-tls = ["real/tls-native-tls"]
+tls-rustls = ["real/tls-rustls"]
+tls-rustls-insecure = ["real/tls-rustls-insecure"]
+tls-rustls-webpki-roots = ["real/tls-rustls-webpki-roots"]
+token-based-authentication = ["real/token-based-authentication"]
+tokio-comp = ["real/tokio-comp"]
+tokio-native-tls-comp = ["real/tokio-native-tls-comp"]
+tokio-rustls-comp = ["real/tokio-rustls-comp"]
+vector-sets = ["real/vector-sets", "cell/vector-sets"]
+
+# The real one, by its tag: a patch hides the registry's.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+real = { package = "redis", git = "https://github.com/redis-rs/redis-rs", tag = "redis-1.8.5", default-features = false }
+
+# In a cell too, all but its sockets.
+[target.'cfg(target_family = "wasm")'.dependencies]
+cell = { package = "combd-redis-cell", path = "cell" }
+combd-sdk = { path = "../rust" }
+tokio = { version = "1", features = ["io-util", "sync", "time"] }
+
+# To build it by itself. (An app has its own.)
+[patch.crates-io]
+tokio = { path = "../axum/tokio" }

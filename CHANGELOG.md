@@ -23,6 +23,23 @@
   the running task's request.
 - `combd build` builds only the library of an app that has a `[lib]`, so a
   `main.rs` can sit beside it.
+- reqwest 0.12's async API runs in a cell, on combd's own fetch. An app, and
+  the crates it uses, add one line to `Cargo.toml` and name the hosts in
+  `combd.toml`. The `fetch` list, the address checks, private CAs, and limits
+  hold for it, on each redirect too. A client that asks for what a cell can't
+  have, like skipping the check of certificates, isn't built, and the error
+  says why. `sdk/reqwest` and `examples/links`.
+- The `redis` crate 1.x runs in a cell, on a Redis pool: its async commands,
+  pipelines, transactions, scripts, and types. An app adds two lines to its
+  `Cargo.toml` and names the pool in the URL. One connection can be shared by
+  every request, and a `WATCH` belongs to the request that made it.
+  Subscribing, clusters, and `SELECT` give an error that says what to use.
+  `sdk/redis` and `examples/scores`.
+- `redis::resp` in `combd-sdk`, and a session's `resp`: commands and answers in
+  Redis's own protocol, for a library that speaks it. The same commands are
+  allowed, and the same limits hold.
+- `Fetch::connect_timeout_ms`, and `connect_timeout_ms` for other languages: a
+  limit for connecting alone, with DNS and TLS.
 - `combd-sdk`: `task::pg::describe` says what a statement takes and gives. A
   session has `pages`, for a result of any size, and `script`, for many
   statements at once.

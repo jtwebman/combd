@@ -1553,7 +1553,6 @@ impl Link {
     /// `leased`: the caller has the connection to itself.
     fn exec(&mut self, req: &[u8], dirty: bool, leased: bool) -> Vec<u8> {
         let p = match self {
-            Link::Redis(_) if combd_sdk::pg::host::is(req) => return pgstmt::refuse(req, "this pool is Redis, not Postgres"),
             Link::Redis(c) => {
                 if dirty {
                     c.reset();

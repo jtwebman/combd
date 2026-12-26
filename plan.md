@@ -2500,6 +2500,92 @@ on:
    and it has timers. But the app has to choose an object for each socket, so
    it's another way to write it, not axum's.
 
+## reqwest and redis in a cell (0.2.1, piece 5; designed 2026-12-25)
+
+Code written for reqwest 0.12 and for the `redis` crate should run in a cell
+with as few changed lines as possible, as sqlx's does.
+
+**reqwest: tried first, the real crate on swapped parts.** It doesn't fit. On
+any wasm the real one is its browser client. It calls JavaScript, which a cell
+doesn't have, and lacks timeouts, redirect policies, `chunk`, and
+`wrap_stream`, so native code doesn't compile. That's decided in its own
+source, not in a crate under it.
+
+**What fits: a library of ours with its names,** in the place of the real one
+by one `[patch.crates-io]` line, so crates that use reqwest get it too. On
+other targets the same package passes the real crate through, from its
+repository, so an app's own tests run on the real one. It isn't a fork: none
+of its code is copied, and 0.12's API no longer changes, as 0.13 is out. It
+lives in `sdk/reqwest`, on `combd_sdk`'s streaming fetch.
+
+**What can go wrong, each with a test:**
+- It's a way around the node's checks. It has no socket: each request is a
+  `fetch`. It follows redirects itself, so a policy can see each, and asks the
+  node for none. So every hop is a request with every check: the list, the
+  address after DNS, the CA of its host.
+- A redirect carries a key to another origin. Only headers known to be
+  harmless go along, which is combd's rule and stricter than reqwest's.
+- An app says to skip the check of certificates, or to go through a proxy, and
+  the client is quietly made without. It's an error at `build()` that names
+  the setting and what to use.
+- A half-sent body looks whole to the server, or a cut-off answer looks whole
+  to the app. Chunked, with a length, packed, and in an object.
+- Something is sent twice. A request that failed isn't sent again, and one
+  whose stream is gone gives the redirect as its answer.
+- An error's kind differs, and the app's retry does the wrong thing.
+  `is_connect` means nothing was sent.
+- A time limit that counts wrong: in all, between reads, or to connect, which
+  the node learned for this (`connect_timeout_ms`).
+- It looks the same but acts differently. One suite runs on the real one and
+  in a cell, on the same server, and `differences.txt` holds every difference.
+
+**As built.** 30 cases. The differences are in the docs. Three crates from
+crates.io that use reqwest 0.12 (`reqwest-middleware`, `oauth2`, and
+`elasticsearch`) compile on it. They call its browser methods on wasm, so it
+has those, and they do nothing. reqwest 0.13 isn't done. It no longer takes
+`wasm32-wasip1` for a browser, and stops at tokio's sockets, which don't build
+there.
+
+**redis: the real crate, but for its connections.** Tried first: the real one
+unchanged, 1.8. It connects through `std::net` and sets options that WASI
+doesn't have, so it can't connect. Even with a socket it wouldn't do: a shared
+connection has a task that reads for everyone, and in a cell a task ends with
+the request that made it. So `Client`, `MultiplexedConnection`, and
+`ConnectionManager` are ours (`sdk/redis`, about 500 lines), and they are the
+crate's own `ConnectionLike`. All that's built on that is the real code. It
+needs tokio with no sockets, which is the stand-in made for axum
+(`sdk/axum/tokio`), with `TcpStream::into_std` and `from_std` and
+`lookup_host`. They're never reached.
+
+It speaks Redis's own protocol to the pool (`combd_sdk::redis::resp`), so the
+crate reads what Redis wrote, not a JSON of it. The node reads the commands,
+checks each by name as before, and writes them again, so nothing is passed on
+unread.
+
+**What can go wrong, each with a test:**
+- A command gets past the pool's list, hidden in bytes the node doesn't read.
+  It takes only whole commands, of a count and lengths that add up.
+- Two requests on one connection see each other's `WATCH` or `MULTI`. Leases
+  are by request. 30 requests at once each read, wait, and add one, and the sum
+  is right.
+- A `MULTI` runs without a command the pool refused. Redis never saw that one,
+  so its `EXEC` is failed here.
+- Two `WATCH`es at once in one request, and one is lost. The first makes the
+  lease, and the other joins it.
+- A request ends, or its cell dies, while it watches. The pool has its
+  connection back, and the next `EXEC` isn't tied to it.
+- A command is given up on, and the next one reads its answer.
+- An error has another kind, and the app's retry does the wrong thing. A pool
+  that isn't there is a mistake in the settings, not a lost connection.
+- An answer that isn't whole passes for one. It ends the connection.
+
+**As built.** 32 cases, natively and in a cell on the same Redis 7.2.
+`deadpool-redis` and `bb8-redis` compile on it. A private CA was tried on
+2026-12-26 with a real Redis 7.2 that takes only TLS: the right CA works, and
+none, another one, and a certificate for another name are refused. Redis
+counted no `AUTH` from those. A Redis that wants the client's certificate can't
+be used yet.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

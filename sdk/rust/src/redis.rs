@@ -167,6 +167,65 @@ impl Session {
         let msg = b.pack(None)?;
         unpack(&crate::task::ask_pool(msg, Some(&mut self.0)).await.map_err(unsent)?)
     }
+
+    /// As [`resp`], on this connection.
+    pub async fn resp(&mut self, cmds: &[u8], atomic: bool) -> Result<Vec<u8>, Error> {
+        came(crate::task::ask_pool(host::pack("", cmds, atomic)?, Some(&mut self.0)).await.map_err(unsent)?)
+    }
+}
+
+/// For a library that speaks Redis's protocol (RESP2) itself: `cmds` is one
+/// command after another in it, and the answers are as they came, one after
+/// another. With `atomic`, the host puts `MULTI` and `EXEC` around them, and
+/// their answers are there too. The same commands are allowed, and the same
+/// limits hold. It's an `Err` when there's no answer from Redis: one that says
+/// no to a command is among the answers.
+pub async fn resp(db: &str, cmds: &[u8], atomic: bool) -> Result<Vec<u8>, Error> {
+    came(crate::task::ask_pool(host::pack(db, cmds, atomic)?, None).await.map_err(unsent)?)
+}
+
+fn came(mut answer: Vec<u8>) -> Result<Vec<u8>, Error> {
+    // (Postgres's own form of an error. Redis's words never begin so.)
+    if answer.starts_with(&[host::RESP, 1]) {
+        return Err(unsent("this pool isn't Redis".into()));
+    }
+    if answer.first() == Some(&host::RESP) {
+        answer.remove(0);
+        return Ok(answer);
+    }
+    match unpack(&answer) {
+        // What a combd without this says to it.
+        Err(e) if e.message.contains("name a database binding") || e.message.starts_with("want JSON") => Err(unsent("this needs combd 0.2.1: a node here is older, so update it".into())),
+        r => Err(r.err().unwrap_or(Error { message: "no answer".into(), sent: true })),
+    }
+}
+
+/// The form `resp` asks in, for combd itself too. It begins as a request to
+/// Postgres in its own bytes does (`pg::host`), so it finds its pool the same
+/// way: 1, what kind, the pool's name after its length, then the commands. An
+/// answer is 1, then what Redis said, or JSON if it's combd that says no.
+#[doc(hidden)]
+pub mod host {
+    pub const RESP: u8 = 1;
+    /// (Postgres's kinds are below these.)
+    const CMDS: u8 = 16;
+    const ATOMIC: u8 = 17;
+
+    pub fn is(b: &[u8]) -> bool {
+        b.first() == Some(&RESP) && matches!(b.get(1), Some(&CMDS | &ATOMIC))
+    }
+
+    pub(super) fn pack(db: &str, cmds: &[u8], atomic: bool) -> Result<Vec<u8>, super::Error> {
+        let len = (db.len() as i32).to_be_bytes();
+        let msg = [&[RESP, if atomic { ATOMIC } else { CMDS }][..], &len, db.as_bytes(), cmds].concat();
+        if msg.len() > crate::MAX_BIG { Err(super::unsent("too large: a request to Redis is at most 10 MB".into())) } else { Ok(msg) }
+    }
+
+    /// Is it atomic, and its commands.
+    pub fn request(b: &[u8]) -> Option<(bool, &[u8])> {
+        let len = u32::from_be_bytes(b.get(2..6)?.try_into().ok()?) as usize;
+        is(b).then_some((b[1] == ATOMIC, b[6..].get(len..)?))
+    }
 }
 
 /// What Redis says to one command.
@@ -299,6 +358,15 @@ mod tests {
         assert_eq!(unpack(br#"{"error":"no","sent":false}"#), Err(unsent("no".into())));
         assert!(unpack(b"").unwrap_err().sent && one(Some(vec![Reply::Refused("x".into())])).is_err());
         assert!(!pipe().cmd(cmd("SET").arg("x".repeat(crate::MAX_BIG))).pack(None).unwrap_err().sent);
+        // In its own protocol, it finds its pool as a statement does.
+        let msg = host::pack("cache", b"*1\r\n$4\r\nPING\r\n", true).unwrap();
+        assert_eq!((crate::pg::host::db(&msg), host::request(&msg)), (Some("cache"), Some((true, &b"*1\r\n$4\r\nPING\r\n"[..]))));
+        assert!((0..11).all(|n| host::request(&msg[..n]).is_none()) && !host::is(&[1, 0]) && !host::is(b"{"));
+        assert!(!host::pack("", &vec![0; crate::MAX_BIG], false).unwrap_err().sent);
+        assert_eq!(came(b"\x01+OK\r\n".to_vec()), Ok(b"+OK\r\n".to_vec()));
+        assert!(!came(crate::pg::host::error(&crate::pg::Error::default())).unwrap_err().sent);
+        assert_eq!(came(br#"{"error":"no","sent":false}"#.to_vec()), Err(unsent("no".into())));
+        assert!(came(vec![]).unwrap_err().sent && !came(br#"{"error":"want JSON: x","sent":false}"#.to_vec()).unwrap_err().sent);
         for n in 0..70 {
             let b: Vec<u8> = (0..n).map(|i| (i * 37 + 200) as u8).collect();
             assert_eq!(unbase64(&base64(&b)), b);

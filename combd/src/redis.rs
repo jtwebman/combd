@@ -13,6 +13,11 @@
 //! ran.) Or `{"error", "sent"}`: `sent` if some of it may have run. Nothing
 //! that may have run is sent again.
 //!
+//! A cell that speaks Redis's protocol can ask in it instead
+//! (`combd_sdk::redis::host`): the commands as RESP, and the answers as they
+//! came, so a value costs no JSON, and nothing about it is lost. The commands
+//! are read here, checked like any other, and written again.
+//!
 //! Commands are let through by name (`check`): what a new Redis adds is
 //! refused until it's looked at. A connection is shared, so what changes it
 //! for the next holder needs a lease, and what turns it into something else
@@ -20,6 +25,7 @@
 //! is refused on any.
 
 use crate::pg::Egress;
+use combd_sdk::redis::host;
 use serde_json::{json, Value as Json};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -91,6 +97,30 @@ fn arg(v: &Json) -> Result<Vec<u8>, String> {
 }
 
 impl Ask {
+    /// The same, in Redis's protocol: arrays of bulk strings, one after
+    /// another, and nothing else.
+    fn resp(req: &[u8], leased: bool) -> Result<Ask, String> {
+        let bad = || "bad request: want commands in Redis's protocol".to_string();
+        let (atomic, mut b) = host::request(req).ok_or_else(bad)?;
+        let mut cmds = vec![];
+        while !b.is_empty() {
+            if cmds.len() == MAX_CMDS {
+                return Err(format!("over {MAX_CMDS} commands at once"));
+            }
+            let n = head(&mut b, b'*').ok_or_else(bad)?;
+            let mut c = vec![];
+            for _ in 0..n {
+                let n = head(&mut b, b'$').ok_or_else(bad)?;
+                let (a, rest) = b.split_at_checked(n).ok_or_else(bad)?;
+                b = rest.strip_prefix(b"\r\n").ok_or_else(bad)?;
+                c.push(a.to_vec());
+            }
+            check(&c, leased, atomic)?;
+            cmds.push(c);
+        }
+        if cmds.is_empty() { Err(bad()) } else { Ok(Ask { cmds, atomic }) }
+    }
+
     fn parse(req: &[u8], leased: bool) -> Result<Ask, String> {
         let v: Json = serde_json::from_slice(req).map_err(|_| "want JSON: {\"db\", \"cmds\": [[\"GET\", \"key\"]]}".to_string())?;
         let atomic = v["atomic"].as_bool().unwrap_or(false);
@@ -106,6 +136,15 @@ impl Ask {
         }
         Ok(Ask { cmds, atomic })
     }
+}
+
+/// `*3\r\n`, or `$3\r\n`: the number, and `b` is past it.
+fn head(b: &mut &[u8], kind: u8) -> Option<usize> {
+    let end = b.iter().take(24).position(|&c| c == b'\n')?;
+    let line = b[..end].strip_prefix(&[kind])?.strip_suffix(b"\r")?;
+    *b = &b[end + 1..];
+    // (No sign: `parse` would take a `+`.)
+    std::str::from_utf8(line).ok().filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?.parse().ok()
 }
 
 fn encode(cmd: &[impl AsRef<[u8]>], out: &mut Vec<u8>) {
@@ -231,6 +270,34 @@ fn read_most(r: &mut impl BufRead, left: &mut usize, depth: usize, on: bool) -> 
     }
 }
 
+/// What's read of `R`, kept as it came.
+struct Kept<'a, R>(&'a mut R, Vec<u8>);
+
+impl<R: BufRead> Read for Kept<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let all = self.fill_buf()?;
+        let n = all.len().min(b.len());
+        b[..n].copy_from_slice(&all[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Kept<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.0.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        // (It's what `fill_buf` gave: there, so nothing is waited for.)
+        if n > 0 {
+            if let Ok(b) = self.0.fill_buf() {
+                self.1.extend_from_slice(&b[..n]);
+            }
+            self.0.consume(n);
+        }
+    }
+}
+
 // ---- A connection ----
 
 /// Where a pool's Redis is, from its URL: `redis://[user][:password]@host
@@ -293,6 +360,12 @@ fn unescape(s: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// A request's `n` answers.
+fn read_all(r: &mut impl BufRead, n: usize) -> std::io::Result<Vec<Val>> {
+    let mut left = MAX_ANSWER;
+    (0..n).map(|_| read_val(r, &mut left, 0)).collect()
 }
 
 /// A socket whose reads and writes all end by `until`.
@@ -436,7 +509,7 @@ impl Conn {
         hello.push(vec!["SELECT", &db]);
         let (mut out, n) = (vec![], hello.len());
         hello.iter().for_each(|h| encode(h, &mut out));
-        let said = c.talk(&out, n, until).map_err(|(e, _)| no(e.to_string()))?;
+        let said = c.talk(&out, until, |r| read_all(r, n)).map_err(|(e, _)| no(e.to_string()))?;
         for v in said {
             if let Val::Error(e) = v {
                 return Err(NoConn { full: e.contains("max number of clients"), why: e });
@@ -445,17 +518,16 @@ impl Conn {
         Ok(c)
     }
 
-    /// Send `out`, and read its `n` answers. An error says whether any of it
+    /// Send `out`, and `read` its answers. An error says whether any of it
     /// may have gone out, and the connection is done.
-    fn talk(&mut self, out: &[u8], n: usize, until: Instant) -> Result<Vec<Val>, (std::io::Error, bool)> {
+    fn talk<T>(&mut self, out: &[u8], until: Instant, read: impl FnOnce(&mut BufReader<Wire>) -> std::io::Result<T>) -> Result<T, (std::io::Error, bool)> {
         self.r.get_mut().sock().until = until;
-        let r: std::io::Result<Vec<Val>> = (|| {
+        let r: std::io::Result<T> = (|| {
             // ponytail: all out, then all in. Redis keeps the answers it can't
             // send yet, so a big batch doesn't lock up; it costs Redis memory.
             self.r.get_mut().write_all(out)?;
             self.r.get_mut().flush()?;
-            let mut left = MAX_ANSWER;
-            (0..n).map(|_| read_val(&mut self.r, &mut left, 0)).collect()
+            read(&mut self.r)
         })();
         r.map_err(|e| {
             self.broken = true;
@@ -514,7 +586,11 @@ impl Conn {
     /// has the connection to itself, so its state is its own.
     pub fn exec(&mut self, req: &[u8], leased: bool) -> Vec<u8> {
         let fail = |why: String, sent: bool| json!({ "error": why, "sent": sent }).to_string().into_bytes();
-        let ask = match Ask::parse(req, leased) {
+        let binary = combd_sdk::pg::host::is(req);
+        if binary && !host::is(req) {
+            return crate::pgstmt::refuse(req, "this pool is Redis, not Postgres");
+        }
+        let ask = match if binary { Ask::resp(req, leased) } else { Ask::parse(req, leased) } {
             Ok(a) => a,
             Err(e) => return fail(e, false),
         };
@@ -539,7 +615,15 @@ impl Conn {
             encode(&["EXEC"], &mut out);
         }
         let n = ask.cmds.len() + if ask.atomic { 2 } else { 0 };
-        let mut said = match self.talk(&out, n, Instant::now() + self.times.request) {
+        let until = Instant::now() + self.times.request;
+        if binary {
+            let read = |r: &mut BufReader<Wire>| {
+                let mut kept = Kept(r, vec![host::RESP]);
+                read_all(&mut kept, n).map(|_| kept.1)
+            };
+            return self.talk(&out, until, read).unwrap_or_else(|(e, sent)| fail(why(e), sent));
+        }
+        let mut said = match self.talk(&out, until, |r| read_all(r, n)) {
             Ok(v) => v,
             Err((e, sent)) => {
                 return fail(why(e), sent);
@@ -578,7 +662,7 @@ impl Conn {
         encode(&["UNWATCH"], &mut out);
         encode(&["SELECT", &db], &mut out);
         let ok = |v: Option<&Val>| !matches!(v, None | Some(Val::Error(_)));
-        let good = !self.broken && self.talk(&out, 3, Instant::now() + self.times.request).is_ok_and(|v| ok(v.get(1)) && ok(v.get(2)));
+        let good = !self.broken && self.talk(&out, Instant::now() + self.times.request, |r| read_all(r, 3)).is_ok_and(|v| ok(v.get(1)) && ok(v.get(2)));
         self.broken |= !good;
         good
     }

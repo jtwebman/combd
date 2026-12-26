@@ -21,7 +21,9 @@
 - [axum](axum.md)
 - [sqlx](sqlx.md)
 - [Redis pools](redis.md)
+- [redis](redis-crate.md)
 - [HTTP requests to the outside](fetch.md)
+- [reqwest](reqwest.md)
 - [The Rust SDK](rust-sdk.md)
 - [Other languages](languages.md)
 

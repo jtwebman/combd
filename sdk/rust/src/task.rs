@@ -452,9 +452,9 @@ pub(crate) async fn ask_fetch(msg: Vec<u8>) -> Result<Vec<u8>, String> {
 
 /// A request on a pool that isn't SQL (`redis`): pooled, or on `on`'s own
 /// connection.
-pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
+pub(crate) async fn ask_pool<M: AsRef<[u8]> + Unpin>(msg: M, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
     let handle = on.map_or(0, |s| s.handle());
-    ask(msg, None, move |req, m| host::pg_query(req, handle, m.as_bytes())).await
+    ask(msg, None, move |req, m| host::pg_query(req, handle, m.as_ref())).await
 }
 
 /// Ask another process, as [`crate::call`] does, letting other requests run
@@ -477,6 +477,11 @@ pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
 /// and [`stream`] is always the running one's.
 pub fn request() -> u64 {
     current()
+}
+
+/// Is that [`request`] still running? What's kept for one that isn't can go.
+pub fn running(request: u64) -> bool {
+    core(|c| c.reqs.contains_key(&request))
 }
 
 /// Tell another process, without waiting. It goes out now, whatever comes
@@ -920,6 +925,13 @@ pub mod fetch {
     }
 
     impl Open {
+        /// The host won't have it, and none of it went out: its request has
+        /// too many open, or is an object's. ([`answer`](Open::answer) says
+        /// so too.) [`Fetch::wait`](crate::fetch::Fetch::wait) may still do.
+        pub fn refused(&self) -> bool {
+            self.h == 0
+        }
+
         /// More of the request's body. It waits while the server is behind.
         /// `Gone`: the server takes no more of it, and `answer` says how it
         /// went. If this is dropped before it's done, some of its bytes may

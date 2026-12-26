@@ -1,0 +1,17 @@
+# Checks a page's links, many at once: reqwest in a cell.
+[app]
+name = "links"
+# Locally, browsers (and curl) send links.localhost to 127.0.0.1.
+domains = ["links.localhost"]
+
+[modules.links]
+engine = "interpreted"
+
+# `*` is the internet, and never the node's own network, so nobody can have
+# this look around in there.
+[http.web]
+module = "links"
+routes = ["/*"]
+max_concurrent = 20
+timeout_ms = 60000
+fetch = ["*"]

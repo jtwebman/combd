@@ -72,7 +72,7 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `send_durable(ptr, len) -> i64` | An object's only: a [durable send](processes.md#durable-sends). Returns its id, or 0 if too many wait. |
 | `object_id(ptr, cap: u32) -> u32` | Writes this object's own id, cut to `cap` bytes. Returns its whole length, or 0 if this isn't an object. |
 | `unsend(id: u64) -> u32` | Take back one that hasn't gone yet. 1: it never will, 0: too late. |
-| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
+| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "connect_timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
 | `fetch_open(ptr, len) -> u64` | The same request, but bodies go [as they come](fetch.md#bodies-as-they-come). For a body you'll write, add `"stream"` to the JSON: `true`, or its length. Returns a handle, or 0 if this request can't have one. |
 | `fetch_write(handle: u64, ptr, len) -> i32` | More of the request's body, up to 1 MiB at once. It waits while the server is behind. -1: it takes no more, and `fetch_answer` says why. |
 | `fetch_end(handle: u64) -> i32` | That was all of the request's body. |
@@ -83,7 +83,7 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `pipe_answer(handle: u64) -> i32` | The rest of the fetch's answer, and its end, go to the client, after `answer_start`. It goes on when the cell is done. What can't be piped is -1, and the body it was for breaks off. |
 | `pg_open(ptr, len) -> u64` | Lease a Postgres connection with `{"db": "<pool>"}`. Returns a handle, or 0 with why in `pg_read`. |
 | `pg_query(handle: u64, ptr, len) -> u32` | One statement, `{"db", "q", "p"}`, on a handle, or pooled with handle 0. Returns the answer's length. A request can also be in [Postgres's own bytes](https://github.com/jtwebman/combd/blob/main/sdk/rust/src/pg.rs), and then the answer is too. |
-| `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. |
+| `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. A request can also be in [Redis's own protocol](https://github.com/jtwebman/combd/blob/main/sdk/rust/src/redis.rs), and then the answer is too. |
 | `pg_close(handle: u64) -> u32` | Done with a handle. It rolls back, releases its locks, and goes back. |
 | `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*`, `call`, `fetch`, or `fetch_*`, at most `cap` bytes. Returns how many. |
 

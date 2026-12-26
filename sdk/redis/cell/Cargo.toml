@@ -1,0 +1,23 @@
+# The real redis, with what of it a cell has a use for. (Cargo has one package
+# take another under one name only, and `redis` has it for other targets.)
+[package]
+name = "combd-redis-cell"
+version = "0.2.1"
+edition = "2021"
+publish = false
+
+[features]
+acl = ["real/acl"]
+bloom = ["real/bloom"]
+connection-manager = ["real/connection-manager"]
+geospatial = ["real/geospatial"]
+json = ["real/json"]
+num-bigint = ["real/num-bigint"]
+script = ["real/script"]
+search_unfinished = ["real/search_unfinished"]
+streams = ["real/streams"]
+vector-sets = ["real/vector-sets"]
+
+# (`tokio` is combd's, in a cell.)
+[dependencies]
+real = { package = "redis", git = "https://github.com/redis-rs/redis-rs", tag = "redis-1.8.5", default-features = false, features = ["tokio-comp"] }

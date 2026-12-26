@@ -19,8 +19,8 @@
 //! "$CA" }`). Then that alone vouches for that host, for that process, and
 //! nothing else changes: the address is checked as any other.
 //!
-//! A request is `{"method"?, "url", "headers"?, "timeout_ms"?, "redirects"?,
-//! "sidecar"?}`, a newline, and the body's bytes. (With `sidecar`, the URL is
+//! A request is `{"method"?, "url", "headers"?, "timeout_ms"?,
+//! "connect_timeout_ms"?, "redirects"?, "sidecar"?}`, a newline, and the body's bytes. (With `sidecar`, the URL is
 //! only a path.) An answer is `{"status", "headers",
 //! "url"}`, a newline, and the body's; or `{"error", "kind", "sent"}` alone.
 //! `kind`: `bad` (the request makes no sense), `denied`, `busy` (a cap),
@@ -316,6 +316,8 @@ struct Ask {
     url: Url,
     headers: Vec<(String, String)>,
     timeout: Duration,
+    /// For each connection it makes: DNS, connecting, and TLS.
+    connect: Duration,
     redirects: u64,
     body: Vec<u8>,
     /// Its body is written as it goes: how long it will be, if that's known.
@@ -381,13 +383,14 @@ impl Ask {
         }
         let number = |k: &str, or: u64| v.get(k).map_or(Ok(or), |n| n.as_u64().ok_or(format!("{k}: want a whole number")));
         let timeout = Duration::from_millis(number("timeout_ms", TIMEOUT.as_millis() as u64)?).min(MAX_TIMEOUT);
+        let connect = Duration::from_millis(number("connect_timeout_ms", u64::MAX)?);
         let stream = match v.get("stream") {
             None => None,
             Some(_) if !body.is_empty() || matches!(method, "GET" | "HEAD") => return Err("stream: a body that's written has none here, and isn't a GET's or a HEAD's".into()),
             Some(Value::Bool(true)) => Some(None),
             Some(n) => Some(Some(n.as_u64().ok_or("stream: want true, or the body's length")?)),
         };
-        Ok(Ask { method: method.into(), sidecar, url, headers, timeout, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body, stream })
+        Ok(Ask { method: method.into(), sidecar, url, headers, timeout, connect, redirects: number("redirects", REDIRECTS)?.min(MAX_REDIRECTS), body, stream })
     }
 
     /// What errors call the other end.
@@ -1159,7 +1162,13 @@ fn once(w: &mut Wire, slot: &Arc<Slot>, list: &Arc<List>, ask: &Ask, live: Optio
         let kept = old.is_some();
         let mut c = match old.take() {
             Some(c) => c,
-            None => open(w, slot, list, ask)?,
+            None => {
+                let until = w.until;
+                w.until = until.min(Instant::now().checked_add(ask.connect).unwrap_or(until));
+                let c = open(w, slot, list, ask);
+                w.until = until;
+                c?
+            }
         };
         match exchange(w, slot, ask, live, &mut c) {
             Ok((a, idle)) => {

@@ -27,6 +27,8 @@ port, and database number are optional.
 
 If the server's certificate is from a CA of your own, give the pool a `ca`,
 as for [Postgres](postgres.md#a-private-ca). Connections are then always TLS.
+A server whose certificate doesn't pass gets no password. The cell sees a
+timeout, and the node's log says what's wrong with it.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -37,6 +39,9 @@ work as in a [Postgres pool](postgres.md#the-manifest), and so does
 [where it may connect](postgres.md#where-a-pool-may-connect).
 
 ## In Rust
+
+If your code uses the `redis` crate, it [runs in a cell](redis-crate.md) as it
+is. combd's own way needs no other crate:
 
 ```rust
 use combd_sdk::redis::{atomic, cmd, pipe};

@@ -506,6 +506,27 @@ fn a_slow_server_is_cut_off() {
     settled(&f);
 }
 
+/// Time to connect is its own: a server that never does TLS is given up on
+/// by then, with nothing sent, and a slow answer isn't held to it.
+#[test]
+fn connecting_has_its_own_time() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (f, port, t) = (local(), l.local_addr().unwrap().port(), Instant::now());
+    let (r, _) = send(&f, LOCAL, json!({ "url": format!("https://127.0.0.1:{port}/"), "connect_timeout_ms": 200 }), b"");
+    assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("timeout"), Some(false)), "{r}");
+    assert!(t.elapsed() < Duration::from_secs(4));
+    let slow = std::thread::spawn(move || {
+        let (s, _) = l.accept().and_then(|_| l.accept()).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        (&s).write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi").unwrap();
+        s
+    });
+    let (r, b) = send(&f, LOCAL, json!({ "url": format!("http://127.0.0.1:{port}/"), "connect_timeout_ms": 200 }), b"");
+    assert_eq!((r["status"].as_u64(), &b[..]), (Some(200), &b"hi"[..]), "{r}");
+    drop(slow.join());
+    settled(&f);
+}
+
 /// Each cap says so, is one app's where it should be, and is given back.
 #[test]
 fn one_app_cant_use_it_all_up() {

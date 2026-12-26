@@ -1,0 +1,30 @@
+[package]
+name = "scores"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: it builds for wasm32 on its own.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+combd-sdk = { path = "../../sdk/rust" }
+redis = { version = "1.8", features = ["tokio-comp"] }
+tokio = { version = "1", features = ["sync"] }
+
+# redis on a combd pool, in a cell. Elsewhere they're the real ones.
+[patch.crates-io]
+redis = { path = "../../sdk/redis" }
+tokio = { path = "../../sdk/axum/tokio" }
+
+[package.metadata.combd]
+target = "wasm32-wasip1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

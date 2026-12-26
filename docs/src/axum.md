@@ -118,7 +118,6 @@ object, or a [topic](topics.md) for what all of them share.
 | `CatchPanicLayer` | A panic ends the instance. All its requests get a 500, and the next one gets a new instance. |
 | tower-http's `ServeDir` and `ServeFile` | The feature `fs` doesn't build. combd serves [static files](static-files.md). |
 | Graceful shutdown | There's none to write. combd lets requests end when you deploy. |
-| HTTP clients such as `reqwest` | Not yet. Use [`Fetch`](fetch.md). |
 
 ## What acts in another way
 
@@ -156,6 +155,11 @@ tracing_subscriber::fmt().with_ansi(false).init();
 ```
 
 `EnvFilter` works too, with a var of your app's.
+
+## With reqwest and redis
+
+Both work beside axum, with a patch line of their own: see
+[reqwest](reqwest.md) and [the redis crate](redis-crate.md).
 
 ## With sqlx
 

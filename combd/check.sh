@@ -73,6 +73,14 @@ fi
 # axum in a cell, against axum under a server of its own.
 ../sdk/axum/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: axum in a cell failed"; exit 1; }
 grep "^axum: " "$out"
+# reqwest in a cell, against the real one.
+../sdk/reqwest/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: reqwest in a cell failed"; exit 1; }
+grep "^reqwest: " "$out"
+# The redis crate in a cell, against the real one.
+if [ -n "$COMBD_REDIS_TEST" ]; then
+    ../sdk/redis/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: redis in a cell failed"; exit 1; }
+    grep "^redis: " "$out"
+fi
 # The guard-page wall: a fault in the running cell's memory traps, and every
 # other fault still kills the process (combd-aot's own tests).
 cargo test --release -q -p combd-aot --features guard >"$out" 2>&1 || true

@@ -140,6 +140,8 @@ In an [async handler](rust-sdk.md#async-handlers-task), end with
 `.wait().await?` instead, and other requests run meanwhile. Join several to
 ask them all at once. Keep keys in [secrets](apps.md#secrets).
 
+Code written for the `reqwest` crate runs as it is: see [reqwest](reqwest.md).
+
 `answer` has `status`, `headers`, `body` (bytes), `url`, `text()`, and
 `json()`. A 404 or a 500 is an answer, not an error.
 
@@ -182,6 +184,9 @@ In an async handler, use `.open_async().await`, and `.await` on the rest.
   you drop it in the middle, or your handler crashes, the connection breaks
   off and the body doesn't look whole. `answer` is what says it's all there,
   so don't call it if what you were sending was cut off.
+- `connect_timeout_ms` is for connecting alone, with DNS and TLS. It works
+  with `send` and `wait` too. A server that's gone is known soon, and a slow
+  answer still has its time.
 - `timeout_ms` is for each wait on the server: to connect, for the status, for
   the next bytes. The time your handler or its client takes isn't counted,
   and neither is time spent waiting on the server counted as your handler's.

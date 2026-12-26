@@ -1,0 +1,25 @@
+[app]
+name = "suite"
+domains = ["suite.localhost"]
+
+[secrets]
+REDIS_URL = { secret = "redis-url", type = "url" }
+
+[modules.redis-suite]
+engine = "interpreted"
+
+[http.web]
+module = "redis-suite"
+routes = ["/*"]
+max_concurrent = 100
+
+[pool.cache]
+module = "combd:redis"
+url = "$REDIS_URL"
+max = 20
+callers = ["web", "object"]
+
+[durable.object]
+module = "redis-suite"
+routes = ["/object/:id/*"]
+max_concurrent = 10

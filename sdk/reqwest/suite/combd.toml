@@ -1,0 +1,24 @@
+[app]
+name = "suite"
+domains = ["suite.localhost"]
+
+[secrets]
+CA = { secret = "ca", type = "certificate" }
+
+[modules.reqwest-suite]
+engine = "interpreted"
+
+[http.web]
+module = "reqwest-suite"
+routes = ["/*"]
+max_concurrent = 100
+fetch = [
+    "127.0.0.0/8", "::1/128",
+    { host = "localhost:28474", ca = "$CA" }, "tls.localhost:28474",
+]
+
+[durable.object]
+module = "reqwest-suite"
+routes = ["/object/:id/*"]
+max_concurrent = 10
+fetch = ["127.0.0.0/8"]

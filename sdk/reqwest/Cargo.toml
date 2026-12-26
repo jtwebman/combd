@@ -1,0 +1,68 @@
+[package]
+name = "reqwest"
+# Over any real 0.12, so that cargo picks this one.
+version = "0.12.999"
+edition = "2021"
+publish = false
+description = "reqwest 0.12 for a combd cell, on combd's own fetch (see README.md)"
+
+[workspace]
+
+# reqwest's own names, so an app's list of features stays as it is.
+[features]
+default = ["default-tls", "charset", "http2", "system-proxy"]
+blocking = ["real/blocking"]
+brotli = ["real/brotli", "dep:brotli-decompressor"]
+charset = ["real/charset", "dep:encoding_rs"]
+cookies = ["real/cookies", "dep:cookie", "dep:cookie_store"]
+default-tls = ["real/default-tls"]
+deflate = ["real/deflate", "dep:flate2"]
+gzip = ["real/gzip", "dep:flate2"]
+hickory-dns = ["real/hickory-dns"]
+http2 = ["real/http2"]
+json = ["real/json"]
+macos-system-configuration = ["real/macos-system-configuration"]
+multipart = ["real/multipart"]
+native-tls = ["real/native-tls"]
+native-tls-alpn = ["real/native-tls-alpn"]
+native-tls-vendored = ["real/native-tls-vendored"]
+rustls-tls = ["real/rustls-tls"]
+rustls-tls-manual-roots = ["real/rustls-tls-manual-roots"]
+rustls-tls-manual-roots-no-provider = ["real/rustls-tls-manual-roots-no-provider"]
+rustls-tls-native-roots = ["real/rustls-tls-native-roots"]
+rustls-tls-native-roots-no-provider = ["real/rustls-tls-native-roots-no-provider"]
+rustls-tls-no-provider = ["real/rustls-tls-no-provider"]
+rustls-tls-webpki-roots = ["real/rustls-tls-webpki-roots"]
+rustls-tls-webpki-roots-no-provider = ["real/rustls-tls-webpki-roots-no-provider"]
+socks = ["real/socks"]
+stream = ["real/stream"]
+system-proxy = ["real/system-proxy"]
+trust-dns = ["real/trust-dns"]
+zstd = ["real/zstd"]
+
+# Outside a cell this is the real one. (From its repository: crates.io's is
+# the one that's patched.)
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+real = { package = "reqwest", git = "https://github.com/seanmonstar/reqwest", tag = "v0.12.28", default-features = false }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+base64 = "0.22"
+brotli-decompressor = { version = "5", optional = true }
+bytes = "1"
+combd-sdk = { path = "../rust" }
+cookie = { version = "0.18", optional = true }
+cookie_store = { version = "0.22", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+flate2 = { version = "1", optional = true }
+futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+mime = "0.3"
+percent-encoding = "2"
+serde = "1"
+serde_json = "1"
+serde_urlencoded = "0.7"
+sync_wrapper = { version = "1", features = ["futures"] }
+url = "2"

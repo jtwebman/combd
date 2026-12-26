@@ -61,3 +61,16 @@ impl AsyncWrite for TcpStream {
         match *self {}
     }
 }
+
+impl TcpStream {
+    pub fn into_std(self) -> Result<std::net::TcpStream> {
+        match self {}
+    }
+    pub fn from_std(_: std::net::TcpStream) -> Result<TcpStream> {
+        none()
+    }
+}
+
+pub async fn lookup_host<A>(_: A) -> Result<std::iter::Empty<SocketAddr>> {
+    none()
+}
