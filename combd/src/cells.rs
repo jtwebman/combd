@@ -291,6 +291,8 @@ struct EvInst<E: Engine> {
 struct EvReq {
     origin: Origin,
     responded: bool,
+    /// Its bodies came as streams, if they're over by now or not.
+    streams: bool,
     /// Async calls started and events not yet handled.
     open: u32,
     handles: Vec<u64>,
@@ -313,6 +315,8 @@ impl EvReq {
 /// What an event cell's callback did with a stream.
 enum FlowDo {
     Want(u64, Want),
+    /// This ticket's request has no streams.
+    Whole(u64),
     Start(Vec<u8>),
     Cut,
     /// It cancelled this ticket (maybe not a stream's).
@@ -518,6 +522,8 @@ enum Went {
 const GONE: u64 = u32::MAX as u64;
 /// The same, to an event cell.
 const GONE_EV: u8 = 2;
+/// And: its request has no streams. Its bodies are whole.
+const WHOLE_EV: u8 = 3;
 
 /// A Durable Object in memory.
 struct Object<E: Engine> {
@@ -1080,7 +1086,8 @@ impl<E: Engine> CellLoop<'_, E> {
         let id = self.next_ev_req;
         self.cells.stats.ev_requests.fetch_add(1, Relaxed);
         let inst = self.ev[i].as_mut().unwrap();
-        inst.reqs.insert(id, EvReq { origin, responded: false, open: 0, handles: vec![], start: Instant::now(), stopped: false });
+        let streams = matches!(origin, Origin::Token(k) if self.flows.contains_key(&k));
+        inst.reqs.insert(id, EvReq { origin, responded: false, streams, open: 0, handles: vec![], start: Instant::now(), stopped: false });
         inst.queue.push_back(EvCall::Request(id, req));
         self.ev_kick(i);
         Ok(())
@@ -1181,7 +1188,7 @@ impl<E: Engine> CellLoop<'_, E> {
                                 continue;
                             }
                         };
-                        flows.push((q.stream(), FlowDo::Want(ticket, want)));
+                        flows.push((q.stream(), if q.streams { FlowDo::Want(ticket, want) } else { FlowDo::Whole(ticket) }));
                     }
                 }
                 EvAction::Start(req, head) => flows.extend(inst.reqs.get(&req).map(|q| (q.stream(), FlowDo::Start(head)))),
@@ -1213,6 +1220,7 @@ impl<E: Engine> CellLoop<'_, E> {
             let to = |ticket| CallTo::Ev(i, gen, ticket);
             match (what, token) {
                 (FlowDo::Want(ticket, want), _) => self.flow_want(token, FlowTo::Ev(to(ticket)), want),
+                (FlowDo::Whole(ticket), _) => self.defer(to(ticket), vec![WHOLE_EV]),
                 (FlowDo::Start(head), Some(k)) => {
                     self.flow_start(k, head);
                 }
@@ -3519,13 +3527,13 @@ pub(crate) mod tests {
         run(odd, &|c, _| {
             let proc = c.app.procs.iter().position(|p| p.name == "plain").unwrap();
             c.on_down(Down::Worker { origin: Origin::Token(2), proc, req: "api GET /".into(), stream: false });
-            assert_eq!(answer(&turn(c)), "222");
+            assert_eq!(answer(&turn(c)), "333");
             let proc = c.app.procs.iter().position(|p| p.name == "object").unwrap();
             let name = c.app.object_name(proc, "o");
             // (Its answer waits for its commit, so only what it said is seen.)
             let ups = ask(c, &name, Origin::Token(3), "do GET /");
             assert!(ups.iter().all(|u| !matches!(u, Up::AnswerStart { .. } | Up::AnswerBytes { .. })), "{ups:?}");
-            assert_eq!(answer(&ups), "222");
+            assert_eq!(answer(&ups), "333");
         });
         // It answers with some of a write still to go: that's cut off. And
         // what it writes after its answer goes nowhere.

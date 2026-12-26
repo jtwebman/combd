@@ -154,6 +154,9 @@ answer.done()
   and if the handler returns anything but `done()`, the connection breaks
   off, so the client knows the answer isn't whole.
 - `answer.write(&[]).await` waits until all you wrote has gone.
+- `task::stream::any().await` is false when the request has no streams (no
+  `stream_mb`, or it came by `call`). Its body is in the request then, and its
+  answer is what the handler returns.
 
 [`examples/files`](https://github.com/jtwebman/combd/tree/main/examples/files)
 checks uploads and makes a download of any size.

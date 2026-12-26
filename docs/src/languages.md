@@ -126,7 +126,8 @@ With [`stream_mb`](processes.md#streams), bodies are streams:
   1 MiB at once, each return a ticket. A request can have one of each at a
   time. The first byte of a ticket's data says how it went. 0: it's done, and
   a read's bytes follow. 1: that was all of the body. 2: the client is gone,
-  or the call came out of order.
+  or the call came out of order. 3: this request has no streams, so its bodies
+  are whole.
 - `answer_start_async(req, ptr, len)` sends the status and headers now,
   written as an answer is, with no body. `respond` then ends the answer, and
   what it's given is ignored.
