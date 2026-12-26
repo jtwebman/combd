@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "combd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arbitrary",
  "aws-lc-rs",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "combd-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
 ]

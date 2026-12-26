@@ -97,6 +97,9 @@
   sidecar in a `fetch` list, `{ host = "...", ca = "$X" }`. It's trusted for
   that connection only. A new type of var and secret, `certificate`, holds it.
   A node on 0.2.0 can't load an app that uses one, so update every node first.
+- Fixed: in `combd-sdk`, a task that was started while its request was being
+  dropped could stay for good, with what it held. All of a request's tasks go
+  with it now.
 - Changed: a float that is `NaN` or infinite reads as `"NaN"`, `"Infinity"`,
   or `"-Infinity"`. It read as `null`.
 - Changed: `json` and `jsonb` come as Postgres writes them, with their spaces
