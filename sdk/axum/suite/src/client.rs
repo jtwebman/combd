@@ -85,7 +85,7 @@ fn read_on(s: &mut TcpStream, head_only: bool, mut raw: Vec<u8>) -> Answer {
     raw.drain(..end + 4);
     a.first = t.elapsed();
     let length = a.header("content-length").map(|n| n.parse::<usize>().unwrap());
-    let none = head_only || ["204", "304"].contains(&a.status());
+    let none = head_only || ["101", "204", "304"].contains(&a.status());
     if none {
         a.whole = true;
     } else if a.header("transfer-encoding").is_some() {
@@ -119,7 +119,8 @@ fn read_on(s: &mut TcpStream, head_only: bool, mut raw: Vec<u8>) -> Answer {
 impl Site {
     fn open(&self) -> TcpStream {
         let s = TcpStream::connect(self.at).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // (However busy the machine: 15 MB in a cell can take a while.)
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         s.set_nodelay(true).unwrap();
         s
     }
@@ -269,7 +270,7 @@ const CASES: &[(&str, Case)] = &[
             let t = Instant::now();
             while !said.contains(&format!("[{i}]")) {
                 match c.read(&mut got) {
-                    Ok(n) if n > 0 && t.elapsed() < Duration::from_secs(5) => said += &String::from_utf8_lossy(&got[..n]),
+                    Ok(n) if n > 0 && t.elapsed() < Duration::from_secs(60) => said += &String::from_utf8_lossy(&got[..n]),
                     _ => return format!("{i} didn't come back: {}", said.lines().next().unwrap_or("nothing")),
                 }
             }
@@ -314,6 +315,8 @@ const CASES: &[(&str, Case)] = &[
     ("server-sent events", |s| s.get("/sse").all()),
     ("the client goes away from an endless answer", |s| {
         let mut c = s.send("GET", "/endless", "");
+        // (Held whole, it never comes.)
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut got = [0; 100];
         let some = c.read(&mut got).is_ok_and(|n| n > 0);
         pause(200);
