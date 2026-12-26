@@ -88,7 +88,7 @@ fn server() -> (u16, Arc<Seen>) {
                 say(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n");
             }
             "/early" => {
-                say(b"HTTP/1.1 403 No\r\ncontent-length: 2\r\n\r\nno");
+                say(b"HTTP/1.1 403 No\r\nconnection: close\r\ncontent-length: 2\r\n\r\nno");
                 let _ = s.read_to_end(&mut vec![]);
             }
             "/pour" => {
@@ -147,6 +147,19 @@ fn at(seen: &AtomicUsize, n: usize) -> bool {
 }
 
 fn carries(port: u16, _: bool) {
+    carry(port, "relay", "");
+}
+
+fn pipes_carry(port: u16, _: bool) {
+    carry(port, "pipe", "> ");
+}
+
+#[test]
+fn a_pipe_carries_both_ways() {
+    each(pipes_carry);
+}
+
+fn carry(port: u16, how: &str, first: &str) {
     let (to, seen) = server();
     let mut s = dial(port);
     let mut asked = 0;
@@ -155,13 +168,15 @@ fn carries(port: u16, _: bool) {
         for q in [String::new(), format!("&length={n}")] {
             let mut w = s.try_clone().unwrap();
             let b = chunked(&want, &[1000, 70_000]);
+            let q = if n > 0 && how == "pipe" && asked % 4 == 3 { q + "&first=1" } else { q };
+            let how = how.to_string();
             let sender = std::thread::spawn(move || {
-                write!(w, "POST /relay?port={to}&path=back{q} HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n").unwrap();
+                write!(w, "POST /{how}?port={to}&path=back{q} HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n").unwrap();
                 w.write_all(&b).unwrap();
             });
             let h = head(&mut s);
             assert!(h.starts_with("HTTP/1.1 201"), "{h}");
-            assert!(body(&mut s) == (want.clone(), true), "{n} bytes");
+            assert!(body(&mut s) == ([first.as_bytes(), &want].concat(), true), "{n} bytes");
             sender.join().unwrap();
             asked += 1;
         }
@@ -176,13 +191,26 @@ fn a_relay_carries_both_ways() {
 
 /// What breaks off is never whole, on either side.
 fn breaks(port: u16, _: bool) {
+    break_off(port, "relay", "");
+}
+
+fn pipes_break(port: u16, _: bool) {
+    break_off(port, "pipe", "> ");
+}
+
+#[test]
+fn a_pipe_that_breaks_off_is_never_whole() {
+    each(pipes_break);
+}
+
+fn break_off(port: u16, how: &str, first: &str) {
     let (to, seen) = server();
-    let mut s = ask(port, &format!("POST /relay?port={to}&path=cut HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
+    let mut s = ask(port, &format!("POST /{how}?port={to}&path=cut HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
     assert!(head(&mut s).starts_with("HTTP/1.1 200"));
-    assert_eq!(body(&mut s), (b"hello".to_vec(), false));
+    assert_eq!(body(&mut s), (format!("{first}hello").into_bytes(), false));
     // The client leaves in the middle of its body, or stops sending it.
     for (i, (q, leaves)) in [("", true), ("&length=1000000", true), ("", false), ("&length=1000000", false)].into_iter().enumerate() {
-        let mut s = ask(port, &format!("POST /relay?port={to}&path=back{q} HTTP/1.1\r\nhost: a\r\ncontent-length: 1000000\r\n\r\n"));
+        let mut s = ask(port, &format!("POST /{how}?port={to}&path=back{q} HTTP/1.1\r\nhost: a\r\ncontent-length: 1000000\r\n\r\n"));
         s.write_all(&bytes(400_000)).unwrap();
         assert!(at(&seen.open, 1), "it's on its way");
         if leaves {
@@ -196,7 +224,7 @@ fn breaks(port: u16, _: bool) {
     assert_eq!(seen.whole.load(Relaxed), 1);
     // A body that's not as long as was said.
     for n in [5, 7] {
-        let mut s = ask(port, &format!("POST /relay?port={to}&path=back&length=6 HTTP/1.1\r\nhost: a\r\ncontent-length: {n}\r\n\r\n{}", "x".repeat(n)));
+        let mut s = ask(port, &format!("POST /{how}?port={to}&path=back&length=6 HTTP/1.1\r\nhost: a\r\ncontent-length: {n}\r\n\r\n{}", "x".repeat(n)));
         let (h, b) = answer(&mut s);
         assert!(h == 599 && b.contains("of a body than"), "{h} {b}");
     }
@@ -229,6 +257,77 @@ fn early(port: u16, _: bool) {
 #[test]
 fn a_relay_hears_an_early_answer() {
     each(early);
+}
+
+/// What's piped to a client goes on when its cell is done, for as long as it
+/// takes (`timeout_ms` is 1.5 s here), and ends when either side does.
+fn pipes_go_on(port: u16, many: bool) {
+    let (to, seen) = server();
+    let pipe = |path: &str| ask(port, &format!("POST /pipe?port={to}&path={path} HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
+    let mut s = pipe("drip");
+    assert!(head(&mut s).starts_with("HTTP/1.1 200"));
+    if many {
+        // (The one that asks is all there is.)
+        assert!(eventually(1000, || get(port, "/held").contains("\"reqs\":1,")));
+    }
+    assert_eq!(body(&mut s), (b"> ...............".to_vec(), true));
+    // The connection is good for more.
+    write!(s, "POST /pipe?port={to}&path=early HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n").unwrap();
+    assert!(head(&mut s).starts_with("HTTP/1.1 403"));
+    assert_eq!(body(&mut s), (b"> no".to_vec(), true));
+    // One that never ends, to a client that reads some and leaves.
+    let mut s = pipe("pour");
+    let h = head(&mut s);
+    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    s.read_exact(&mut vec![0; 3 << 20]).unwrap();
+    assert!(at(&seen.open, 1));
+    drop(s);
+    assert!(at(&seen.open, 0), "its client left");
+    let mut s = pipe("quiet");
+    head(&mut s);
+    assert!(at(&seen.open, 1));
+    drop(s);
+    assert!(at(&seen.open, 0), "its client left, and nothing came");
+    // Its cell crashes with the answer piped, but not returned.
+    let mut s = ask(port, &format!("POST /pipe?port={to}&path=quiet&crash=1 HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
+    head(&mut s);
+    assert!(!body(&mut s).1 && at(&seen.open, 0));
+    // The server takes only some of the body before it answers.
+    let mut s = ask(port, &format!("POST /pipe?port={to}&path=early HTTP/1.1\r\nhost: a\r\ncontent-length: 100000000\r\n\r\n"));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+    for _ in 0..100 {
+        if s.write_all(&[1; 100_000]).is_err() {
+            break;
+        }
+    }
+    assert!(head(&mut s).starts_with("HTTP/1.1 403"));
+    assert_eq!(body(&mut s), (b"> no".to_vec(), true));
+    drop(s);
+    assert!(at(&seen.open, 0));
+}
+
+#[test]
+fn a_pipe_goes_on_without_its_cell() {
+    each(pipes_go_on);
+}
+
+/// Called wrongly it says so, and what can't get the rest breaks off.
+#[test]
+fn a_pipe_that_cant_be_breaks_off() {
+    let (port, _keep) = node_of(interp(), &sync_guest(), 16, FETCH, |c, _| c);
+    let (to, seen) = server();
+    let mut s = ask(port, &format!("POST /mispipe?port={to}&path=quiet HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
+    let h = head(&mut s);
+    assert!(h.contains("\r\nx: [-1, -1, 0, -1, -1]\r\n"), "{h}");
+    assert!(!body(&mut s).1);
+    assert!(at(&seen.open, 0));
+    // Where there are no streams, there's nothing to pipe.
+    let (port, _keep) = node_of(interp(), &sync_guest(), 16, &format!("{FETCH}[http.plain]\nmodule = \"s\"\nroutes = [\"/pipe\"]\n{FETCH}"), |c, _| c);
+    let to = format!("/pipe?port={to}&path=back");
+    assert_eq!(http(port, "POST", &to, "x"), (400, "gone".into()));
+    let (code, b) = http(port, "GET", &to, "");
+    assert!(code == 500 && b.contains("stream_mb"), "{code} {b}");
+    assert!(at(&seen.open, 0));
 }
 
 /// However a request ends, its fetches do too, and their places are free.
@@ -324,8 +423,10 @@ fn a_fetch_ends_with_the_cells_process() {
     let (to, seen) = server();
     let mut s = ask(port, &format!("POST /relay?port={to}&path=quiet HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
     assert!(head(&mut s).starts_with("HTTP/1.1 200") && at(&seen.open, 1));
+    let mut p = ask(port, &format!("POST /pipe?port={to}&path=quiet HTTP/1.1\r\nhost: a\r\ncontent-length: 0\r\n\r\n"));
+    assert!(head(&mut p).starts_with("HTTP/1.1 200") && at(&seen.open, 2));
     kill.store(true, Relaxed);
-    assert!(!body(&mut s).1);
+    assert!(!body(&mut s).1 && !body(&mut p).1);
     assert!(at(&seen.open, 0));
 }
 
@@ -369,7 +470,7 @@ fn relay_compiled() {
     for (wasm, more) in [(sync_guest(), ""), (guest_async(), "max_concurrent = 1000\n")] {
         let (eng, _dir) = compiled(&wasm);
         let (port, _keep) = node_of(eng, &wasm, 1100, &format!("{FETCH}{more}[modules.s]\nengine = \"compiled\"\n"), |c, _| c);
-        for f in [carries, breaks, early, ends, slow] {
+        for f in [carries, pipes_carry, breaks, pipes_break, pipes_go_on, early, ends, slow] {
             f(port, !more.is_empty());
         }
         if !more.is_empty() {
@@ -385,11 +486,11 @@ fn relay_compiled() {
 #[test]
 #[ignore]
 fn a_gigabyte_each_way() {
-    each(|port, _| {
+    each(|port, _| for how in ["relay", "pipe"] {
         let (to, _) = server();
         let n = 1usize << 30;
         let (was, t) = (rss_kb(), Instant::now());
-        let mut s = ask(port, &format!("POST /relay?port={to}&path=more&length={n} HTTP/1.1\r\nhost: a\r\ncontent-length: {n}\r\n\r\n"));
+        let mut s = ask(port, &format!("POST /{how}?port={to}&path=more&length={n} HTTP/1.1\r\nhost: a\r\ncontent-length: {n}\r\n\r\n"));
         let mut w = s.try_clone().unwrap();
         let sender = std::thread::spawn(move || (0..n >> 20).for_each(|_| w.write_all(&[7; 1 << 20]).unwrap()));
         head(&mut s);
@@ -407,8 +508,8 @@ fn a_gigabyte_each_way() {
             }
         }
         sender.join().unwrap();
-        println!("1 GB each way in {:?}: {} MB before, {} MB at most", t.elapsed(), was >> 10, most >> 10);
-        assert_eq!(got, n);
+        println!("{how}: 1 GB each way in {:?}: {} MB before, {} MB at most", t.elapsed(), was >> 10, most >> 10);
+        assert_eq!(got, n + if how == "pipe" { 2 } else { 0 });
         assert!(most - was < 64 << 10, "it grew by {} KB", most - was);
     });
 }

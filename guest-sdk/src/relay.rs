@@ -45,6 +45,22 @@ pub async fn worker(req: &Request<'_>, what: &str) -> Option<Response> {
             }
             a.done()
         }
+        "pipe" => {
+            let up = Fetch::new("PUT", &to(req)).streamed(req.query("length").map(|n| n.parse().unwrap())).open_async().await;
+            if req.query("first").is_some() {
+                start_and_drop(stream::read()).await;
+            }
+            if up.pipe_body().await.is_err() {
+                return Some(Response::text(400, "gone"));
+            }
+            let head = match up.answer().await {
+                Ok(a) => a,
+                Err(e) => return Some(Response::json(599, &json!({ "kind": format!("{:?}", e.kind), "sent": e.sent, "error": e.message }))),
+            };
+            let a = up.pipe_answer(Response { status: head.status, headers: vec![], body: if req.query("plain").is_some() { vec![] } else { b"> ".to_vec() } }).await;
+            assert!(req.query("crash").is_none(), "after it's piped");
+            a
+        }
         "leave" => {
             let _up = get(req).await;
             let up = get(req).await;

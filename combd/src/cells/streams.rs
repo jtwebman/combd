@@ -161,7 +161,13 @@ impl<E: Engine> World<'_, '_, E> {
                 s.whole = true;
                 self.c.on_down(Down::Fetched { token, head: b"{\"status\":200,\"headers\":[],\"url\":\"\"}\n".to_vec() });
             }
-            _ => {}
+            // It won't be whole, so there's nothing to answer.
+            Got::End(End::Cut) => {
+                s.over = true;
+                self.c.on_down(Down::Fetched { token, head: br#"{"error":"cut off","kind":"failed","sent":true}"#.to_vec() });
+                self.c.on_down(Down::BodyEnd { token, end: End::Cut });
+            }
+            Got::Wait => {}
         }
     }
 
@@ -195,7 +201,7 @@ fn run<E: Engine>(w: &mut World<E>, r: &mut Rng, ops: u64) {
         let one = if live.is_empty() { None } else { Some(live[r.below(live.len() as u64) as usize]) };
         match (r.below(26), one) {
             (0..=2, _) if live.len() < 12 => {
-                let path = if crashes && r.chance(0.1) { "/x" } else { ["/echo", "/again", "/relay"][r.below(3) as usize] };
+                let path = if crashes && r.chance(0.1) { "/x" } else { ["/echo", "/again", "/relay", "/pipe?plain=1", "/pipe?plain=1&first=1"][r.below(5) as usize] };
                 w.crashed |= path == "/x";
                 let most = [10, 5000, 1 << 20][r.below(3) as usize];
                 let len = r.below(most) as usize;

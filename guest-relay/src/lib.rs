@@ -42,6 +42,45 @@ fn handle(req: Request) -> Response {
             }
             a.done()
         }
+        // The same, and none of it comes here.
+        "/pipe" if req.method == "GET" => {
+            let up = get(&req);
+            up.answer().unwrap();
+            up.pipe_answer(Response::text(200, ""))
+        }
+        "/pipe" => {
+            let up = Fetch::new("PUT", &to(&req)).streamed(req.query("length").map(|n| n.parse().unwrap())).open();
+            if req.query("first").is_some() {
+                let b = stream::read().unwrap().unwrap();
+                up.write(&b).unwrap();
+            }
+            if up.pipe_body().is_err() {
+                return Response::text(400, "gone");
+            }
+            assert_eq!(stream::read(), Err(stream::Gone), "it isn't the cell's any more");
+            let head = match up.answer() {
+                Ok(a) => a,
+                Err(e) => return failed(e),
+            };
+            let a = up.pipe_answer(Response { status: head.status, headers: vec![], body: b"> ".to_vec() });
+            assert!(req.query("crash").is_none(), "after it's piped");
+            a
+        }
+        // What can't be piped breaks off.
+        "/mispipe" => {
+            let msg = |m: &str, more: &str| format!("{{\"method\":\"{m}\",\"url\":{:?}{more}}}\n", to(&req));
+            let open = |m: String| unsafe { fetch_open(m.as_ptr(), m.len() as u32) };
+            let (a, b) = (open(msg("GET", "")), open(msg("PUT", ",\"stream\":true")));
+            let mut all = vec![];
+            unsafe {
+                all.push(pipe_answer(a)); // the client's answer hasn't begun
+                all.push(pipe_body(99999)); // no such fetch
+                all.push(pipe_body(b)); // yes
+                all.push(pipe_body(b)); // it is already
+                all.push(fetch_write(b, "x".as_ptr(), 1));
+            }
+            stream::start(Response::text(200, "").header("x", &format!("{all:?}"))).done()
+        }
         "/leave" => {
             let _up = get(&req);
             let up = get(&req);
@@ -100,4 +139,6 @@ extern "C" {
     fn fetch_answer(h: u64) -> i32;
     fn fetch_read(h: u64, cap: u32) -> i32;
     fn fetch_close(h: u64) -> i32;
+    fn pipe_body(h: u64) -> i32;
+    fn pipe_answer(h: u64) -> i32;
 }

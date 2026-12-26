@@ -818,8 +818,9 @@ pub mod stream {
 /// ([`Fetch::open_async`](crate::fetch::Fetch::open_async)).
 pub mod fetch {
     use super::{core, current, host, sleep, spend, Ticket};
-    use crate::fetch::{refused, unpack, Answer, Error, Kind, MAX_ASK};
+    use crate::fetch::{refused, unpack, unpiped, Answer, Error, Kind, MAX_ASK};
     use crate::stream::Gone;
+    use crate::Response;
     use std::cell::Cell;
     use std::task::{Context, Poll, Waker};
 
@@ -933,6 +934,47 @@ pub mod fetch {
                 Some(1) => Ok(None),
                 _ => Err(Gone),
             }
+        }
+
+        /// The rest of the client's body goes to the server as it comes, in
+        /// place of [`write`](Open::write), and so does its end: the cell
+        /// holds none of it. `answer` is next. (For a process with
+        /// `stream_mb`.) `Gone`: the client is, or the server takes no more.
+        pub async fn pipe_body(&self) -> Result<(), Gone> {
+            // A read that was dropped has the next bytes: they go first.
+            if core(|c| c.reqs.get(&self.req).is_some_and(|r| r.stream.read.is_some())) {
+                if let Some(b) = super::stream::read().await? {
+                    self.write(&b).await?;
+                }
+            }
+            self.written().await?;
+            // (One with a hole is refused by `answer`.)
+            if !self.hole.get() {
+                host::pipe_body(self.req, self.h);
+            }
+            Ok(())
+        }
+
+        /// Answer the client with `head`'s status and headers, and the rest
+        /// of this answer's body as it comes. Return it from the handler: it
+        /// goes on when that's done, which holds none of it. If it breaks off
+        /// here, it does there. (For a process with `stream_mb`.)
+        pub async fn pipe_answer(self, head: Response) -> Response {
+            let mut a = super::stream::start(head).await;
+            // As above.
+            let first = if self.read.get().is_some() { self.read().await } else { Ok(None) };
+            let went = match first {
+                Ok(b) => a.write(&b.unwrap_or_default()).await,
+                Err(Gone) => Err(Gone),
+            };
+            // (An answer that isn't `done` breaks off.)
+            if went.is_ok() {
+                // It's written, and nothing waits: a pipe wants that.
+                let _ = a.write(&[]).await;
+                host::pipe_answer(self.req, self.h);
+                let _ = a.done();
+            }
+            unpiped()
         }
 
         /// `slot` waits for `ticket`. False: the host doesn't know the
@@ -1079,6 +1121,8 @@ mod host {
         fn fetch_answer_async(req: u64, h: u64) -> u64;
         fn fetch_read_async(req: u64, h: u64, cap: u32) -> u64;
         fn fetch_close_async(req: u64, h: u64) -> u32;
+        fn pipe_body_async(req: u64, h: u64) -> u32;
+        fn pipe_answer_async(req: u64, h: u64) -> u32;
         #[link_name = "ev_read"]
         fn ev_read_(ptr: *mut u8, cap: u32) -> u32;
     }
@@ -1150,6 +1194,12 @@ mod host {
     }
     pub fn fetch_close(req: u64, h: u64) {
         unsafe { fetch_close_async(req, h) };
+    }
+    pub fn pipe_body(req: u64, h: u64) {
+        unsafe { pipe_body_async(req, h) };
+    }
+    pub fn pipe_answer(req: u64, h: u64) {
+        unsafe { pipe_answer_async(req, h) };
     }
     /// The data that came with this event, `len` bytes.
     pub fn ev_read(len: u32) -> Vec<u8> {
@@ -1232,6 +1282,12 @@ mod host {
         none()
     }
     pub fn fetch_close(_: u64, _: u64) {
+        none()
+    }
+    pub fn pipe_body(_: u64, _: u64) {
+        none()
+    }
+    pub fn pipe_answer(_: u64, _: u64) {
         none()
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
@@ -1344,6 +1400,12 @@ mod host {
     }
     pub fn fetch_close(req: u64, h: u64) {
         note(req, format!("close {h}"));
+    }
+    pub fn pipe_body(req: u64, h: u64) {
+        note(req, format!("body to {h}"));
+    }
+    pub fn pipe_answer(req: u64, h: u64) {
+        note(req, format!("answer from {h}"));
     }
     pub fn ev_read(_: u32) -> Vec<u8> {
         FAKE.with(|f| f.borrow().data.clone())
@@ -1757,6 +1819,44 @@ mod tests {
         done(9, "{\"error\":\"no\",\"kind\":\"timeout\",\"sent\":true}");
         done(10, "\x02");
         assert!(said().contains(&"3 respond 200 Err(Gone) Err(Gone) Timeout Err(Gone)".to_string()));
+        assert_eq!(held(), (0, 0, 0));
+    }
+
+    /// Bodies are piped after what was read, or was being read, and never
+    /// after what's missing.
+    #[test]
+    fn a_pipe_loses_nothing_that_was_dropped() {
+        use crate::fetch::Fetch;
+        on_request(1, async {
+            let up = Fetch::post("https://a.com/").streamed(None).open_async().await;
+            poll_once(stream::read()).await;
+            up.pipe_body().await.unwrap();
+            let a = up.answer().await.unwrap();
+            poll_once(up.read()).await;
+            up.pipe_answer(crate::Response::text(a.status, "")).await.status.to_string()
+        });
+        assert_eq!(said()[1..], ["1 read"]);
+        done(1, "\0abc");
+        assert_eq!(said(), ["1 put 7 abc"]);
+        done(2, "\0");
+        assert_eq!(said(), ["1 body to 7", "1 end 7", "1 answer 7"]);
+        done(3, "{\"status\":201,\"headers\":[],\"url\":\"\"}\n");
+        let begun = said();
+        assert!(begun[0] == "1 get 7" && begun[1].starts_with("1 start 201"), "{begun:?}");
+        done(4, "\0def");
+        assert_eq!(said(), ["1 write def"]);
+        done(5, "\0");
+        assert_eq!(said(), ["1 answer from 7", "1 close 7", "1 respond 500"]);
+        assert_eq!(held(), (0, 0, 0));
+        // The answer broke off while it was read: so does the client's.
+        on_request(2, async {
+            let up = Fetch::get("https://a.com/").open_async().await;
+            poll_once(up.read()).await;
+            up.pipe_answer(crate::Response::text(200, "")).await.status.to_string()
+        });
+        said();
+        done(6, "\x02");
+        assert_eq!(said(), ["2 close 7", "2 cut", "2 respond 500"]);
         assert_eq!(held(), (0, 0, 0));
     }
 

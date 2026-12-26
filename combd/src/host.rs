@@ -163,6 +163,10 @@ pub enum FetchOp {
     /// The next of its answer's body, at most this many bytes.
     Read(usize),
     Close,
+    /// The rest of the client's body is its request's body; the rest of its
+    /// answer is the client's answer. Without the cell, to the end.
+    PipeBody,
+    PipeAnswer,
 }
 
 /// The id of a new streaming fetch. A cell has it without its top bit.
@@ -510,8 +514,11 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // ptr, len)`: more of the request's body, and `fetch_end(h)`: all of
         // it; `fetch_answer(h)`: the answer's head, for `pg_read`;
         // `fetch_read(h, cap)`: as `body_read`; `fetch_close(h)`: done with.
+        // `pipe_body(h)`: the rest of the client's body goes there, and its
+        // end; `pipe_answer(h)`: the rest of its answer goes to the client
+        // (after `answer_start`), and goes on when the cell is done.
         // -1: it's over, or there's no such fetch.
-        ("combd", name @ ("fetch_open" | "fetch_write" | "fetch_end" | "fetch_answer" | "fetch_read" | "fetch_close")) => {
+        ("combd", name @ ("fetch_open" | "fetch_write" | "fetch_end" | "fetch_answer" | "fetch_read" | "fetch_close" | "pipe_body" | "pipe_answer")) => {
             if !st.can_park {
                 return Err(format!("{name}: this engine can't wait on the host yet"));
             }
@@ -532,6 +539,8 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                     "fetch_end" => FetchOp::End,
                     "fetch_answer" => FetchOp::Answer,
                     "fetch_read" => FetchOp::Read(arg(1)? as u32 as usize),
+                    "pipe_body" => FetchOp::PipeBody,
+                    "pipe_answer" => FetchOp::PipeAnswer,
                     _ => FetchOp::Close,
                 }),
             });
@@ -563,7 +572,9 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
         // `fetch_close_async(req, h)` don't wait. `fetch_write_async(req, h,
         // ptr, len)` and `fetch_read_async(req, h, cap)` are as the body's,
         // and `fetch_answer_async(req, h)`'s data is as `fetch_async`'s.
-        ("combd", name @ ("body_read_async" | "answer_start_async" | "answer_write_async" | "answer_cut_async" | "respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async" | "fetch_open_async" | "fetch_write_async" | "fetch_end_async" | "fetch_answer_async" | "fetch_read_async" | "fetch_close_async")) => {
+        // `pipe_body_async(req, h)` and `pipe_answer_async(req, h)` don't
+        // wait: what can't be piped breaks off.
+        ("combd", name @ ("body_read_async" | "answer_start_async" | "answer_write_async" | "answer_cut_async" | "respond" | "pg_open_async" | "pg_query_async" | "pg_close_async" | "timer_async" | "call_async" | "send_async" | "fetch_async" | "cancel_async" | "fetch_open_async" | "fetch_write_async" | "fetch_end_async" | "fetch_answer_async" | "fetch_read_async" | "fetch_close_async" | "pipe_body_async" | "pipe_answer_async")) => {
             let req = arg(0)?;
             if !st.ev_reqs.contains(&req) {
                 0
@@ -633,8 +644,14 @@ fn run(imp: &Import, args: &[u64], mem: &mut dyn Mem, st: &mut HostState) -> Res
                         };
                         ticket(AsyncOp::Stream(arg(1)? | crate::line::FETCH, op), st)
                     }
-                    "fetch_end_async" | "fetch_close_async" => {
-                        st.ev_out.push(EvAction::Stream(req, arg(1)? | crate::line::FETCH, if name == "fetch_end_async" { FetchOp::End } else { FetchOp::Close }));
+                    "fetch_end_async" | "fetch_close_async" | "pipe_body_async" | "pipe_answer_async" => {
+                        let op = match name {
+                            "fetch_end_async" => FetchOp::End,
+                            "pipe_body_async" => FetchOp::PipeBody,
+                            "pipe_answer_async" => FetchOp::PipeAnswer,
+                            _ => FetchOp::Close,
+                        };
+                        st.ev_out.push(EvAction::Stream(req, arg(1)? | crate::line::FETCH, op));
                         1
                     }
                     "pg_close_async" => {

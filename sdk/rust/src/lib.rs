@@ -245,6 +245,8 @@ mod host {
         pub fn fetch_answer(h: u64) -> i32;
         pub fn fetch_read(h: u64, cap: u32) -> i32;
         pub fn fetch_close(h: u64) -> i32;
+        pub fn pipe_body(h: u64) -> i32;
+        pub fn pipe_answer(h: u64) -> i32;
         pub fn send(ptr: *const u8, len: u32) -> u32;
         pub fn send_durable(ptr: *const u8, len: u32) -> i64;
         pub fn unsend(id: u64) -> u32;

@@ -500,6 +500,12 @@ struct Flow<E: Engine> {
     /// Who waits for these bytes to go, and how many of them have.
     write: Option<(FlowTo<E>, Vec<u8>, usize)>,
     fetch: Option<Fetching<E>>,
+    /// Joined to another stream (`flow_pipe`): where the rest of what's read
+    /// here goes, and where what's written here comes from.
+    to: Option<u64>,
+    from: Option<u64>,
+    /// Its cell is done, and what's piped to its answer goes on.
+    done: bool,
 }
 
 /// What only a fetch has.
@@ -520,7 +526,7 @@ impl<E: Engine> Flow<E> {
     /// `by`: a fetch's (`Fetching::by`).
     fn new(by: Option<Option<u64>>) -> Flow<E> {
         let fetch = by.map(|by| Fetching { by, head: None, asks: None, ended: false, shut: false });
-        Flow { rx: Default::default(), tx: Default::default(), started: fetch.is_some(), gone: false, cut: false, read: None, write: None, fetch }
+        Flow { rx: Default::default(), tx: Default::default(), started: fetch.is_some(), gone: false, cut: false, read: None, write: None, fetch, to: None, from: None, done: false }
     }
 
     /// A cell waits on it.
@@ -1075,10 +1081,23 @@ impl<E: Engine> CellLoop<'_, E> {
     fn answer(&mut self, origin: Origin, reply: Reply) -> std::io::Result<()> {
         match origin {
             Origin::Token(token) => {
+                // What's piped to it goes on without its cell.
+                if let Some(f) = self.flows.get_mut(&token).filter(|f| f.started && !f.cut && !f.gone && f.from.is_some()) {
+                    f.done = true;
+                    if let Some((to, _)) = f.read.take() {
+                        self.flow_tell(to, Went::Gone);
+                    }
+                    self.flow_go(token);
+                    return Ok(());
+                }
                 self.cancelled.remove(&token);
                 let Some(f) = self.flows.remove(&token) else { return self.up(Up::Answer { token, reply }) };
-                // An event cell may answer with some of it still to go.
-                let end = if f.cut || f.write.is_some() { stream::End::Cut } else { stream::End::Whole };
+                for h in f.from.into_iter().chain(f.to) {
+                    self.fetch_close(h);
+                }
+                // An event cell may answer with some of it still to go. (And
+                // one that was piped here, and isn't done, never will be.)
+                let end = if f.cut || f.write.is_some() || f.from.is_some() { stream::End::Cut } else { stream::End::Whole };
                 for to in f.read.map(|r| r.0).into_iter().chain(f.write.map(|w| w.0)) {
                     self.flow_tell(to, Went::Gone);
                 }
@@ -1677,6 +1696,10 @@ impl<E: Engine> CellLoop<'_, E> {
                 self.fetch_do(by, proc, h, op);
                 return self.db_resume(w, h ^ FETCH, vec![]);
             }
+            FetchOp::PipeBody | FetchOp::PipeAnswer => {
+                let ok = by.is_some_and(|k| self.fetch_pipe(k, own.then_some(h), op == FetchOp::PipeBody));
+                return self.db_resume(w, if ok { 0 } else { GONE }, vec![]);
+            }
             FetchOp::End | FetchOp::Close => {
                 if let (Some(pg), FetchOp::Close) = (self.pg_mut(&mut w), &op) {
                     pg.retain(|&x| x != h);
@@ -1708,6 +1731,12 @@ impl<E: Engine> CellLoop<'_, E> {
             FetchOp::Write(b) => Want::Write(b),
             FetchOp::Answer => Want::Head,
             FetchOp::Read(cap) => Want::Read(cap),
+            FetchOp::PipeBody | FetchOp::PipeAnswer => {
+                if let Some(k) = by {
+                    self.fetch_pipe(k, own.then_some(h), op == FetchOp::PipeBody);
+                }
+                return;
+            }
             op => {
                 match op {
                     FetchOp::Open(_) if q.handles.len() < MAX_FETCHES => q.handles.push(h),
@@ -1728,11 +1757,17 @@ impl<E: Engine> CellLoop<'_, E> {
     fn fetch_do(&mut self, by: Option<u64>, proc: usize, h: u64, op: FetchOp) {
         match op {
             FetchOp::Open(msg) => {
-                self.flows.insert(h, Flow::new(Some(by)));
+                // (Its client may have left already.)
+                let gone = by.is_some_and(|t| self.cancelled.contains(&t));
+                self.flows.insert(h, Flow { gone, ..Flow::new(Some(by)) });
+                if gone {
+                    return;
+                }
                 let _ = self.up(Up::FetchOpen { token: h, by, proc, msg });
             }
             FetchOp::End => {
-                if let Some(x) = self.flows.get_mut(&h).and_then(|f| f.fetch.as_mut()) {
+                // (What's piped to it has an end of its own.)
+                if let Some(x) = self.flows.get_mut(&h).filter(|f| f.from.is_none()).and_then(|f| f.fetch.as_mut()) {
                     x.ended = true;
                 }
                 self.flow_go(h);
@@ -1741,8 +1776,81 @@ impl<E: Engine> CellLoop<'_, E> {
         }
     }
 
-    /// A fetch is done with, wherever it is: the node stops it.
+    /// A fetch and its request's client are joined, one way: the rest of what
+    /// the one sends is the rest of what the other gets, and so is its end.
+    /// False: they can't be, and what was to get the rest breaks off.
+    fn fetch_pipe(&mut self, client: u64, h: Option<u64>, body: bool) -> bool {
+        let (src, dst) = if body { (Some(client), h) } else { (h, Some(client)) };
+        let from = src.filter(|k| self.flows.get(k).is_some_and(|f| !f.gone && f.to.is_none() && f.read.is_none()));
+        let Some((dst, f)) = dst.and_then(|k| Some((k, self.flows.get_mut(&k)?))) else { return false };
+        let ready = f.started && !f.gone && !f.cut && f.from.is_none() && f.write.is_none() && !f.fetch.as_ref().is_some_and(|x| x.ended);
+        let Some(src) = from.filter(|_| ready) else {
+            f.cut = true;
+            if let Some(x) = &mut f.fetch {
+                x.ended = true;
+            }
+            self.flow_go(dst);
+            return false;
+        };
+        f.from = Some(src);
+        self.flows.get_mut(&src).unwrap().to = Some(dst);
+        self.pump(src);
+        true
+    }
+
+    /// What has come for `src` goes on to the stream it's piped to, as far as
+    /// there's room there.
+    fn pump(&mut self, src: u64) {
+        loop {
+            let Some(dst) = self.flows.get(&src).and_then(|f| f.to) else { return };
+            let [Some(f), Some(t)] = self.flows.get_disjoint_mut([&src, &dst]) else { return };
+            if t.gone || t.cut || t.fetch.as_ref().is_some_and(|x| x.shut || x.ended) {
+                return; // it takes no more
+            }
+            let end = match f.rx.read(t.tx.room()) {
+                _ if f.gone => stream::End::Cut,
+                stream::Got::Bytes(b, _) if b.is_empty() => return,
+                stream::Got::Bytes(bytes, n) => {
+                    t.tx.take(bytes.len());
+                    if n > 0 {
+                        self.ups.push_back(Up::BodyMore { token: src, n });
+                    }
+                    self.ups.push_back(Up::AnswerBytes { token: dst, bytes });
+                    continue;
+                }
+                stream::Got::Wait => return,
+                stream::Got::End(e) => e,
+            };
+            t.cut = end == stream::End::Cut;
+            if let Some(x) = &mut t.fetch {
+                x.ended = true;
+                return self.flow_go(dst);
+            }
+            // The answer is over once its cell is, too.
+            if t.done {
+                self.pipe_over(dst, end);
+            }
+            return;
+        }
+    }
+
+    /// An answer that went on without its cell is over.
+    fn pipe_over(&mut self, client: u64, end: stream::End) {
+        self.cancelled.remove(&client);
+        let Some(f) = self.flows.remove(&client) else { return };
+        let _ = self.up(Up::AnswerEnd { token: client, end });
+        for h in f.from.into_iter().chain(f.to) {
+            self.fetch_close(h);
+        }
+    }
+
+    /// A fetch is done with, wherever it is: the node stops it. But not while
+    /// its answer goes to the client by itself.
     fn fetch_close(&mut self, h: u64) {
+        let client = self.flows.get(&h).and_then(|f| f.to).and_then(|k| self.flows.get(&k));
+        if client.is_some_and(|c| c.started && !c.cut && !c.gone) {
+            return;
+        }
         let Some(mut f) = self.flows.remove(&h) else { return };
         // (Its client left: it's stopped already.)
         if !f.gone {
@@ -1770,7 +1878,7 @@ impl<E: Engine> CellLoop<'_, E> {
     fn flow_want(&mut self, token: Option<u64>, to: FlowTo<E>, want: Want) {
         let flow = token.and_then(|k| Some((k, self.flows.get_mut(&k)?)));
         let k = match (flow, want) {
-            (Some((k, f)), Want::Read(cap)) if cap > 0 && f.read.is_none() => {
+            (Some((k, f)), Want::Read(cap)) if cap > 0 && f.read.is_none() && f.to.is_none() => {
                 f.read = Some((to, cap));
                 k
             }
@@ -1779,7 +1887,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 k
             }
             (_, Want::Head) => return self.flow_tell(to, Went::Head(NO_FETCH.into())),
-            (Some((k, f)), Want::Write(b)) if f.started && !f.cut && f.write.is_none() && !f.fetch.as_ref().is_some_and(|x| x.ended) => {
+            (Some((k, f)), Want::Write(b)) if f.started && !f.cut && f.write.is_none() && f.from.is_none() && !f.fetch.as_ref().is_some_and(|x| x.ended) => {
                 f.write = Some((to, b, 0));
                 k
             }
@@ -1794,6 +1902,10 @@ impl<E: Engine> CellLoop<'_, E> {
     /// now is done.
     fn flow_go(&mut self, token: u64) {
         let Some(f) = self.flows.get_mut(&token) else { return };
+        // Nobody else would end it.
+        if f.done && (f.cut || f.gone) {
+            return self.pipe_over(token, stream::End::Cut);
+        }
         let (mut ups, mut told) = (vec![], vec![]);
         if let Some((to, cap)) = f.read.take() {
             match f.rx.read(cap) {
@@ -1834,7 +1946,11 @@ impl<E: Engine> CellLoop<'_, E> {
                 told.push((to, Went::Head(head.clone())));
             }
         }
+        let piped = [f.to.map(|_| token), f.from];
         self.ups.extend(ups);
+        for src in piped.into_iter().flatten() {
+            self.pump(src);
+        }
         for (to, went) in told {
             self.flow_tell(to, went);
         }
@@ -1870,6 +1986,7 @@ impl<E: Engine> CellLoop<'_, E> {
     fn flow_cut(&mut self, token: u64) {
         if let Some(f) = self.flows.get_mut(&token) {
             f.cut = true;
+            self.flow_go(token);
         }
     }
 

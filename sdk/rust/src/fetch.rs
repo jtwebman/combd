@@ -33,9 +33,12 @@
 //! let head = up.answer()?;
 //! while let Ok(Some(bytes)) = up.read() { /* ... */ }
 //! ```
+//!
+//! What only passes through needn't: [`Open::pipe_body`] sends the client's
+//! body on, and [`Open::pipe_answer`] the answer.
 
 use crate::stream::Gone;
-use crate::Value;
+use crate::{Response, Value};
 
 /// A request, put together, then sent with `send` or `wait`.
 #[derive(Clone, Debug)]
@@ -220,6 +223,29 @@ impl Open {
             None => Err(Gone),
         }
     }
+
+    /// The rest of the client's body goes to the server as it comes, in place
+    /// of [`write`](Open::write), and so does its end: the cell holds none of
+    /// it. `answer` is next. `Gone`: the client is, or the server takes no
+    /// more, or the process has no `stream_mb`.
+    pub fn pipe_body(&self) -> Result<(), Gone> {
+        if host::pipe_body(self.h) { Ok(()) } else { Err(Gone) }
+    }
+
+    /// Answer the client with `head`'s status and headers, and the rest of
+    /// this answer's body as it comes. Return it from the handler: it goes on
+    /// when the cell is done, which holds none of it. If it breaks off here,
+    /// it does there. (For a process with `stream_mb`.)
+    pub fn pipe_answer(self, head: Response) -> Response {
+        let _ = crate::stream::start(head);
+        host::pipe_answer(self.h);
+        unpiped()
+    }
+}
+
+/// What a client gets only if its answer never began, so nothing was piped.
+pub(crate) fn unpiped() -> Response {
+    Response::text(500, "an answer is piped only in a process with stream_mb\n")
 }
 
 impl Drop for Open {
@@ -264,6 +290,13 @@ mod host {
     pub fn close(h: u64) {
         unsafe { fetch_close(h) };
     }
+    pub fn pipe_body(h: u64) -> bool {
+        unsafe { crate::host::pipe_body(h) >= 0 }
+    }
+    // (If it can't be, the client's answer breaks off, so nobody need ask.)
+    pub fn pipe_answer(h: u64) {
+        unsafe { crate::host::pipe_answer(h) };
+    }
 }
 
 /// Off the host (an app's own tests): it's refused.
@@ -283,6 +316,10 @@ mod host {
         None
     }
     pub fn close(_: u64) {}
+    pub fn pipe_body(_: u64) -> bool {
+        false
+    }
+    pub fn pipe_answer(_: u64) {}
 }
 
 /// What the other end said, whatever its status.
