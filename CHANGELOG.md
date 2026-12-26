@@ -53,8 +53,8 @@
   other types without end.
 - What an app prints (stdout and stderr) goes to combd's log as it runs, a
   line at a time, marked with its app and process. 256 KB a second for each
-  app on a node, and the log says how many lines were dropped. Before, it
-  showed only beside a crash.
+  app on a node, and the log says how many lines were dropped. Time the log
+  takes to write them isn't the app's. Before, they showed only beside a crash.
 - `combd new` makes apps for `wasm32-wasip1`, where Rust's clocks and
   `println!` work, and crates that use them. `combd build` builds for the
   target an app's `Cargo.toml` names (`[package.metadata.combd] target`).

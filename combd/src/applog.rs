@@ -82,10 +82,11 @@ impl Log {
         Arc::new(Log { share: share.clone(), mark: format!("app       {app}/{proc}: ") })
     }
 
-    fn line(&self, text: &[u8]) {
+    /// How long the log took to take it.
+    fn line(&self, text: &[u8]) -> Duration {
         if !self.share.st.lock().unwrap().may(Instant::now()) {
             DROPPED.store(true, Relaxed);
-            return;
+            return Duration::ZERO;
         }
         let mut l = self.mark.clone();
         clean(text, &mut l);
@@ -94,20 +95,24 @@ impl Log {
         // One write, so another thread's line can't land in it.
         // (Not in combd's own tests, whose output it would bury: tests/child.rs
         // reads a real node's.)
+        let t = Instant::now();
         if !cfg!(test) {
             let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), l.as_bytes());
         }
+        t.elapsed()
     }
 }
 
-/// A cell printed `bytes`; `held` keeps what isn't a whole line yet.
-pub fn print(log: &Log, held: &mut Vec<u8>, mut bytes: &[u8]) {
+/// A cell printed `bytes`; `held` keeps what isn't a whole line yet. How long
+/// it waited for the log to take them, which isn't the cell's doing.
+pub fn print(log: &Log, held: &mut Vec<u8>, mut bytes: &[u8]) -> Duration {
+    let mut waited = Duration::ZERO;
     while !bytes.is_empty() {
         let end = bytes.iter().position(|&b| b == b'\n');
         let n = end.unwrap_or(bytes.len()).min(MAX_LINE - held.len());
         held.extend_from_slice(&bytes[..n]);
         if end == Some(n) {
-            log.line(held);
+            waited += log.line(held);
             held.clear();
             bytes = &bytes[n + 1..];
         } else {
@@ -118,11 +123,12 @@ pub fn print(log: &Log, held: &mut Vec<u8>, mut bytes: &[u8]) {
                     Err(e) if e.error_len().is_none() => e.valid_up_to(),
                     _ => MAX_LINE,
                 };
-                log.line(&held[..cut]);
+                waited += log.line(&held[..cut]);
                 held.drain(..cut);
             }
         }
     }
+    waited
 }
 
 /// The cell is done for now: what it left without a newline is a line too.
