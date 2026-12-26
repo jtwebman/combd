@@ -200,6 +200,7 @@ dependencies = [
  "combd-guest",
  "combd-load",
  "combd-mem",
+ "combd-sdk",
  "combd-wall",
  "corosensei",
  "futures-util",
@@ -262,6 +263,13 @@ name = "combd-mem"
 version = "0.0.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "combd-sdk"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

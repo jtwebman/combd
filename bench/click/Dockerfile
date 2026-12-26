@@ -12,6 +12,7 @@ RUN rustup target add wasm32-unknown-unknown
 ENV CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10
 WORKDIR /combd
 COPY guest guest
+COPY sdk sdk
 COPY combd combd
 RUN cd guest && cargo build --locked --release --target wasm32-unknown-unknown
 RUN cd combd && cargo build --locked --release --no-default-features --features aot-lite

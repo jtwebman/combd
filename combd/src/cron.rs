@@ -217,7 +217,7 @@ fn field(what: &str, text: &str, min: u32, max: u32, names: &[&str], base: u32) 
 
 /// A day since the epoch as (year, month, day). Howard Hinnant's
 /// `civil_from_days`.
-fn civil(day: i64) -> (i64, i64, i64) {
+pub fn civil(day: i64) -> (i64, i64, i64) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

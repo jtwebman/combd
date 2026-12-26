@@ -51,12 +51,13 @@
 //!
 //! Every connection has a statement timeout (a lock wait counts). The answer
 //! to a statement is the same JSON as the object's own SQLite:
-//! `{"rows": [[...]], "changes": n}` or `{"error": "...", "code": "SQLSTATE"}`.
+//! `{"rows": [[...]], "changes": n}` or `{"error": "...", "code": "SQLSTATE"}`,
+//! or Postgres's own bytes, if that's how it was asked (`pgstmt.rs`).
 
+use crate::pgstmt::{self, run, Stmts};
 use crate::pool;
 use crate::work::Work;
 use postgres::error::SqlState;
-use postgres::types::{ToSql, Type};
 use tokio_postgres::{Config, NoTls};
 use serde_json::{json, Value as Json};
 use crate::fleet::Frame;
@@ -73,9 +74,6 @@ use std::time::{Duration, Instant};
 /// own prepared statements stay: they're its cache (`Stmts`).
 const RESET: &str = "ROLLBACK; CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES; \
     DO $$DECLARE r record; BEGIN FOR r IN SELECT name FROM pg_prepared_statements WHERE from_sql LOOP EXECUTE format('DEALLOCATE %I', r.name); END LOOP; END$$";
-
-/// The biggest answer a cell can get back (as its SQLite's).
-const MAX_ANSWER: usize = crate::store::MAX_RESULT;
 
 pub type Reply = Box<dyn FnOnce(Vec<u8>) + Send>;
 /// A pooled statement in its pool's line (`work.rs`): it, and where its
@@ -176,8 +174,10 @@ enum To {
     There { agent: Sender<Msg>, node: u32, key: Key },
 }
 
+const LOST: &str = "the database session was lost";
+
 fn lost() -> Vec<u8> {
-    json!({ "error": "the database session was lost" }).to_string().into_bytes()
+    json!({ "error": LOST }).to_string().into_bytes()
 }
 
 impl Lease {
@@ -309,6 +309,21 @@ enum Net {
     Release { member: u64, lease: u64 },
     /// The same, and the member stops.
     Close { member: u64, lease: u64 },
+}
+
+/// A request or an answer between two nodes, whose messages are JSON: one in
+/// Postgres's own bytes is its first byte, then base64. (A node before 0.2.1
+/// can't read that as a request, and says so. ponytail: a third bigger, on
+/// calls that cross nodes only; a frame of its own if those get busy.)
+fn to_wire(b: &[u8]) -> String {
+    if combd_sdk::pg::host::is(b) { format!("\u{1}{}", crate::ws::base64(&b[1..])) } else { String::from_utf8_lossy(b).into_owned() }
+}
+
+fn from_wire(s: String) -> Vec<u8> {
+    match s.strip_prefix('\u{1}').map(crate::ws::unbase64) {
+        Some(b) => [&[1][..], &b.unwrap_or_default()].concat(),
+        None => s.into_bytes(),
+    }
 }
 
 /// This node in a fleet, for its pools: who it is, the wire to the others,
@@ -888,7 +903,7 @@ impl Agent {
                 self.next_query += 1;
                 let id = self.next_query;
                 self.queries.insert(id, (reply, Instant::now() + Duration::from_millis(self.cfg.statement_timeout_ms + 5000)));
-                self.send(node, key.0, Net::Query { member: key.1, lease, id, req: String::from_utf8_lossy(&req).into_owned(), release });
+                self.send(node, key.0, Net::Query { member: key.1, lease, id, req: to_wire(&req), release });
             }
             Msg::RemoteRelease { node, key, lease, stop } => {
                 let member = key.1;
@@ -938,6 +953,7 @@ impl Agent {
                 let egress = self.fleet.as_ref().map(|f| f.egress.clone());
                 std::thread::Builder::new()
                     .name("pg-conn".into())
+                    .stack_size(pgstmt::STACK)
                     .spawn(move || {
                         // A panic on what a server said: the member is gone,
                         // not its place in the pool.
@@ -1007,7 +1023,7 @@ impl Agent {
                 let answer = self.answer_to(from, epoch, id);
                 match self.members.get(&(epoch, member)) {
                     Some(m) => {
-                        if let Err(std::sync::mpsc::SendError(Job::Query { reply, .. })) = m.tx.send(Job::Query { lease, req: req.into_bytes(), reply: answer, release }) {
+                        if let Err(std::sync::mpsc::SendError(Job::Query { reply, .. })) = m.tx.send(Job::Query { lease, req: from_wire(req), reply: answer, release }) {
                             reply(lost());
                         }
                     }
@@ -1016,7 +1032,7 @@ impl Agent {
             }
             Net::Answer { id, body } => {
                 if let Some((reply, _)) = self.queries.remove(&id) {
-                    reply(body.into_bytes());
+                    reply(from_wire(body));
                 }
             }
             Net::Release { member, lease } => {
@@ -1138,7 +1154,7 @@ impl Agent {
     fn answer_to(&self, to: u32, epoch: u32, id: u64) -> Reply {
         let (wire, pool, me) = (self.fleet.as_ref().map(|f| f.wire.clone()), self.cfg.name.clone(), self.me);
         Box::new(move |b| {
-            let env = Env { pool, epoch, from: me, m: Net::Answer { id, body: String::from_utf8_lossy(&b).into_owned() } };
+            let env = Env { pool, epoch, from: me, m: Net::Answer { id, body: to_wire(&b) } };
             if let Some(w) = wire {
                 w.push(to, Frame::Pool { body: serde_json::to_vec(&env).unwrap() });
             }
@@ -1286,7 +1302,7 @@ const DEFER: Duration = Duration::from_millis(2);
 /// (stricter than libpq's require, which doesn't check). ponytail: public
 /// roots only; a private CA (RDS's) needs a pool setting for it. Otherwise
 /// plain, as libpq's prefer falls back to.
-fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
+pub fn connect(rt: &tokio::runtime::Runtime, pg: &Config) -> Result<(tokio_postgres::Client, Notes), tokio_postgres::Error> {
     let (notes, heard) = Notes::new();
     if matches!(pg.get_ssl_mode(), tokio_postgres::config::SslMode::Require) {
         let (c, conn) = rt.block_on(pg.connect(tokio_postgres_rustls::MakeRustlsConnect::new((*crate::s3::tls_config()).clone())))?;
@@ -1336,7 +1352,7 @@ const MAX_NOTES: usize = 100;
 /// Postgres's own limit on one is under 8,000 bytes.
 const MAX_NOTE: usize = 8 << 10;
 
-struct Notes {
+pub struct Notes {
     rx: tokio::sync::mpsc::Receiver<(String, String)>,
     on: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
@@ -1471,6 +1487,7 @@ impl Link {
     /// `leased`: the caller has the connection to itself.
     fn exec(&mut self, req: &[u8], dirty: bool, leased: bool) -> Vec<u8> {
         let p = match self {
+            Link::Redis(_) if combd_sdk::pg::host::is(req) => return pgstmt::refuse(req, "this pool is Redis, not Postgres"),
             Link::Redis(c) => {
                 if dirty {
                     c.reset();
@@ -1479,15 +1496,16 @@ impl Link {
             }
             Link::Pg(p) => p,
         };
-        let answer = if p.broken {
-            json!({ "error": "the database session was lost" })
-        } else if dirty {
+        if p.broken {
+            return pgstmt::refuse(req, LOST);
+        }
+        let answer = if dirty {
             // The reset, then the statement, sent back to back: the
             // server runs them in order, so it starts clean.
             let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req)));
             if r.is_err() {
                 p.broken = true;
-                json!({ "error": "the database session was lost" })
+                pgstmt::refuse(req, LOST)
             } else {
                 a
             }
@@ -1495,11 +1513,7 @@ impl Link {
             p.rt.block_on(run(&p.client, &mut p.stmts, req))
         };
         p.broken |= p.client.is_closed();
-        let bytes = serde_json::to_vec(&answer).unwrap_or_default();
-        if bytes.len() > MAX_ANSWER {
-            return br#"{"error":"result too large"}"#.to_vec();
-        }
-        bytes
+        answer
     }
 }
 
@@ -1647,150 +1661,6 @@ async fn in_order<A: std::future::Future, B: std::future::Future>(a: A, b: B) ->
     .await
 }
 
-/// A member's prepared statements, by their SQL: a statement it has seen
-/// before skips the prepare (a round trip, a third of a pooled statement's).
-/// Apps run the same few statements over and over.
-type Stmts = HashMap<String, tokio_postgres::Statement>;
-const MAX_STMTS: usize = 256;
-
-/// One statement: `{"q": sql, "p": [params]}`.
-async fn run(c: &tokio_postgres::Client, stmts: &mut Stmts, req: &[u8]) -> Json {
-    match exec(c, stmts, req).await {
-        Ok(v) => v,
-        Err(e) => e,
-    }
-}
-
-/// A cached statement that's gone: deallocated by the user, or its plan
-/// changed shape (a table it reads was altered).
-fn stale(e: &tokio_postgres::Error) -> bool {
-    e.code() == Some(&SqlState::INVALID_SQL_STATEMENT_NAME) || (e.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED) && e.as_db_error().is_some_and(|d| d.message().contains("cached plan")))
-}
-
-fn err(e: tokio_postgres::Error) -> Json {
-    let code = e.code().map(|c| c.code().to_string());
-    let msg = e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string());
-    json!({ "error": msg, "code": code })
-}
-
-/// A statement's rows, as JSON, made as each one comes: past `MAX_ANSWER` none
-/// is kept, and the rest are only read, so the connection stays in step.
-async fn rows(c: &tokio_postgres::Client, stmt: &tokio_postgres::Statement, args: &[&(dyn ToSql + Sync)]) -> Result<Result<Json, Json>, tokio_postgres::Error> {
-    use futures_util::TryStreamExt;
-    let mut all = std::pin::pin!(c.query_raw(stmt, args.iter().copied()).await?);
-    let (mut out, mut size, mut bad) = (vec![], 0usize, None);
-    while let Some(row) = all.try_next().await? {
-        if bad.is_some() {
-            continue;
-        }
-        let mut r = Vec::with_capacity(row.len());
-        for (i, col) in row.columns().iter().enumerate() {
-            let v = match column(&row, i, col.type_()) {
-                Ok(v) => v,
-                Err(e) => {
-                    bad = Some(e);
-                    break;
-                }
-            };
-            size += match &v {
-                Json::String(s) => s.len() + 8,
-                _ => 24,
-            };
-            if size > MAX_ANSWER {
-                bad = Some(json!({ "error": "result too large" }));
-                break;
-            }
-            r.push(v);
-        }
-        if bad.is_some() {
-            out = vec![];
-        } else {
-            out.push(Json::Array(r));
-        }
-    }
-    let n = out.len();
-    Ok(bad.map_or_else(|| Ok(json!({ "rows": out, "changes": n })), Err))
-}
-
-async fn exec(c: &tokio_postgres::Client, stmts: &mut Stmts, req: &[u8]) -> Result<Json, Json> {
-    let req: Json = serde_json::from_slice(req).map_err(|e| json!({ "error": format!("bad request: {e}") }))?;
-    let q = req["q"].as_str().ok_or_else(|| json!({ "error": "missing q" }))?;
-    let empty = vec![];
-    let ps = match &req["p"] {
-        Json::Null => &empty,
-        Json::Array(a) => a,
-        _ => return Err(json!({ "error": "p must be an array" })),
-    };
-    // Twice at most: a cached statement gone stale is prepared again, once.
-    let mut again = true;
-    loop {
-        let cached = stmts.get(q).cloned();
-        let stmt = match &cached {
-            Some(s) => s.clone(),
-            None => {
-                let s = c.prepare(q).await.map_err(err)?;
-                if stmts.len() >= MAX_STMTS {
-                    stmts.clear();
-                }
-                stmts.insert(q.to_string(), s.clone());
-                s
-            }
-        };
-        if stmt.params().len() != ps.len() {
-            return Err(json!({ "error": format!("the statement takes {} parameters, got {}", stmt.params().len(), ps.len()) }));
-        }
-        let owned: Vec<Box<dyn ToSql + Sync>> = stmt.params().iter().zip(ps).enumerate().map(|(i, (t, v))| param(i + 1, t, v)).collect::<Result<_, _>>()?;
-        let args: Vec<&(dyn ToSql + Sync)> = owned.iter().map(|b| b.as_ref()).collect();
-        let res = if stmt.columns().is_empty() { c.execute(&stmt, &args).await.map(|n| Ok(json!({ "rows": [], "changes": n }))) } else { rows(c, &stmt, &args).await };
-        match res {
-            Err(e) if again && cached.is_some() && stale(&e) => {
-                again = false;
-                stmts.remove(q);
-            }
-            r => return r.map_err(err)?,
-        }
-    }
-}
-
-/// A JSON parameter, as the type the statement wants.
-fn param(n: usize, t: &Type, v: &Json) -> Result<Box<dyn ToSql + Sync>, Json> {
-    let bad = || json!({ "error": format!("parameter ${n} is {t}: can't use {v}") });
-    let text = || match v {
-        Json::String(s) => Some(s.clone()),
-        Json::Null => None,
-        other => Some(other.to_string()),
-    };
-    Ok(match *t {
-        Type::BOOL => Box::new(if v.is_null() { None } else { Some(v.as_bool().ok_or_else(bad)?) }),
-        Type::INT2 => Box::new(if v.is_null() { None } else { Some(i16::try_from(v.as_i64().ok_or_else(bad)?).map_err(|_| bad())?) }),
-        Type::INT4 => Box::new(if v.is_null() { None } else { Some(i32::try_from(v.as_i64().ok_or_else(bad)?).map_err(|_| bad())?) }),
-        Type::INT8 => Box::new(if v.is_null() { None } else { Some(v.as_i64().ok_or_else(bad)?) }),
-        Type::FLOAT4 => Box::new(if v.is_null() { None } else { Some(v.as_f64().ok_or_else(bad)? as f32) }),
-        Type::FLOAT8 => Box::new(if v.is_null() { None } else { Some(v.as_f64().ok_or_else(bad)?) }),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => Box::new(text()),
-        Type::JSON | Type::JSONB => Box::new(if v.is_null() { None } else { Some(v.clone()) }),
-        _ => return Err(json!({ "error": format!("parameter ${n} is {t}, which we can't send yet: cast it from text (${n}::text::{t})") })),
-    })
-}
-
-/// A column, as JSON.
-fn column(row: &tokio_postgres::Row, i: usize, t: &Type) -> Result<Json, Json> {
-    let get_err = |e: tokio_postgres::Error| json!({ "error": e.to_string() });
-    Ok(match *t {
-        Type::VOID => Json::Null,
-        Type::BOOL => json!(row.try_get::<_, Option<bool>>(i).map_err(get_err)?),
-        Type::INT2 => json!(row.try_get::<_, Option<i16>>(i).map_err(get_err)?),
-        Type::INT4 => json!(row.try_get::<_, Option<i32>>(i).map_err(get_err)?),
-        Type::INT8 => json!(row.try_get::<_, Option<i64>>(i).map_err(get_err)?),
-        Type::OID => json!(row.try_get::<_, Option<u32>>(i).map_err(get_err)?),
-        Type::FLOAT4 => json!(row.try_get::<_, Option<f32>>(i).map_err(get_err)?),
-        Type::FLOAT8 => json!(row.try_get::<_, Option<f64>>(i).map_err(get_err)?),
-        Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => json!(row.try_get::<_, Option<String>>(i).map_err(get_err)?),
-        Type::JSON | Type::JSONB => row.try_get::<_, Option<Json>>(i).map_err(get_err)?.unwrap_or(Json::Null),
-        _ => return Err(json!({ "error": format!("column {} is {t}, which we can't read yet: cast it to text", i + 1) })),
-    })
-}
-
 #[cfg(test)]
 mod tls_tests {
     use super::*;
@@ -1825,6 +1695,18 @@ mod tls_tests {
             assert!(pin(&none, url).is_err(), "{url}");
         }
         assert_eq!(pin(&lan, "postgres://u@localhost:5433/db").unwrap().get_hostaddrs(), [ip("127.0.0.1")]);
+    }
+
+    /// What crosses to another node's connection comes out as it went in,
+    /// and a node from before 0.2.1 reads a binary one as a bad request.
+    #[test]
+    fn a_call_on_another_node_is_what_it_was() {
+        for b in [&b"{\"q\":\"SELECT '\xc3\xa9'\"}"[..], b"", b"\x01", b"\x01\x00\xff\x01"] {
+            assert_eq!(from_wire(to_wire(b)), b);
+            assert!(combd_sdk::pg::host::is(b) == serde_json::from_str::<Json>(&to_wire(b)).is_err_and(|e| e.to_string() == "expected value at line 1 column 1"));
+        }
+        // (One that lies: an empty request, which is refused.)
+        assert_eq!(from_wire("\u{1}!".into()), [1]);
     }
 
     /// `sslmode=require` means TLS or nothing: against a server without it

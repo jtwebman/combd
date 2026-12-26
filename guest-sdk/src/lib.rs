@@ -3,7 +3,7 @@
 //! that goes wrong; and `object`, a durable object with WebSockets and a
 //! beat. For an app to read, see examples/quotes and examples/chat.
 
-use combd_sdk::{cell_async, db, fetch, json, redis, sql, task, tick_every, ws, Request, Response, Value};
+use combd_sdk::{cell_async, db, fetch, json, pg, redis, sql, task, tick_every, ws, Request, Response, Value};
 use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
@@ -180,6 +180,25 @@ async fn worker(req: Request<'_>) -> Response {
             let v = req.json();
             let params = v["p"].as_array().cloned().unwrap_or_default();
             rows(task::pg::query("main", v["q"].as_str().unwrap_or(""), &params).await)
+        }
+        // The same in Postgres's own bytes, whole numbers in and out: pooled,
+        // or on a session.
+        ("POST", "pg-bin") => {
+            let v = req.json();
+            let q = v["q"].as_str().unwrap_or("");
+            let params: Vec<pg::Param> = v["p"].as_array().unwrap().iter().map(|n| n.as_i64().into()).collect();
+            let r = if v["session"] == true {
+                task::pg::open("main").await.unwrap().exec(q, &params).await
+            } else {
+                task::pg::exec("main", q, &params).await
+            };
+            match r {
+                Ok(r) => {
+                    let row = |i| (0..r.columns.len()).map(|c| r.get::<Option<i64>>(i, c).unwrap()).collect::<Vec<_>>();
+                    ok(json!({ "changes": r.changes, "columns": r.columns.iter().map(|c| [&c.name, &c.type_name]).collect::<Vec<_>>(), "rows": (0..r.len()).map(row).collect::<Vec<_>>() }))
+                }
+                Err(e) => Response::json(400, &json!([e.code, e.message, e.detail, e.constraint, e.table])),
+            }
         }
         // The body's statements in one transaction; before the last, `n`
         // of these meet. A failure drops the session, which rolls it back.

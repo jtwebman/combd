@@ -2634,7 +2634,8 @@ impl Loop<'_> {
         struct Bound {
             db: Option<String>,
         }
-        let binding = |req: &[u8]| serde_json::from_slice::<Bound>(req).ok().and_then(|b| b.db);
+        use combd_sdk::pg::host;
+        let binding = |req: &[u8]| if host::is(req) { host::db(req).map(String::from) } else { serde_json::from_slice::<Bound>(req).ok().and_then(|b| b.db) };
         if proc >= self.app.procs.len() {
             return self.db_failed(to, format!("no process {proc}"));
         }
@@ -2653,6 +2654,9 @@ impl Loop<'_> {
                 },
             },
             DbAsk::Query(r) => match binding(&r) {
+                // (The next one's words, to a cell that asked in binary, mean
+                // a node before 0.2.1.)
+                None if host::is(&r) => format!("{query}: bad request"),
                 None => format!("{query}: name a database binding (\"db\"), or use a handle"),
                 Some(b) => match self.may_lease(proc, &b) {
                     Ok(()) => return pools.query(&self.app.pool_key(proc, &b), r, Box::new(move |a| reply(DbDone::Answer(a)))),

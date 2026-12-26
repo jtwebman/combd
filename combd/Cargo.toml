@@ -23,6 +23,8 @@ fuzz = ["wasmtime", "dep:wasm-smith", "dep:arbitrary", "dep:wat"]
 
 [dependencies]
 combd-guest = { path = "../guest" }
+# Postgres's bytes to and from a cell (`pg`): one format, one reader of it.
+combd-sdk = { path = "../sdk/rust" }
 # The data folder's free space (statvfs), without unsafe here.
 rustix = { version = "1", features = ["fs", "time", "process", "net"] }
 combd-aot = { path = "aot", optional = true, default-features = false }
@@ -43,7 +45,7 @@ mio = { version = "1", features = ["net", "os-poll"] }
 httparse = "1"
 # Durable Object storage: one SQLite file per object, in the host.
 rusqlite = { version = "0.42", features = ["bundled", "hooks", "limits"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
 # The wire between nodes: mTLS, and certificates for a fleet.
 # aws-lc-rs has X25519MLKEM768 (post-quantum), and is the one crypto library

@@ -2117,6 +2117,41 @@ streams count in the memory guard.
 The window's bookkeeping is one small state machine with no I/O, played by a
 test in every order of read, write, end, and loss.
 
+## Postgres in binary (0.2.1, piece 1; designed 2026-12-25)
+
+A row is JSON today, so the pool reads every value and the app reads it
+again. Most types can't cross at all (numeric, timestamps, uuid, bytea,
+arrays), a NaN reads as null, and a big number inside `json` is rounded.
+
+**How: Postgres's own bytes, both ways.** A request on `pg_query` whose
+first byte is 1 is binary (JSON never starts so). It has the statement, a
+type for each parameter (0: as the statement wants), and each value as
+Postgres reads it. The answer starts with 1 too: each column's name, type,
+and type's name, then the rows as they came. The node copies lengths and
+bytes, and never reads a value. `sdk/rust/src/pg.rs` has the format, for
+both sides. No new host call, so nothing changes in the engines or the line.
+
+**JSON stays** for `pg::query` and for other languages, and learns the same
+types. A parameter goes to Postgres as text, which it reads for any type.
+
+**What can go wrong, each with a test:**
+- A Rust `i32` for a `bigint` parameter: four bytes where eight are read.
+  The app says its types when the statement is prepared, so Postgres casts
+  or refuses, and they're part of the cached statement's key.
+- One statement with other types gets the statement prepared for the first.
+- A NULL in an array, an enum, a domain, a type from an extension.
+- An answer that lies: a length past its end, an array that says it has a
+  billion elements, a number of eight bytes that takes 130,000 digits to
+  write. Whoever reads it fails, and nothing grows past its limit.
+- A cell from before gets what it always got. A cell that asks in binary on
+  a node from before is told so, and so is one whose connection is on
+  another node, from before.
+- An error says too much. The app hears what its own database said about
+  its own statement: the code, message, detail, hint, constraint, table,
+  and column. Not the server's file and line, or the function it was in.
+- A server that isn't Postgres, but a tenant's own: types made of types
+  without end, which would run the node out of stack.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

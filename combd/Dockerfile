@@ -8,6 +8,7 @@ ARG FEATURES=""
 RUN rustup target add wasm32-unknown-unknown
 WORKDIR /combd
 COPY guest guest
+COPY sdk sdk
 COPY combd combd
 COPY langs langs
 RUN cd guest && cargo build --locked --release --target wasm32-unknown-unknown

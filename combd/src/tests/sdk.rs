@@ -15,7 +15,7 @@ PG_URL = { secret = "pg-url", type = "url" }
 REDIS_URL = { secret = "redis-url", type = "url" }
 [http.worker]
 module = "guest"
-routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/tx/*", "/fetch/*", "/quit/*", "/redis", "/claim/*"]
+routes = ["/hits", "/bytes", "/held", "/sleep/*", "/meet/*", "/join/*", "/later/*", "/drop/*", "/panic/*", "/big", "/big-ask", "/call", "/send", "/pg", "/pg-bin", "/tx/*", "/fetch/*", "/quit/*", "/redis", "/claim/*"]
 callers = ["object"]
 max_concurrent = 1000
 fetch = ["127.0.0.1"]
@@ -326,8 +326,41 @@ fn async_postgres() {
     }
     assert_eq!(q(&format!("SELECT count(*)::int FROM {t}"), json!([])).1, json!({ "rows": [[11]] }));
     assert_eq!(post(port, "/tx/0", json!(["SELECT 7"])).1, json!({ "rows": [[7]] }));
+    // In Postgres's own bytes, pooled and on a session.
+    for on in [false, true] {
+        let b = |sql: &str, p: Value| post(port, "/pg-bin", json!({ "q": sql, "p": p, "session": on }));
+        let r = b("SELECT $1 + 1 AS n, NULL::int8 AS none, 2::int4 AS four", json!([1i64 << 60])).1;
+        assert_eq!(r, json!({ "changes": 1, "columns": [["n", "int8"], ["none", "int8"], ["four", "int4"]], "rows": [[(1i64 << 60) + 1, null, 2]] }));
+        assert_eq!(b(&format!("UPDATE {t} SET k = k"), json!([])).1["changes"], 11);
+        let r = b(&format!("INSERT INTO {t} VALUES ($1)"), json!([1])).1;
+        assert_eq!(r, json!(["23505", format!("duplicate key value violates unique constraint \"{t}_pkey\""), "Key (k)=(1) already exists.", format!("{t}_pkey"), t]));
+    }
     assert_eq!(q(&format!("DROP TABLE {t}"), json!([])).0, 200);
     assert!(eventually(3000, || get(port, "/held").1 == json!({ "tasks": 1, "tickets": 0, "reqs": 1, "later": 0 })));
+}
+
+/// examples/ledger: `pg::exec` in a handler that isn't async.
+#[test]
+fn ledger_stays_exact() {
+    if std::env::var("COMBD_PG_TEST").is_err() {
+        eprintln!("skipping: set COMBD_PG_TEST to a Postgres URL");
+        return;
+    }
+    let own = std::fs::read_to_string(format!("{ROOT}/examples/ledger/combd.toml")).unwrap().replace("domains = [\"ledger.localhost\"]", "");
+    let (port, _data) = app("examples/ledger", "ledger", Some(&own));
+    assert_eq!(post(port, "/api/setup", json!({})).0, 200);
+    let email = format!("{}@example.com", std::process::id());
+    let (code, r) = post(port, "/api/accounts", json!({ "email": email }));
+    assert_eq!(code, 201, "{r}");
+    let at = format!("/api/accounts/{}", r["id"]);
+    assert_eq!(post(port, "/api/accounts", json!({ "email": email })).0, 409);
+    assert_eq!(post(port, "/api/accounts/-1", json!({ "amount": "1" })).0, 404);
+    for a in ["0.10", "0.20", "10000000000000000000000"] {
+        assert_eq!(post(port, &at, json!({ "amount": a })).0, 200);
+    }
+    let r = get(port, &at).1;
+    assert_eq!(r["balance"], "10000000000000000000000.30");
+    assert!(r["last_ms"].as_i64() > Some(1_700_000_000_000), "{r}");
 }
 
 #[test]

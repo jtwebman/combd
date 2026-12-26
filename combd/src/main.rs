@@ -51,6 +51,7 @@ mod ws;
 mod manifest;
 mod msg;
 mod pg;
+mod pgstmt;
 mod policy;
 mod pool;
 mod queue;
@@ -5711,7 +5712,8 @@ callers = ["api"]
         let src = store::tempdir::Dir::new();
         std::fs::create_dir_all(src.0.join("modules")).unwrap();
         std::fs::copy(GUEST_EV, manifest::module_path(&src.0, "ev")).unwrap();
-        std::fs::write(src.0.join("combd.toml"), format!("[app]\nname = \"data\"\ndomains = [\"data.test\"]\n[vars]\nPG = {{ type = \"url\" }}\n[http.api]\nmodule = \"ev\"\nroutes = [\"/pg/q\", \"/hello\"]\n[pool.main]\nmodule = \"combd:postgres\"\nurl = \"$PG\"\ncallers = [\"api\"]\nmax = {max}\nwait_ms = 20000\n")).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../guest-sdk/target/wasm32-unknown-unknown/release/combd_guest_sdk.wasm"), manifest::module_path(&src.0, "sdk")).unwrap();
+        std::fs::write(src.0.join("combd.toml"), format!("[app]\nname = \"data\"\ndomains = [\"data.test\"]\n[vars]\nPG = {{ type = \"url\" }}\n[http.api]\nmodule = \"ev\"\nroutes = [\"/pg/q\", \"/hello\"]\n[http.bin]\nmodule = \"sdk\"\nroutes = [\"/pg-bin\"]\n[pool.main]\nmodule = \"combd:postgres\"\nurl = \"$PG\"\ncallers = [\"api\", \"bin\"]\nmax = {max}\nwait_ms = 20000\n")).unwrap();
         let api = |method: &str, path: &str, body: &[u8]| admin::request(&format!("http://127.0.0.1:{admin_port}"), None, &token, method, path, body).unwrap();
         assert_eq!(api("PUT", "/v1/apps/acme/data/vars", serde_json::json!({ "PG": url }).to_string().as_bytes()).0, 200);
         let (code, v) = api("PUT", "/v1/apps/acme/data", &deploy::bundle(&src.0).unwrap());
@@ -5899,6 +5901,12 @@ callers = ["api"]
         assert_eq!(q(2).0, 200);
         // (With every node there, any of them gets to use it.)
         assert_eq!((q(0).0, open()), (200, 1));
+        // Postgres's own bytes too, over the wire: it's still node 2's.
+        for session in [false, true] {
+            let (code, body) = http_to(nodes[0], "data.test", "POST", "/pg-bin", &serde_json::json!({ "q": "SELECT $1 - 1", "p": [i64::MIN + 1], "session": session }).to_string());
+            assert!(code == 200 && body.contains("[[-9223372036854775808]]"), "{code} {body}");
+        }
+        assert_eq!(open(), 1);
         stops[2].store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(eventually(20_000, || open() == 0));
         assert!(eventually(LEASE_MS * 6, || q(0).0 == 200), "{:?}", q(0));

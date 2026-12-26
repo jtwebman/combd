@@ -28,8 +28,10 @@ start() { # name, image (and its command), port, env...
 env_of() { docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n "s/^$2=//p"; }
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
     start combd-pg-test postgres:16-alpine 25432:5432 -e POSTGRES_PASSWORD="$(openssl rand -hex 12)"
+    start combd-pgvector-test pgvector/pgvector:pg18 25433:5432 -e POSTGRES_PASSWORD="$(openssl rand -hex 12)"
     start combd-s3-test "pgsty/silo:RELEASE.2026-09-16T00-00-00Z server /data" 29000:9000 -e MINIO_ROOT_USER=combd -e MINIO_ROOT_PASSWORD="$(openssl rand -hex 12)"
     export COMBD_PG_TEST="postgres://postgres:$(env_of combd-pg-test POSTGRES_PASSWORD)@127.0.0.1:25432/postgres"
+    export COMBD_PGVECTOR_TEST="postgres://postgres:$(env_of combd-pgvector-test POSTGRES_PASSWORD)@127.0.0.1:25433/postgres"
     # A fleet's pools reach loopback only where it's listed.
     export COMBD_PG_ALLOW=127.0.0.1/32
     export COMBD_S3=http://127.0.0.1:29000 COMBD_S3_REGION=us-east-1
@@ -43,7 +45,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../guest-many ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../guest-many ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/ledger ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 (cd ../examples/aws && cargo test -q >/dev/null) || { echo "check: examples/aws's tests failed"; exit 1; }
 for ex in ../examples/arena ../examples/million; do "$ex/build.sh" >/dev/null 2>&1 || { echo "check: $ex/build.sh failed (run it to see why)"; exit 1; }; done
 out=$(mktemp) && trap 's=$?; rm -f "$out"; [ $s = 0 ] || echo "check: stopped (exit $s)"' EXIT
@@ -86,7 +88,7 @@ cargo test --release -q --features aot >"$out" 2>&1 || true
 grep -q "test result: ok" "$out" && ! grep -q FAILED "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || true; echo "check: the compiled tier's tests failed"; exit 1; }
 # Compiled modules (slow: they compile): a build loaded the way a node does,
 # a deploy that waits for a builder, and builds' signatures.
-cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled stops_in_any_order_compiled a_module_that_only_fetches fetch_fuzz builtin_fuzz >"$out" 2>&1 || true
+cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry a_cpu_worker_compiled stops_in_any_order_compiled a_module_that_only_fetches fetch_fuzz builtin_fuzz pg_fuzz >"$out" 2>&1 || true
 grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || tail -20 "$out"; echo "check: compiled modules or a fuzzer failed"; exit 1; }
 ./spectest.sh | tail -1 | tee /dev/stderr | grep -q " 0 fail" || { echo "check: spec testsuite failed"; exit 1; }
 ./target/release/combd fuzz 3000 | grep -q "no mismatches" || { echo "check: fuzz found a mismatch"; exit 1; }

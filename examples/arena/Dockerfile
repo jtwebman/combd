@@ -13,6 +13,7 @@ RUN rustup target add wasm32-unknown-unknown
 ENV CARGO_HTTP_MULTIPLEXING=false CARGO_NET_RETRY=10
 WORKDIR /combd
 COPY guest guest
+COPY sdk sdk
 COPY combd combd
 COPY examples/arena examples/arena
 # The git commit, built into combd and the game (shown on the page).
