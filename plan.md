@@ -2829,11 +2829,23 @@ first one `tests/fetch.rs` and `pg.rs`):
 Google only, for now. AWS's roles are in backlog.md. IPv4 only too: a machine
 with nothing but IPv6 has the server at `fd20:ce::254`.
 
-**What only a real machine can show.** That Google's servers answer as the
-pages say, that a token's end is really passed in time, and that an app on such
-a machine is refused. It takes one machine for an hour and a half, about 10
-cents. The machine has a public address, for ssh. First build for its kind of
-CPU, here with Docker on an ARM Mac, in the repository's folder:
+**What a real machine showed** (2026-12-26, a c4a-standard-1 with Debian 12):
+- The storage test passed in 4.7 seconds, and so did all that the bucket's test
+  above checks.
+- A write and a read every 5 seconds for 70 minutes: 823 of each, and none
+  failed. The second token came after 56 minutes, before the first one's end.
+- The test itself could reach the metadata server. An app's fetch, a sidecar,
+  and a pool couldn't, by its addresses or its names, though every list allowed
+  it.
+- With the bucket's role taken away, the storage test failed within a minute, on
+  a 403 that names the account. No token was in any log.
+- The three mistakes below are each said.
+
+That machine had no public address and no ssh: a network of its own with private
+access to Google, and a startup script that took the programs from the bucket and
+put its log there. The commands below are the simpler way, by ssh. It takes one
+machine for an hour and a half, about 10 cents. First build for its kind of CPU,
+here with Docker on an ARM Mac, in the repository's folder:
 
 ```sh
 docker run --rm -v "$PWD:/src" -v combd-gce-target:/target -w /src/combd \
@@ -2855,7 +2867,7 @@ export COMBD_S3=https://storage.googleapis.com COMBD_S3_BUCKET=<bucket> COMBD_S3
 # 1. The start test, by a real binary.
 ./combd bucket-check
 # 2. All that the bucket's test above checks, with the machine's credentials.
-./combd-test --ignored googles_own --nocapture
+./combd-test --ignored googles_own_bucket --nocapture
 # 3. An app's fetch and pool are refused, by address and by Google's names. Then
 #    a call every 5 seconds for 70 minutes, past the first token's end: none fails.
 COMBD_MINUTES=70 ./combd-test --ignored on_googles_machine --nocapture
@@ -2868,7 +2880,7 @@ exit
 # 5. An account that may not use the bucket: a 403 that says who was refused.
 gcloud storage buckets remove-iam-policy-binding gs://$B \
   --member=serviceAccount:$SA --role=roles/storage.objectUser
-# (After two minutes, run 1 again, and see that no token is in what it prints.)
+# (After a minute or two, run 1 again, and see that no token is in what it prints.)
 
 # Afterwards
 gcloud compute instances delete combd-test --project=$P --zone=$Z --quiet

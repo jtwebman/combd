@@ -802,8 +802,9 @@ fn ends_at(b: &[u8]) -> Option<usize> {
         }
         loop {
             let line = find(at, b"\r\n")?;
-            let size = std::str::from_utf8(&b[at..line - 2]).ok()?;
-            let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+            // (What's after a `;` is nobody's, and may be any bytes.)
+            let size = std::str::from_utf8(b[at..line - 2].split(|&c| c == b';').next()?).ok()?;
+            let n = usize::from_str_radix(size.trim(), 16).ok()?;
             at = line;
             if n > 0 {
                 at = at.checked_add(n + 2).filter(|&a| a <= b.len())?;

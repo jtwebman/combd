@@ -46,8 +46,8 @@
   API there. S3 and R2 work as before. It was tried on a real bucket.
 - On Google's machines a fleet's bucket needs no key: `COMBD_S3_KEY=host` uses
   the machine's own service account, by tokens that last an hour. It's only for
-  a bucket on Google Cloud Storage, and never the default. It's tested on a
-  server that acts as Google's metadata server, and not yet on a real machine.
+  a bucket on Google Cloud Storage, and never the default. It was tried on one
+  of Google's machines, past the end of a token.
 - Google Pub/Sub as a [source](docs/src/sources.md#google-pubsub): a source with
   a `subscription`, and a service account's `key` as a secret. Messages come at
   least once, and those with the same ordering key one at a time and in order.
