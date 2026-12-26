@@ -88,7 +88,7 @@ In order. Each piece says what can go wrong first, then has tests, docs, an exam
 4. **A streaming fetch**: stops when dropped, streams both ways, reuses connections (never between apps), and pipes without passing through the cell. Done on the branch `0.2.1` (CHANGELOG.md, `docs/src/fetch.md`). Left for later: a durable object's, one with a body as it comes for `call`, and joining the two sockets in the node (a piped byte crosses to the cells' process and back).
 5. **Libraries like axum and sqlx**, apart from `combd-sdk`.
    - sqlx: done on the branch `0.2.1` (`sdk/sqlx`, `docs/src/sqlx.md`). sqlx 0.9 is left for later.
-   - axum: done on the branch `0.2.1` (`sdk/axum`, `docs/src/axum.md`), but for its WebSockets. plan.md has three ways to do those, and one is to be chosen ("axum in a cell").
+   - axum: done on the branch `0.2.1` (`sdk/axum`, `docs/src/axum.md`), but for its WebSockets. Those are for a later release. plan.md has three ways to do them ("axum in a cell"): the first is recommended, and the way isn't decided.
    - reqwest 0.12 (`sdk/reqwest`, `docs/src/reqwest.md`) and redis 1.x (`sdk/redis`, `docs/src/redis-crate.md`): done on the branch `0.2.1`.
    - Left for later: a handler of its own for `CRON` in `combd_axum::serve!`. It comes to the router as a request to `/`, which an app may have a route for already.
    - Left for later: reqwest 0.13, a client's certificate (for a fetch, and for a pool), HTTP/2 to the outside.
