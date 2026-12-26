@@ -2200,6 +2200,12 @@ address is checked when it's made. It's kept for 4 s idle, less if the server
 says so (Node and Apache close after 5), and 60 s in all, so a change in DNS
 is followed within a minute. At most 8 for an app and 128 on a node.
 
+Two things no client can rule out, both only between an app and a server it
+chose. A server that closes an idle connection just as a request goes out
+fails that request, and it says it may have been sent. 4 s is below what
+common servers wait, so it's rare. And a server that sends an answer nobody
+asked for, a moment after its last, has it taken for the next one's.
+
 **A pipe** runs in the cells' process, from one stream's window to the other's.
 The bytes never enter the cell's memory, and the cell may be done and gone.
 (They do cross the line twice. Handing the two sockets to each other in the

@@ -2170,6 +2170,7 @@ impl Loop<'_> {
             }
             if self.last_sweep.elapsed() >= TICK {
                 self.last_sweep = Instant::now();
+                self.sh.cfg.fetch.sweep();
                 self.sweep_node();
                 if self.core.is_some() {
                     self.place_due();

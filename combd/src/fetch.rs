@@ -40,7 +40,7 @@ use mio::net::TcpStream;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// A request's body and an answer's, each.
@@ -409,7 +409,7 @@ impl Ask {
             None if !self.body.is_empty() || matches!(self.method.as_str(), "POST" | "PUT" | "PATCH") => h += &format!("content-length: {}\r\n", self.body.len()),
             None => {}
         }
-        h + "connection: close\r\n\r\n"
+        h + "\r\n"
     }
 
     /// Where this answer sends it, if it's a redirect to follow.
@@ -538,6 +538,34 @@ pub struct Fetcher {
     limits: Limits,
     used: Mutex<Used>,
     tls: Arc<rustls::ClientConfig>,
+    kept: Mutex<Vec<Kept>>,
+}
+
+/// How long a connection waits for its next request: less than most servers
+/// do, so it's seldom they who close it, just as a request goes out.
+const KEPT_IDLE: Duration = Duration::from_secs(4);
+/// And how old it may get: what DNS says now is asked this often.
+const KEPT_FOR: Duration = Duration::from_secs(60);
+const KEPT_PER_APP: usize = 8;
+const KEPT_PER_NODE: usize = 128;
+
+/// A connection between requests. Only the same app takes it up, by the very
+/// same list: so another process's never does, nor the next deploy's. What a
+/// list says of a place (whether it may be reached, the CA that vouches for
+/// it) can't have changed since it was made, then.
+struct Kept {
+    app: String,
+    list: Weak<List>,
+    /// A sidecar by its name, which isn't the address it's at.
+    to: (bool, Host, u16, Option<String>),
+    c: Conn,
+    until: Instant,
+}
+
+impl Kept {
+    fn to(ask: &Ask) -> (bool, Host, u16, Option<String>) {
+        (ask.url.tls, ask.url.host.clone(), ask.url.port, ask.sidecar.clone())
+    }
 }
 
 /// A request's place among those running, and the bytes it holds. Given back
@@ -634,7 +662,7 @@ impl Fetcher {
             })
             .collect();
         let tls = if limits.pq { Arc::new(crate::tls::client(true).with_root_certificates(crate::s3::roots()).with_no_client_auth()) } else { crate::s3::tls_config() };
-        Fetcher { owner, sidecars: HashMap::new(), limits, used: Mutex::default(), tls }
+        Fetcher { owner, sidecars: HashMap::new(), limits, used: Mutex::default(), tls, kept: Mutex::default() }
     }
 
     fn slot(self: &Arc<Self>, app: &str) -> Result<Slot, Failed> {
@@ -659,6 +687,49 @@ impl Fetcher {
         a.running += 1;
         u.running += 1;
         Ok(Slot { f: self.clone(), app: app.to_string(), bytes: Mutex::new(0) })
+    }
+
+    /// A connection kept for just this, if there is one: silent, as one is
+    /// whose last answer is over. (One the server closed isn't.)
+    fn take(&self, w: &Wire, app: &str, list: &Arc<List>, ask: &Ask) -> Option<Conn> {
+        self.sweep();
+        let to = Kept::to(ask);
+        loop {
+            let mut c = {
+                let mut all = self.kept.lock().unwrap();
+                let at = all.iter().rposition(|k| k.app == app && k.to == to && std::ptr::eq(k.list.as_ptr(), Arc::as_ptr(list)))?;
+                all.remove(at).c
+            };
+            let silent = matches!(c.read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock);
+            if silent && w.poll.registry().register(&mut c.s, SOCKET, BOTH).is_ok() {
+                c.went = false;
+                return Some(c);
+            }
+        }
+    }
+
+    /// Keep `c` for the next that goes where `ask` did, for `idle` at most.
+    fn keep(&self, w: &Wire, app: &str, list: &Arc<List>, ask: &Ask, mut c: Conn, idle: Duration) {
+        let until = (Instant::now() + idle.min(KEPT_IDLE)).min(c.made + KEPT_FOR);
+        if w.poll.registry().deregister(&mut c.s).is_err() {
+            return;
+        }
+        let mut all = self.kept.lock().unwrap();
+        // Past the most, the oldest goes: the app's, or the node's.
+        if all.iter().filter(|k| k.app == app).count() >= KEPT_PER_APP {
+            let at = all.iter().position(|k| k.app == app).unwrap();
+            all.remove(at);
+        }
+        if all.len() >= KEPT_PER_NODE {
+            all.remove(0);
+        }
+        all.push(Kept { app: app.into(), list: Arc::downgrade(list), to: Kept::to(ask), c, until });
+    }
+
+    /// Close those whose time is up, or whose list a deploy replaced.
+    pub fn sweep(&self) {
+        let now = Instant::now();
+        self.kept.lock().unwrap().retain(|k| k.until > now && k.list.strong_count() > 0);
     }
 
     /// Make the request `msg` for `app`, which may reach what `list` says, in
@@ -830,6 +901,7 @@ impl Held {
 
 const SOCKET: mio::Token = mio::Token(0);
 const DOOR: mio::Token = mio::Token(1);
+const BOTH: mio::Interest = mio::Interest::READABLE.add(mio::Interest::WRITABLE);
 
 /// What a request's thread sleeps on: its socket, which never blocks, and
 /// `Door`. Nothing here waits past `until`, or for a request that's gone.
@@ -874,7 +946,7 @@ impl Wire {
     fn connect(&mut self, a: SocketAddr, most: Duration) -> std::io::Result<TcpStream> {
         let started = Instant::now();
         let mut s = TcpStream::connect(a)?;
-        self.poll.registry().register(&mut s, SOCKET, mio::Interest::READABLE | mio::Interest::WRITABLE)?;
+        self.poll.registry().register(&mut s, SOCKET, BOTH)?;
         loop {
             if let Some(e) = s.take_error()? {
                 return Err(e);
@@ -891,7 +963,7 @@ impl Wire {
     }
 }
 
-fn run(w: &mut Wire, slot: &Arc<Slot>, list: &List, mut ask: Ask, live: Option<&Live>) -> Result<Vec<u8>, Failed> {
+fn run(w: &mut Wire, slot: &Arc<Slot>, list: &Arc<List>, mut ask: Ask, live: Option<&Live>) -> Result<Vec<u8>, Failed> {
     let mut sent = false;
     for _ in 0..=ask.redirects {
         let a = once(w, slot, list, &ask, live).map_err(|e| Failed { sent: sent || e.sent, ..e })?;
@@ -966,8 +1038,9 @@ fn addresses(w: &mut Wire, slot: &Arc<Slot>, rules: &[Rule], ask: &Ask) -> Resul
 struct Conn {
     s: TcpStream,
     tls: Option<Box<rustls::ClientConnection>>,
-    /// Some of a request went out on it.
+    /// Some of a request went out on it: of this one, if it's been kept.
     went: bool,
+    made: Instant,
 }
 
 impl Conn {
@@ -1041,7 +1114,7 @@ fn open(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Conn, 
     let Some(mut s) = s else { return Err(fail("connecting", &last.unwrap_or(ErrorKind::TimedOut.into()))) };
     let _ = s.set_nodelay(true);
     if !ask.url.tls {
-        return Ok(Conn { s, tls: None, went: false });
+        return Ok(Conn { s, tls: None, went: false, made: Instant::now() });
     }
     let name = match &ask.url.host {
         Host::Name(n) => rustls::pki_types::ServerName::try_from(n.clone()).map_err(|_| Failed::new("bad", format!("{at}: no certificate could be for it")))?,
@@ -1072,20 +1145,41 @@ fn open(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask) -> Result<Conn, 
         }
     };
     shake().map_err(|e| fail("TLS", &e))?;
-    Ok(Conn { s, tls: Some(Box::new(t)), went: false })
+    Ok(Conn { s, tls: Some(Box::new(t)), went: false, made: Instant::now() })
 }
 
-/// One request and its answer, on a connection of its own. A redirect to
-/// follow is only its head.
-fn once(w: &mut Wire, slot: &Arc<Slot>, list: &List, ask: &Ask, live: Option<&Live>) -> Result<Answer, Failed> {
-    let mut c = open(w, slot, list, ask)?;
-    exchange(w, slot, ask, live, &mut c).map_err(|e| Failed { sent: c.went, ..e })
+/// One request and its answer, on a connection that was kept or a new one. A
+/// redirect to follow is only its head.
+fn once(w: &mut Wire, slot: &Arc<Slot>, list: &Arc<List>, ask: &Ask, live: Option<&Live>) -> Result<Answer, Failed> {
+    let mut old = slot.f.take(w, &slot.app, list, ask);
+    loop {
+        let kept = old.is_some();
+        let mut c = match old.take() {
+            Some(c) => c,
+            None => open(w, slot, list, ask)?,
+        };
+        match exchange(w, slot, ask, live, &mut c) {
+            Ok((a, idle)) => {
+                if let Some(idle) = idle {
+                    slot.f.keep(w, &slot.app, list, ask, c, idle);
+                }
+                return Ok(a);
+            }
+            // The server had closed it. Once a byte has gone out it may have
+            // been read, and nothing is ever sent twice.
+            Err(_) if kept && !c.went && w.left().is_ok() => {}
+            Err(e) => return Err(Failed { sent: c.went, ..e }),
+        }
+    }
 }
 
 /// The most of a streamed body in one piece, either way.
 const PIECE: usize = 64 << 10;
 
-fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut Conn) -> Result<Answer, Failed> {
+/// Also: how long the connection may be kept, if it may. Only one where both
+/// ends know that this is over: anything else, and the next request on it
+/// could get what's left of this answer.
+fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut Conn) -> Result<(Answer, Option<Duration>), Failed> {
     let at = ask.at();
     let fail = |what: &str, e: &std::io::Error| match e.kind() {
         ErrorKind::TimedOut => Failed::new("timeout", format!("{at}: {what} took too long")),
@@ -1102,6 +1196,9 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
     let mut r = Reader::new(ask.method == "HEAD");
     let (mut answer, mut part) = (None, [0u8; 16 << 10]);
     let (mut closed, mut ours) = (false, false);
+    // The answer began before the request was all out: such a server may
+    // take the rest of it or not, so nobody knows where the next begins.
+    let mut early = false;
     loop {
         let mut moved = false;
         if stuck.is_some() {
@@ -1113,7 +1210,8 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
             let Got::Bytes(_, told) = w.door.body.lock().unwrap().read(PIECE) else { break };
             (live.say)(Said::Room(told));
         }
-        if let (Some(due), true) = (&mut more, gone == head.len() + body.len()) {
+        // (`went`: what's taken from here couldn't be sent again.)
+        if let (Some(due), true) = (&mut more, c.went && gone == head.len() + body.len()) {
             let got = w.door.body.lock().unwrap().read(PIECE);
             let piece = match got {
                 Got::Wait => None,
@@ -1148,14 +1246,20 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
                 Err(e) => stuck = Some(e),
             }
         }
-        if let Err(e) = c.flush() {
+        let went = c.went;
+        let flushed = c.flush();
+        moved |= c.went != went;
+        if let Err(e) = flushed {
             if e.kind() != ErrorKind::WouldBlock {
                 stuck.get_or_insert(e);
             }
         }
+        if let (Some(e), false) = (&stuck, c.went) {
+            return Err(fail("sending", e));
+        }
         // (A slow reader of a stream holds up the reading here, and TCP the
-        // server.)
-        if !closed && (live.is_none() || r.buf.len() < part.len() || answer.is_none()) {
+        // server. And nothing answers what hasn't been asked.)
+        if c.went && !closed && (live.is_none() || r.buf.len() < part.len() || answer.is_none()) {
             match c.read(&mut part) {
                 Ok(0) => (closed, moved) = (true, true),
                 Ok(n) => {
@@ -1170,8 +1274,12 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
         if answer.is_none() {
             answer = r.head().map_err(said)?;
             if let Some(a) = &answer {
+                early = more.is_some() || stuck.is_some() || gone < head.len() + body.len();
                 if ask.leads(a).is_some() {
-                    return Ok(answer.unwrap());
+                    // Its body isn't wanted, so not waited for.
+                    r.body(&mut vec![], 0).map_err(said)?;
+                    let idle = r.idle().filter(|_| !early && !closed);
+                    return Ok((answer.unwrap(), idle));
                 }
                 if let Some(live) = live {
                     live.began.store(true, Relaxed);
@@ -1213,7 +1321,8 @@ fn exchange(w: &mut Wire, slot: &Slot, ask: &Ask, live: Option<&Live>, c: &mut C
             r.eof().map_err(|b| stuck.as_ref().map_or_else(|| said(b), |e| fail("sending", e)))?;
         }
         if r.done() {
-            return Ok(answer.unwrap());
+            let idle = r.idle().filter(|_| !early && !closed && stuck.is_none());
+            return Ok((answer.unwrap(), idle));
         }
         if live.is_some() {
             // Waiting for the cell, for more of the body or for room, isn't
@@ -1250,6 +1359,8 @@ struct Reader {
     to_head: bool,
     buf: Vec<u8>,
     left: Left,
+    /// How long the server lets its connection wait after this, if it does.
+    idle: Option<Duration>,
 }
 
 /// What's still to come.
@@ -1264,13 +1375,13 @@ enum Left {
 
 impl Reader {
     fn new(to_head: bool) -> Reader {
-        Reader { to_head, buf: vec![], left: Left::Head }
+        Reader { to_head, buf: vec![], left: Left::Head, idle: None }
     }
 
     /// Its status and headers, once they're all here.
     fn head(&mut self) -> Result<Option<Answer>, Bad> {
         // Any `100 Continue`s go by first.
-        let (status, headers) = loop {
+        let (status, headers, new) = loop {
             let mut hs = [httparse::EMPTY_HEADER; MAX_HEADERS];
             let mut r = httparse::Response::new(&mut hs);
             match r.parse(&self.buf) {
@@ -1279,13 +1390,13 @@ impl Reader {
                 Err(httparse::Error::TooManyHeaders) => return Err("it has too many headers".into()),
                 Err(_) => return Err("it didn't answer in HTTP".into()),
                 Ok(httparse::Status::Complete(at)) => {
-                    let status = r.code.unwrap_or(0);
+                    let (status, new) = (r.code.unwrap_or(0), r.version == Some(1));
                     let hs: Vec<(String, String)> = r.headers.iter().map(|h| (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string())).collect();
                     self.buf.drain(..at);
                     match status {
                         101 => return Err("it switched protocols, unasked".into()),
                         100..=199 => {}
-                        200..=999 => break (status, hs),
+                        200..=999 => break (status, hs, new),
                         _ => return Err("it didn't answer in HTTP".into()),
                     }
                 }
@@ -1308,7 +1419,23 @@ impl Reader {
                 Some(_) => return Err("its content-length makes no sense".into()),
             }
         };
+        // Kept only if there's one way to read where it ends, which any
+        // server must have meant. (One may send a body with a HEAD's answer,
+        // or with a 204 or 304 that has a length: it would come later.)
+        let words = |k: &str| all(k).into_iter().flat_map(|v| v.split(',')).map(|w| w.trim().to_ascii_lowercase()).collect::<Vec<_>>();
+        let none = matches!(self.left, Left::Nothing);
+        let plain = !self.to_head && !(none && (!te.is_empty() || cl.iter().any(|&n| n != "0"))) && te.len() + cl.len() <= 1 && !matches!(self.left, Left::Open);
+        if new && plain && !words("connection").iter().any(|w| w == "close") {
+            // Its last second isn't used: a request takes time to get there.
+            let says = words("keep-alive").iter().find_map(|w| w.strip_prefix("timeout=")?.trim().parse::<u64>().ok());
+            self.idle = Some(says.map_or(KEPT_IDLE, |s| Duration::from_secs(s.saturating_sub(1)))).filter(|d| !d.is_zero());
+        }
         Ok(Some(Answer { status, headers, body: vec![] }))
+    }
+
+    /// How long the connection may be kept, now that this is over.
+    fn idle(&self) -> Option<Duration> {
+        self.idle.filter(|_| self.done() && self.buf.is_empty())
     }
 
     /// How much more there is, if it says so.

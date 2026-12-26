@@ -87,9 +87,13 @@ struct Up {
 
 impl Up {
     fn new(f: &Arc<Fetcher>, list: Arc<List>, ask: Value, body: &[u8]) -> Up {
+        Up::by(f, "acme/app", list, ask, body)
+    }
+
+    fn by(f: &Arc<Fetcher>, app: &str, list: Arc<List>, ask: Value, body: &[u8]) -> Up {
         let (tx, said) = channel();
         let msg = [ask.to_string().as_bytes(), b"\n", body].concat();
-        let held = f.stream("acme/app", list, msg, Duration::from_secs(60), move |s| {
+        let held = f.stream(app, list, msg, Duration::from_secs(60), move |s| {
             let _ = tx.send(s);
         });
         Up { held, said, room: Tx::default() }
@@ -167,14 +171,18 @@ impl Up {
     }
 }
 
-fn send_to(f: &Arc<Fetcher>, list: List, mut ask: Value, body: &[u8]) -> (Value, Vec<u8>) {
+fn send_to(f: &Arc<Fetcher>, list: List, ask: Value, body: &[u8]) -> (Value, Vec<u8>) {
+    send_by(f, "acme/app", &Arc::new(list), ask, body)
+}
+
+fn send_by(f: &Arc<Fetcher>, app: &str, list: &Arc<List>, mut ask: Value, body: &[u8]) -> (Value, Vec<u8>) {
     let how = HOW.get();
     if how != How::Whole {
         if how == How::Both {
             ask["stream"] = true.into();
             ask.as_object_mut().unwrap().entry("method").or_insert("POST".into());
         }
-        let mut up = Up::new(f, Arc::new(list), ask, if how == How::Both { b"" } else { body });
+        let mut up = Up::by(f, app, list.clone(), ask, if how == How::Both { b"" } else { body });
         if how == How::Both {
             up.write(body);
             up.end(End::Whole);
@@ -190,7 +198,7 @@ fn send_to(f: &Arc<Fetcher>, list: List, mut ask: Value, body: &[u8]) -> (Value,
     msg.push(b'\n');
     msg.extend_from_slice(body);
     let (tx, rx) = channel();
-    let _held = f.start("acme/app", Arc::new(list), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
+    let _held = f.start(app, list.clone(), msg, Duration::from_secs(60), Box::new(move |a| tx.send(a).unwrap()));
     let a = rx.recv_timeout(Duration::from_secs(60)).expect("an answer, always");
     let end = a.iter().position(|&b| b == b'\n').unwrap_or(a.len());
     (serde_json::from_slice(&a[..end]).unwrap(), a.get(end + 1..).unwrap_or(&[]).to_vec())
@@ -326,7 +334,7 @@ fn a_request_goes_out_as_asked_() {
     assert_eq!((&r["status"], &r["url"]), (&json!(201), &json!(u)));
     assert_eq!(r["headers"], json!([["x-one", "1"], ["set-cookie", "a"], ["set-cookie", "b"], ["content-length", "256"]]));
     assert_eq!(body, bytes);
-    assert_eq!(asked.recv().unwrap(), format!("POST /p?q=1 HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer k\r\nuser-agent: combd\r\ncontent-length: 3\r\nconnection: close\r\n\r\na\nb"));
+    assert_eq!(asked.recv().unwrap(), format!("POST /p?q=1 HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer k\r\nuser-agent: combd\r\ncontent-length: 3\r\n\r\na\nb"));
     settled(&f);
 }
 
@@ -370,7 +378,7 @@ fn redirects_are_checked_and_keys_stay_home() {
 
 fn redirects_are_checked_and_keys_stay_home_() {
     let f = local();
-    let to = |code: u16, l: &str| format!("HTTP/1.1 {code} x\r\nlocation: {l}\r\ncontent-length: 0\r\n\r\n").into_bytes();
+    let to = |code: u16, l: &str| format!("HTTP/1.1 {code} x\r\nlocation: {l}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").into_bytes();
     let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi".to_vec();
     let ask = |port: u16, more: Value| {
         let mut a = json!({ "method": "POST", "url": format!("http://127.0.0.1:{port}/a"), "headers": [["x-api-key", "k"], ["accept", "text/x"], ["content-type", "t/t"]] });
@@ -591,7 +599,7 @@ fn fetch_fuzz() {
         }
         (b, r(9) + 1)
     };
-    let (base, mut taken, mut whole) = (url("https://a.com/b/c?d"), 0, 0);
+    let (base, mut taken, mut whole, mut kept) = (url("https://a.com/b/c?d"), 0, 0, 0);
     for i in 0..1_000_000 {
         let s = String::from_utf8_lossy(&mix(&urls).0).to_string();
         for u in [Url::parse(&s), base.join(&s)].into_iter().flatten() {
@@ -610,8 +618,97 @@ fn fetch_fuzz() {
             (Err(_), Err(_)) => {}
             (a, z) => panic!("{i}: {b:?}: {a:?} at once, {z:?} by {step}"),
         }
+        // Its connection is kept only where the answer ends, by a reader that
+        // knows nothing else; and never with a byte after it in hand.
+        let head = i % 5 == 0;
+        for step in [step, b.len().max(1)] {
+            if let Some(used) = kept_at(&b, step, head) {
+                kept += 1;
+                assert!(!head && ends_at(&b) == Some(used), "{i}: {b:?} by {step}: kept at {used}, ends at {:?}", ends_at(&b));
+            }
+        }
     }
-    assert!(taken > 10_000 && whole > 10_000, "{taken} URLs and {whole} answers: too few to say anything");
+    assert!(taken > 10_000 && whole > 10_000 && kept > 10_000, "{taken} URLs, {whole} answers and {kept} kept: too few to say anything");
+}
+
+/// How much of `say` had come when its connection could be kept, if ever.
+fn kept_at(say: &[u8], step: usize, head: bool) -> Option<usize> {
+    let (mut r, mut began, mut came) = (Reader::new(head), false, 0);
+    for b in say.chunks(step) {
+        r.buf.extend_from_slice(b);
+        came += b.len();
+        began = began || r.head().ok()?.is_some();
+        if began {
+            r.body(&mut vec![], usize::MAX).ok()?;
+        }
+        if r.done() {
+            return r.idle().map(|_| came);
+        }
+    }
+    None
+}
+
+/// Where the first answer in `b` ends, read the plainest way there is.
+fn ends_at(b: &[u8]) -> Option<usize> {
+    let find = |from: usize, what: &[u8]| b[from..].windows(what.len()).position(|w| w == what).map(|i| from + i + what.len());
+    let mut at = 0;
+    loop {
+        // (Blank lines may come before an answer; and lines may end in \n.)
+        while b[at..].starts_with(b"\r\n") || b[at..].starts_with(b"\n") {
+            at += if b[at] == b'\r' { 2 } else { 1 };
+        }
+        let end = [find(at, b"\n\r\n"), find(at, b"\n\n")].into_iter().flatten().min()?;
+        let head = String::from_utf8_lossy(&b[at..end]).to_ascii_lowercase();
+        at = end;
+        let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
+        if status < 200 {
+            continue;
+        }
+        let of = |k: &str| head.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(':').map(|v| v.trim().to_string()));
+        if of("transfer-encoding").is_none() {
+            return Some(at + if status == 204 || status == 304 { 0 } else { of("content-length")?.parse::<usize>().ok()? });
+        }
+        loop {
+            let line = find(at, b"\r\n")?;
+            let size = std::str::from_utf8(&b[at..line - 2]).ok()?;
+            let n = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+            at = line;
+            if n > 0 {
+                at = at.checked_add(n + 2).filter(|&a| a <= b.len())?;
+                continue;
+            }
+            // Trailers, to a blank line.
+            loop {
+                let line = find(at, b"\r\n")?;
+                let blank = line == at + 2;
+                at = line;
+                if blank {
+                    return Some(at);
+                }
+            }
+        }
+    }
+}
+
+/// The two agree on answers that are as they should be.
+#[test]
+fn a_kept_answer_ends_where_it_ends() {
+    let ok = "HTTP/1.1 200 OK\r\n";
+    for (say, kept) in [
+        (format!("{ok}content-length: 5\r\n\r\nhello"), true),
+        (format!("HTTP/1.1 100 C\r\n\r\n{ok}content-length: 0\r\n\r\n"), true),
+        (format!("{ok}transfer-encoding: chunked\r\n\r\n3\r\nhel\r\n2;x\r\nlo\r\n0\r\nt: 1\r\n\r\n"), true),
+        ("HTTP/1.1 304 Same\r\n\r\n".into(), true),
+        (format!("{ok}content-length: 5\r\nconnection: close\r\n\r\nhello"), false),
+    ] {
+        for step in 1..=say.len() {
+            assert_eq!(kept_at(say.as_bytes(), step, false), kept.then_some(say.len()), "{say:?} by {step}");
+        }
+        assert_eq!(kept_at(say.as_bytes(), 1, true), None);
+        assert_eq!(ends_at(say.as_bytes()), Some(say.len()), "{say:?}");
+        // With more after it in hand, it isn't.
+        assert_eq!(kept_at(format!("{say}x").as_bytes(), say.len() + 1, false), None);
+    }
 }
 
 /// What isn't the body is small, or refused before it's read as JSON.
@@ -1107,5 +1204,340 @@ fn a_streamed_request_makes_sense() {
     assert!(bad(json!({ "url": u, "stream": true }), b"") && bad(json!({ "method": "HEAD", "url": u, "stream": 3 }), b""));
     assert!(bad(json!({ "method": "POST", "url": u, "stream": true }), b"x") && bad(json!({ "method": "POST", "url": u, "stream": "x" }), b"") && bad(json!({ "method": "POST", "url": u, "stream": -1 }), b""));
     assert_eq!(send(&f, LOCAL, json!({ "method": "POST", "url": u, "stream": true }), b"").0["kind"], "bad");
+    settled(&f);
+}
+
+/// A server that takes requests one after another on each connection. `say`
+/// has the connection's number, the request's on it, and its path; what it
+/// gives goes out, and `false` closes the connection. How many connections
+/// there were, and are now.
+pub fn keeps(say: impl Fn(usize, usize, &str, &mut std::net::TcpStream) -> bool + Send + Sync + 'static) -> (String, Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+    let n = Arc::<[std::sync::atomic::AtomicUsize; 2]>::default();
+    let n2 = n.clone();
+    let to = serve(move |mut s| {
+        let me = n2[0].fetch_add(1, Relaxed) + 1;
+        n2[1].fetch_add(1, Relaxed);
+        let (mut got, mut b, mut nth) = (vec![], [0u8; 8192], 0);
+        'all: loop {
+            while let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8(got.drain(..at + 4).collect()).unwrap();
+                let path = head.split(' ').nth(1).unwrap();
+                nth += 1;
+                // (Before its body is read, if it's asked to be early.)
+                if path == "/early" && !say(me, nth, path, &mut s) {
+                    break 'all;
+                }
+                let (len, mut c) = (head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |n| n.parse::<usize>().unwrap()), Chunked::default());
+                let chunks = head.contains("transfer-encoding: chunked");
+                loop {
+                    if chunks {
+                        let used = c.feed(&got, &mut vec![], usize::MAX).unwrap();
+                        got.drain(..used);
+                        if c.done() {
+                            break;
+                        }
+                    } else if got.len() >= len {
+                        got.drain(..len);
+                        break;
+                    }
+                    match s.read(&mut b) {
+                        Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                        _ => break 'all,
+                    }
+                }
+                if path != "/early" && !say(me, nth, path, &mut s) {
+                    break 'all;
+                }
+            }
+            match s.read(&mut b) {
+                Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+                _ => break,
+            }
+        }
+        n2[1].fetch_sub(1, Relaxed);
+    });
+    (to, n)
+}
+
+/// An answer that says who gave it.
+fn told(me: usize, nth: usize, path: &str) -> String {
+    let b = format!("{path} by {me}, its {nth}");
+    format!("content-length: {}\r\n\r\n{b}", b.len())
+}
+
+fn any() -> Arc<List> {
+    Arc::new(List { rules: rules(LOCAL), cas: vec![] })
+}
+
+/// Requests one after another take one connection, whatever way they go.
+#[test]
+fn a_connection_is_kept() {
+    each_way(EACH, || {
+        let (to, n) = keeps(|me, nth, path, s| {
+            let say = match path {
+                "/chunked" => "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nsum: 1\r\n\r\n".into(),
+                "/hints" => format!("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Hints\r\nlink: x\r\n\r\nHTTP/1.1 200 OK\r\n{}", told(me, nth, path)),
+                "/none" => "HTTP/1.1 204 No\r\n\r\n".into(),
+                "/same" => "HTTP/1.1 304 Same\r\ncontent-length: 0\r\n\r\n".into(),
+                "/empty" => "HTTP/1.1 404 No\r\ncontent-length: 0\r\nkeep-alive: max=10, timeout=9\r\nconnection: Keep-Alive\r\n\r\n".into(),
+                "/there" => "HTTP/1.1 303 See\r\nlocation: /last\r\ncontent-length: 0\r\n\r\n".into(),
+                _ => format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)),
+            };
+            s.write_all(say.as_bytes()).is_ok()
+        });
+        let (f, list) = (local(), any());
+        for (path, status, body) in [("one", 200, "/one by 1, its 1"), ("chunked", 200, "abc"), ("hints", 200, "/hints by 1, its 3"), ("none", 204, ""), ("same", 304, ""), ("empty", 404, ""), ("there", 200, "/last by 1, its 8"), ("end", 200, "/end by 1, its 9")] {
+            let r = send_by(&f, "acme/app", &list, json!({ "url": format!("{to}{path}"), "method": "POST" }), &some(100_000));
+            assert_eq!((r.0["status"].as_u64(), std::str::from_utf8(&r.1).unwrap()), (Some(status), body), "{path}: {}", r.0);
+        }
+        assert_eq!((n[0].load(Relaxed), n[1].load(Relaxed)), (1, 1));
+        settled(&f);
+    });
+}
+
+/// Any answer that could leave something behind, or that says it's the last:
+/// its connection isn't kept, and the next answer is the next request's.
+#[test]
+fn only_a_clean_end_is_kept() {
+    let ok = "HTTP/1.1 200 OK\r\n";
+    let cases: Vec<(&str, String)> = vec![
+        ("HEAD", format!("{ok}content-length: 5\r\n\r\n")),
+        ("HEAD", format!("{ok}content-length: 5\r\n\r\nhello")),
+        ("GET", "HTTP/1.0 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nhi".into()),
+        ("GET", format!("{ok}connection: close\r\ncontent-length: 2\r\n\r\nhi")),
+        ("GET", format!("{ok}connection: x\r\nconnection: y, Close\r\ncontent-length: 2\r\n\r\nhi")),
+        ("GET", format!("{ok}content-length: 2\r\ncontent-length: 2\r\n\r\nhi")),
+        ("GET", format!("{ok}content-length: 9\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")),
+        ("GET", "HTTP/1.1 204 No\r\ncontent-length: 5\r\n\r\nhello".into()),
+        ("GET", "HTTP/1.1 304 No\r\ncontent-length: 5\r\n\r\n".into()),
+        ("GET", "HTTP/1.1 204 No\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n".into()),
+        ("GET", format!("{ok}keep-alive: timeout=1\r\ncontent-length: 2\r\n\r\nhi")),
+        ("GET", format!("{ok}keep-alive: timeout=0\r\ncontent-length: 2\r\n\r\nhi")),
+        // Another's answer, stuck to the end of this one.
+        ("GET", format!("{ok}content-length: 2\r\n\r\nhi{ok}content-length: 4\r\n\r\nevil")),
+        ("GET", format!("{ok}transfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n{ok}content-length: 4\r\n\r\nevil")),
+        ("GET", format!("{ok}content-length: 2\r\n\r\nhi\r\n")),
+        ("GET", format!("{ok}content-length: 2\r\n\r\nhi|{ok}content-length: 4\r\n\r\nevil")),
+        // A redirect's body isn't read.
+        ("GET", "HTTP/1.1 302 X\r\nlocation: /next\r\ncontent-length: 2\r\n\r\n|hi".into()),
+    ];
+    for how in [How::Whole, How::Answer] {
+        HOW.set(how);
+        for (method, first) in &cases {
+            let first2 = first.clone();
+            // (`|`: a while later.)
+            let (to, n) = keeps(move |me, nth, path, s| {
+                if (me, nth) == (1, 1) {
+                    for (i, part) in first2.split('|').enumerate() {
+                        std::thread::sleep(Duration::from_millis(30 * i as u64));
+                        let _ = s.write_all(part.as_bytes());
+                    }
+                    return true;
+                }
+                s.write_all(format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)).as_bytes()).is_ok()
+            });
+            let (f, list) = (local(), any());
+            let r = send_by(&f, "acme/app", &list, json!({ "url": to, "method": method }), b"");
+            assert!(r.0["status"].is_u64(), "{first:?}: {}", r.0);
+            std::thread::sleep(Duration::from_millis(if first.contains('|') { 100 } else { 0 }));
+            let r = send_by(&f, "acme/app", &list, json!({ "url": format!("{to}mine") }), b"");
+            let says = String::from_utf8(r.1).unwrap();
+            assert!(r.0["status"] == 200 && says.starts_with("/mine by 2"), "{first:?}: {says}");
+            assert_eq!(n[0].load(Relaxed), 2, "{first:?}");
+        }
+    }
+    HOW.set(How::Whole);
+    // An answer that came before all of the request was sent.
+    let (to, n) = keeps(|me, nth, path, s| s.write_all(format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)).as_bytes()).is_ok());
+    let (f, list) = (local(), any());
+    let mut up = Up::new(&f, list.clone(), json!({ "method": "POST", "url": format!("{to}early"), "stream": true }), b"");
+    assert_eq!((up.head()["status"].as_u64(), up.body()), (Some(200), (b"/early by 1, its 1".to_vec(), End::Whole)));
+    up.write(b"more");
+    up.end(End::Whole);
+    assert_eq!(send_by(&f, "acme/app", &list, json!({ "url": format!("{to}mine") }), b"").1, b"/mine by 2, its 1");
+    assert_eq!(n[0].load(Relaxed), 2);
+}
+
+/// One app's connection is never another's; nor another process's, nor the
+/// next deploy's, whose lists are others, though they say the same; nor
+/// another host's or port's; nor is a sidecar's its address's.
+#[test]
+fn a_kept_connection_is_for_one_app_list_and_place() {
+    let ok = |me: usize, nth: usize, path: &str, s: &mut std::net::TcpStream| s.write_all(format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)).as_bytes()).is_ok();
+    let (to, n) = keeps(ok);
+    let port = to.trim_end_matches('/').rsplit(':').next().unwrap().to_string();
+    let f = Arc::new(Fetcher::new("127.0.0.0/8, ::1", Limits::default()).sidecars(&format!("rec=http://127.0.0.1:{port} *")));
+    let list = || Arc::new(List { rules: rules(&["127.0.0.0/8", "localhost", &format!("localhost:{port}"), "sidecar:rec"]), cas: vec![] });
+    let (one, two) = (list(), list());
+    let mut most = 0;
+    for (app, l, u) in [
+        ("acme/app", &one, to.clone()),
+        ("acme/app2", &one, to.clone()),
+        ("other/app", &one, to.clone()),
+        ("acme/app", &two, to.clone()),
+        ("acme/app", &one, format!("http://localhost:{port}/")),
+        ("acme/app", &one, "/".into()),
+    ] {
+        most += 1;
+        for nth in 1..3 {
+            let (r, b) = send_by(&f, app, l, if u == "/" { json!({ "sidecar": "rec", "url": u }) } else { json!({ "url": u }) }, b"");
+            assert_eq!(String::from_utf8(b).unwrap(), format!("/ by {most}, its {nth}"), "{app} {u}: {r}");
+        }
+    }
+    assert_eq!(n[0].load(Relaxed), most);
+    // The list is gone (a deploy): so are its connections, unasked.
+    assert_eq!(f.kept.lock().unwrap().len(), 6);
+    drop(two);
+    f.sweep();
+    assert_eq!(f.kept.lock().unwrap().len(), 5);
+    drop(one);
+    f.sweep();
+    let t = Instant::now();
+    while n[1].load(Relaxed) > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A connection made under one CA vouches for nobody else.
+#[test]
+fn a_kept_connection_is_its_cas() {
+    use crate::tls::test_ca::Ca;
+    let (ours, other, n) = (Ca::new(), Ca::new(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let n2 = n.clone();
+    let port = ours.serve("localhost", false, move |s| {
+        n2.fetch_add(1, Relaxed);
+        let mut b = [0; 4096];
+        while s.read(&mut b).is_ok_and(|n| n > 0) {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi");
+            let _ = s.flush();
+            if b.starts_with(b"GET /last ") {
+                break; // (this server is one connection at a time)
+            }
+        }
+    });
+    let f = local();
+    let list = |ca: Option<&Ca>| Arc::new(List { rules: rules(&["127.0.0.0/8", &format!("localhost:{port}")]), cas: ca.map(|c| (rule(&format!("localhost:{port}")).unwrap(), c.pem())).into_iter().collect() });
+    let l = list(Some(&ours));
+    let go = |l: &Arc<List>, path: &str| send_by(&f, "acme/app", l, json!({ "url": format!("https://localhost:{port}/{path}") }), b"").0;
+    for path in ["", "", ""] {
+        assert_eq!(go(&l, path)["status"], 200);
+    }
+    assert_eq!((n.load(Relaxed), f.kept.lock().unwrap().len()), (1, 1), "one handshake");
+    assert_eq!(go(&l, "last")["status"], 200);
+    for l in [list(None), list(Some(&other))] {
+        let r = go(&l, "");
+        assert!(r["kind"] == "failed" && r["sent"] == false, "{r}");
+    }
+    assert_eq!(go(&list(Some(&ours)), "last")["status"], 200, "it still would");
+    settled(&f);
+}
+
+/// Nothing is ever sent twice. A connection that the server closed is seen
+/// to be, and another made; one that it closes as the request gets there is
+/// a failure that says so.
+#[test]
+fn a_dead_connection_costs_nothing_or_says_so() {
+    each_way(EACH, || {
+        // It closes after each answer, and doesn't say so.
+        let (to, n) = keeps(|me, nth, path, s| {
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)).as_bytes());
+            false
+        });
+        let (f, list) = (local(), any());
+        for i in 1..5 {
+            let (r, b) = send_by(&f, "acme/app", &list, json!({ "url": to, "method": "POST" }), b"pay");
+            assert_eq!(String::from_utf8(b).unwrap(), format!("/ by {i}, its 1"), "{r}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(n[0].load(Relaxed), 4);
+        // It takes a second request, and closes without a word.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = asked.clone();
+        let (to, n) = keeps(move |me, nth, path, s| {
+            a2.fetch_add(1, Relaxed);
+            nth == 1 && s.write_all(format!("HTTP/1.1 200 OK\r\n{}", told(me, nth, path)).as_bytes()).is_ok()
+        });
+        assert_eq!(send_by(&f, "acme/app", &list, json!({ "url": to, "method": "POST" }), b"pay").0["status"], 200);
+        let (r, _) = send_by(&f, "acme/app", &list, json!({ "url": to, "method": "POST" }), b"pay");
+        assert!(r["kind"] == "failed" && r["sent"] == true, "{r}");
+        assert_eq!((asked.load(Relaxed), n[0].load(Relaxed)), (2, 1), "once each");
+        settled(&f);
+    });
+}
+
+/// They wait for a few seconds at most, and there are only so many.
+#[test]
+fn kept_connections_are_few_and_brief() {
+    let (to, n) = keeps(|me, nth, path, s| {
+        std::thread::sleep(Duration::from_millis(50));
+        let how = if path == "/brief" { "keep-alive: timeout=2\r\n" } else { "" };
+        s.write_all(format!("HTTP/1.1 200 OK\r\n{how}{}", told(me, nth, path)).as_bytes()).is_ok()
+    });
+    let (f, list) = (Arc::new(Fetcher::new("127.0.0.0/8", Limits { rate: 0, ..Limits::default() })), any());
+    let left = |f: &Fetcher| {
+        let all = f.kept.lock().unwrap();
+        (all[0].until - Instant::now(), all[0].c.made)
+    };
+    send_by(&f, "a/a", &list, json!({ "url": to }), b"");
+    assert!(left(&f).0 > Duration::from_secs(3) && left(&f).0 <= KEPT_IDLE);
+    send_by(&f, "a/a", &list, json!({ "url": format!("{to}brief") }), b"");
+    assert!(left(&f).0 <= Duration::from_secs(1));
+    // An old one isn't kept past its minute, however busy.
+    let made = Instant::now() - Duration::from_secs(58);
+    f.kept.lock().unwrap()[0].c.made = made;
+    send_by(&f, "a/a", &list, json!({ "url": to }), b"");
+    assert!(left(&f).0 <= Duration::from_secs(2) && left(&f).1 == made);
+    f.kept.lock().unwrap()[0].until = Instant::now();
+    f.sweep();
+    let t = Instant::now();
+    while n[1].load(Relaxed) > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20), "an idle one closes");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(n[0].load(Relaxed), 1);
+    // An app that uses 10 at once keeps 8; and 20 such apps, the node's most.
+    for a in 0..20 {
+        let all: Vec<_> = (0..10).map(|_| {
+            let (f, list, to) = (f.clone(), list.clone(), to.clone());
+            std::thread::spawn(move || assert_eq!(send_by(&f, &format!("a/{a}"), &list, json!({ "url": to }), b"").0["status"], 200))
+        }).collect();
+        all.into_iter().for_each(|t| t.join().unwrap());
+        let kept = f.kept.lock().unwrap();
+        assert!(kept.iter().filter(|k| k.app == format!("a/{a}")).count() == KEPT_PER_APP && kept.len() <= KEPT_PER_NODE);
+    }
+    assert_eq!(f.kept.lock().unwrap().len(), KEPT_PER_NODE);
+    settled(&f);
+}
+
+/// Many at once, of every kind, on few connections: each gets its own.
+#[test]
+fn answers_are_never_mixed_up() {
+    let (to, n) = keeps(|me, nth, path, s| {
+        let k: usize = path[1..].parse().unwrap();
+        let b = some(k * 37 % 200_000);
+        // (Some are the last on theirs.)
+        let last = if k % 23 == 0 { "connection: close\r\n" } else { "" };
+        let say = [format!("HTTP/1.1 200 OK\r\nx: {k}\r\n{last}content-length: {}\r\n\r\n", b.len()).as_bytes(), &b].concat();
+        let chunks = [format!("HTTP/1.1 200 OK\r\nx: {k}\r\n{last}transfer-encoding: chunked\r\n\r\n{:x}\r\n", b.len()).as_bytes(), &b, b"\r\n0\r\n\r\n"].concat();
+        let _ = (me, nth);
+        let _ = s.write_all(if k % 3 == 0 && !b.is_empty() { &chunks } else { &say });
+        k % 23 != 0
+    });
+    let (f, list) = (Arc::new(Fetcher::new("127.0.0.0/8", Limits { rate: 0, ..Limits::default() })), any());
+    let all: Vec<_> = (0..8usize).map(|t| {
+        let (f, list, to) = (f.clone(), list.clone(), to.clone());
+        std::thread::spawn(move || {
+            HOW.set(EACH[t % 3]);
+            for i in 0..150 {
+                let k = t * 1000 + i + 1;
+                let (r, b) = send_by(&f, "acme/app", &list, json!({ "url": format!("{to}{k}"), "method": "POST" }), &some(i * 100));
+                assert!(r["status"] == 200, "{k}: {r}");
+                assert!(r["headers"][0] == json!(["x", k.to_string()]) && b == some(k * 37 % 200_000), "{k}: {r}");
+            }
+        })
+    }).collect();
+    all.into_iter().for_each(|t| t.join().unwrap());
+    assert!(n[0].load(Relaxed) < 300, "{} connections for 1200 requests", n[0].load(Relaxed));
     settled(&f);
 }

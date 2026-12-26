@@ -412,3 +412,23 @@ fn a_gigabyte_each_way() {
         assert!(most - was < 64 << 10, "it grew by {} KB", most - was);
     });
 }
+
+/// A connection waits for the process's next request, and for no other's;
+/// then the node closes it, with nobody asking.
+#[test]
+fn a_connection_is_kept_for_a_while() {
+    let (port, _keep) = node_of(interp(), &sync_guest(), 16, &format!("{FETCH}[http.other]\nmodule = \"s\"\nroutes = [\"/leave\"]\nstream_mb = 1\n{FETCH}"), |c, _| c);
+    let (to, n) = fetch::tests::keeps(|_, _, _, s| s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi").is_ok());
+    let to = to.trim_end_matches('/').rsplit(':').next().unwrap();
+    for _ in 0..5 {
+        let mut s = ask(port, &format!("GET /take?port={to}&path=x HTTP/1.1\r\nhost: a\r\n\r\n"));
+        assert_eq!(answer(&mut s), (200, "2 Ok(None)".into()));
+    }
+    assert_eq!(n[0].load(Relaxed), 1);
+    let t = Instant::now();
+    let mut s = ask(port, &format!("GET /leave?port={to}&path=x HTTP/1.1\r\nhost: a\r\n\r\n"));
+    assert_eq!(answer(&mut s), (200, "200".into()));
+    assert!(n[0].load(Relaxed) > 1, "another process's");
+    assert!(eventually(6000, || n[1].load(Relaxed) == 0));
+    assert!(t.elapsed() > Duration::from_secs(2));
+}
