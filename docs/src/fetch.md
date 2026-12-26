@@ -26,6 +26,35 @@ fetch = ["api.stripe.com", "*.example.com"]
 
 `http`, `ws`, and `durable` processes each have their own list.
 
+## A private CA
+
+A server's certificate is checked against the public roots. For one whose
+certificate is from a CA of your own, write the entry as a table, with that
+CA's certificate in PEM:
+
+```toml
+[secrets]
+BILLING_CA = { secret = "billing-ca", type = "certificate" }
+
+[http.api]
+module = "shop"
+routes = ["/api/*"]
+fetch = ["api.stripe.com", { host = "billing.example.com", ca = "$BILLING_CA" }]
+```
+
+- `host` is any entry from the table above but `*`. A
+  [sidecar](#sidecars) works too: `{ host = "sidecar:recommender", ca = "$REC_CA" }`.
+- Only that CA is trusted for that host, not the public roots. Nothing else
+  trusts it, neither the list's other hosts nor other apps.
+- Only `https://` goes to that host. A request over `http://` is `Denied`.
+- If two entries with a `ca` cover the same host, the first is used.
+- It doesn't open a [private network](#private-networks). That still takes the
+  network in the list, and the node's owner.
+- The value can have more than one certificate, one after the other, up to
+  16 KB. If it's an optional secret that isn't set, the public roots are used.
+
+There's no way to skip the check.
+
 ## Private networks
 
 `*` means the internet. An address on the node's own machine, on a private

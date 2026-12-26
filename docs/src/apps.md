@@ -104,6 +104,7 @@ Types:
 - `int`, `float`, `bool`
 - `datetime`, RFC 3339 with an offset, like `2026-10-15T08:00:00Z`
 - `url`, `scheme://...`
+- `certificate`, one or more in PEM, for a [private CA](postgres.md#a-private-ca)
 - `enum`, with `values`
 
 `min` and `max` go with `int`, `float`, `datetime`, and `string`, where
@@ -218,7 +219,9 @@ and lists which processes may use it.
 The hosts a process may reach over HTTP, like `["api.example.com",
 "*.example.com"]`, or `["*"]` for the whole internet. None by default, and
 private networks take more than this. `"sidecar:recommender"` is a service
-the node's owner runs for apps ([Sidecars](fetch.md#sidecars)). See
+the node's owner runs for apps ([Sidecars](fetch.md#sidecars)). An entry can
+have a CA of its own, `{ host = "billing.example.com", ca = "$BILLING_CA" }`
+([A private CA](fetch.md#a-private-ca)). See
 [HTTP requests to the outside](fetch.md).
 
 ### Settings

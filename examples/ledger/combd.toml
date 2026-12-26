@@ -6,6 +6,8 @@ domains = ["ledger.localhost"]
 
 [secrets]
 PG_URL = { secret = "pg-url", type = "url" }
+# Who signs the database's certificate, if it isn't a public CA.
+"PG_CA?" = { secret = "pg-ca", type = "certificate" }
 
 [modules.ledger]
 engine = "interpreted"
@@ -17,4 +19,5 @@ routes = ["/api/*"]
 [pool.main]
 module = "combd:postgres"
 url = "$PG_URL"
+ca = "$PG_CA"
 callers = ["web"]

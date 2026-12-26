@@ -64,7 +64,11 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
 - A [sidecar](fetch.md#sidecars) is reached by a name, at an address only
   the node's owner sets, by the apps the owner lists. No URL or redirect
   leads to one, and its own redirects lead nowhere else.
-- Certificates are always checked. Keys in headers don't follow a redirect
+- Certificates are always checked, against the public roots or the
+  [CA the app names](fetch.md#a-private-ca) for that host. An app's CA is
+  trusted for that one host or pool of that app, and there no public root
+  is. As with any trusted root, the CA's own end date isn't checked, so
+  take one out of the setting once it shouldn't be trusted. Keys in headers don't follow a redirect
   to another origin.
 - Requests, bytes, and time are capped per app and per node
   ([Limits](fetch.md#limits)).

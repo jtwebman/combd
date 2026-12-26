@@ -32,6 +32,7 @@ Code names the pool `main`. Only processes in the required
 | Setting | Default | What it does |
 |---|---|---|
 | `url` | required | The database URL, of type `url`, usually `$SECRET`. Add `sslmode=require` for TLS. |
+| `ca` | none | Who signs the server's certificate, if it isn't a public CA. See [TLS](#tls). |
 | `max` | 8 (1 to 10000) | The most connections, for the whole fleet. |
 | `wait_ms` | 5000 (1 to 600000) | At `max`, how long an ask waits in line before it fails. |
 | `lease_ms` | 60000 (1 to 86400000) | The longest a session may hold a connection before it's taken back. |
@@ -220,14 +221,47 @@ nothing is checked.
 
 With `sslmode=require` in the URL, a connection is TLS or nothing. The
 server's certificate is checked against the public roots. libpq's
-`require` doesn't check that. A database with a
-private CA can't be checked yet. Without `sslmode=require`, connections are plain.
+`require` doesn't check that. Without `sslmode=require`, connections are plain.
+
+### A private CA
+
+Some databases have a certificate from a CA of their own, as Amazon RDS and
+many companies' do. Give the pool that CA's certificate, in PEM:
+
+```toml
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+PG_CA = { secret = "pg-ca", type = "certificate" }
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+ca = "$PG_CA"
+callers = ["api"]
+```
+
+```sh
+combd secret put acme/shop pg-ca https://node:8443 < ca.pem
+```
+
+- With a `ca`, a connection is always TLS, whatever the URL says.
+- Only that CA is trusted, and only for this pool. The public roots aren't,
+  and neither your other connections nor other apps trust it.
+- The certificate must be for the host in the URL, and not past its end.
+- The value can have more than one certificate, one after the other, up to
+  16 KB. While you change CAs, put both. For RDS, use your region's bundle,
+  since the one for all regions is too big.
+- With an optional secret (`"PG_CA?"`) that isn't set, the pool goes by the
+  URL and the public roots. That's handy for `combd dev`.
+
+There's no way to skip the check. If a connection fails, the node's log says
+why, like `invalid peer certificate: UnknownIssuer`.
 
 ## Examples
 
 [`examples/ledger`](https://github.com/jtwebman/combd/tree/main/examples/ledger)
 keeps money in `numeric` with `pg::exec`, and answers by the constraint that
-failed.
+failed. It can also run on a database with a private CA.
 
 [`examples/x`](https://github.com/jtwebman/combd/tree/main/examples/x) is
 an X clone on Postgres: users, posts, follows, likes, a home timeline. It

@@ -25,6 +25,9 @@ The URL is `redis://user:password@host:6379/0`, or `rediss://` for TLS,
 with the certificate checked against the public roots. The user, password,
 port, and database number are optional.
 
+If the server's certificate is from a CA of your own, give the pool a `ca`,
+as for [Postgres](postgres.md#a-private-ca). Connections are then always TLS.
+
 | Setting | Default | What it does |
 |---|---|---|
 | `timeout_ms` | 5000 (1 to 3600000) | How long one request (a command, or a batch) may take. Past it, the connection is dropped. |

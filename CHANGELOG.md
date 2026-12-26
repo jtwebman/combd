@@ -12,6 +12,10 @@
   type, as text.
 - A Postgres error has its `detail`, `hint`, `constraint`, `table`, and
   `column`, when Postgres gives them.
+- Private CAs: a `ca` for a Postgres or Redis pool, and for a host or a
+  sidecar in a `fetch` list, `{ host = "...", ca = "$X" }`. It's trusted for
+  that connection only. A new type of var and secret, `certificate`, holds it.
+  A node on 0.2.0 can't load an app that uses one, so update every node first.
 - Changed: a float that is `NaN` or infinite reads as `"NaN"`, `"Infinity"`,
   or `"-Infinity"`. It read as `null`.
 - Changed: `json` and `jsonb` come as Postgres writes them, with their spaces

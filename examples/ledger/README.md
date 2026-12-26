@@ -26,3 +26,16 @@ curl -X POST http://ledger.localhost:8080/api/accounts/1 -d '{"amount": "0.10"}'
 curl -X POST http://ledger.localhost:8080/api/accounts/1 -d '{"amount": "0.20"}'
 curl http://ledger.localhost:8080/api/accounts/1       # 0.30, not 0.30000000000000004
 ```
+
+## A database with its own CA
+
+`./tls.sh` makes a CA, and starts a Postgres in Docker with a certificate from
+it. It prints a `combd.dev.toml` with the URL and the CA:
+
+```sh
+./tls.sh > combd.dev.toml
+combd dev
+```
+
+Take `pg-ca` out of that file, and nothing connects. combd's log says
+`UnknownIssuer`. `./tls.sh stop` removes the database.
