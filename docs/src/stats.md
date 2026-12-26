@@ -82,6 +82,7 @@ curl -s https://n0.arena.combd.dev/_combd/stats
 |---|---|
 | `ev_instances`, `ev_requests` | Event-cell instances started, and the requests they took. |
 | `cpu_waiting`, `cpu_running`, `cpu_jobs` | [CPU workers'](processes.md#cpu-workers) jobs in line and running now, and how many have ended. |
+| `sources_down` | [Sources](sources.md) that should read on this node and can't now. The node's log says why. |
 | `cells_restarts` | Times the cells' process died and the node started another ([Security](security.md#the-cells-own-process)). The cells' own counts, such as `objects_live`, `commits`, and the sessions', start over then. |
 | `procs` | Per `org/app/process`: `cpu_us`, its cells' run time with host calls, `slices`, and `engine`, `compiled` or `interpreted`. |
 | `node` | This node's number in a fleet, `null` on one node. |
@@ -90,7 +91,8 @@ curl -s https://n0.arena.combd.dev/_combd/stats
 Watch these first: `pressure`, `tcp_refusing`, `sessions_ready`,
 `mailbox_refused`, `conns_refused`, and `disk_low`. Any of them above 0
 means the node is turning work away. `cells_restarts` above 0 means the
-cells' process died: the node's log says why.
+cells' process died: the node's log says why. `sources_down` that stays above 0
+means an app gets no messages: its broker is down, or refuses it.
 
 ## `/v1/nodes`
 

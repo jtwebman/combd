@@ -2898,7 +2898,7 @@ impl Loop<'_> {
     fn stats_page(&self, c: &cells::Counts) -> String {
         let s = &self.sh.stats;
         let body = format!(
-            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cpu_waiting\":{},\"cpu_running\":{},\"cpu_jobs\":{},\"cells_restarts\":{}}}",
+            "{{\"objects_live\":{},\"objects_opened\":{},\"evictions\":{},\"alarms_fired\":{},\"alarms_failed\":{},\"forwarded\":{},\"commits\":{},\"fsyncs\":{},\"checkpoints\":{},\"fsyncs_slow\":{},\"fsync_max_us\":{},\"peer_acks\":{},\"bucket_acks\":{},\"fences\":{},\"tail_entries\":{},\"uploads\":{},\"lease_reads\":{},\"fence_waits\":{},\"gc_deleted\":{},\"moves\":{},\"reseats\":{},\"sockets_open\":{},\"ws_messages\":{},\"ws_handoffs\":{},\"sessions_live\":{},\"sessions_hibernated\":{},\"sessions_woken\":{},\"sessions_ready\":{},\"sessions_waited\":{},\"mailbox_refused\":{},\"batched\":{},\"ws_frames\":{},\"ws_flushes\":{},\"heap_in_use\":{},\"conns_open\":{},\"conns_refused\":{},\"tls_handshakes\":{},\"tls_pq\":{},\"tcp_refusing\":{},\"disk_low\":{},\"accept_failed\":{},\"memory_used\":{},\"memory_budget\":{},\"machine_available\":{},\"pressure\":{},\"ev_instances\":{},\"ev_requests\":{},\"cpu_waiting\":{},\"cpu_running\":{},\"cpu_jobs\":{},\"sources_down\":{},\"cells_restarts\":{}}}",
             c.objects_live,
             c.objects_opened,
             c.evictions + s.evictions.load(Relaxed),
@@ -2949,6 +2949,7 @@ impl Loop<'_> {
             c.cpu_waiting,
             c.cpu_running,
             c.cpu_jobs,
+            crate::source::DOWN.load(Relaxed),
             s.cells_restarts.load(Relaxed)
         );
         // Per process: the time its cells ran (us, host calls in) and their slices.
@@ -4097,8 +4098,10 @@ impl Loop<'_> {
             });
             if let (Some(hold), Some(p)) = (hold, self.app.object_proc(&name)) {
                 // (Dropped, with no pools, it says so.)
-                if let Some(pools) = &self.sh.pg {
-                    pools.hold(&self.app.pool_key(p, &self.sources[&name].cfg.pool), hold);
+                match (&self.sources[&name].cfg.pool, &self.sh.pg) {
+                    (Some(pool), Some(pools)) => pools.hold(&self.app.pool_key(p, pool), hold),
+                    (None, _) => crate::source::alone(hold),
+                    _ => {}
                 }
             }
             self.source_pump(&name);

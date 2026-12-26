@@ -1,8 +1,8 @@
 # Sources
 
-A source subscribes to a broker you already run, Redis or Postgres, and
-hands each message to a process of the app, its consumer. It needs no
-request to start, and in a fleet it runs on one node, and on another if that
+A source subscribes to a broker you already have, Redis, Postgres, or Google
+Pub/Sub, and hands each message to a process of the app, its consumer. It needs
+no request to start, and in a fleet it runs on one node, and on another if that
 one dies.
 
 ```toml
@@ -27,24 +27,32 @@ pool = "cache"
 channels = ["news"]
 patterns = ["news.*"]
 consumer = "worker"
+
+[durable.sales]                  # Google Pub/Sub: done at least once
+module = "combd:source"
+subscription = "projects/acme/subscriptions/sales"
+key = "$GOOGLE_KEY"
+consumer = "worker"
 ```
 
 | Setting | Default | What it does |
 |---|---|---|
-| `pool` | required | The app's [Redis](redis.md) or [Postgres](postgres.md) pool to connect through. |
+| `pool` | required, but for Google | The app's [Redis](redis.md) or [Postgres](postgres.md) pool to connect through. |
 | `consumer` | required | The process that gets the messages: an http one, or a durable one with `id`. |
 | `id` | none | Which object of a durable consumer gets them. |
 | `channels` | none | Channels to hear: Redis `SUBSCRIBE`, or Postgres `LISTEN`. Up to 100. |
 | `patterns` | none | Redis `PSUBSCRIBE`. Up to 100. |
 | `stream` | none | A Redis Stream to read, in place of channels. |
 | `group` | the source's name | The stream's consumer group. |
+| `subscription` | none | A [Google Pub/Sub](#google-pubsub) subscription to read, in place of channels. |
+| `key` | none | The key that opens it, from the app's `[secrets]`. |
 | `max_concurrency` | 10 | Calls at once, up to 250. |
 
 It also takes a durable object's [placement](fleet.md). Neither the pool nor
 the consumer has to list it in `callers`.
 
-A source keeps one of the pool's connections for as long as it runs, and it
-counts in the pool's `max`. An app has at most 20 sources.
+With a pool, a source keeps one of its connections for as long as it runs, and
+it counts in the pool's `max`. An app has at most 20 sources.
 
 ## What the consumer gets
 
@@ -54,6 +62,7 @@ A `SOURCE` request for each message:
 {"source": "orders", "id": "1766560000000-0", "attempts": 1, "fields": {"sku": "a1"}}
 {"source": "news", "channel": "news.eu", "pattern": "news.*", "message": "hello"}
 {"source": "news", "missed": true}
+{"source": "sales", "id": "11720", "message": "{\"customer\": \"ann\"}", "attributes": {"to": "eu"}, "ordering_key": "ann", "published": "2026-12-26T10:00:00.5Z"}
 ```
 
 ```rust
@@ -98,6 +107,77 @@ the same each time.
 
 It needs Redis 6.2 or newer.
 
+## Google Pub/Sub
+
+combd reads a **pull** subscription, over HTTPS. The messages come at least
+once, as a Redis stream's do: combd acknowledges one only after a 2xx, and one
+that isn't done comes again with the same `id`.
+
+```toml
+[secrets]
+GOOGLE_KEY = "google-key"
+```
+
+`key` is a service account's key: the whole JSON file that Google gives you, as
+a secret (`combd secret put acme/shop google-key <url> < key.json`). It can't be
+written in `combd.toml`. Give the
+account the role Pub/Sub Subscriber on this one subscription. combd uses
+nothing else of the file than the account's name and its key. It asks Google's
+own address for a token and reads from Google's own address, whatever the file
+says. Neither the key nor a token is in a log or an error.
+
+| Field | What it is |
+|---|---|
+| `id` | Google's `messageId`. |
+| `message` | The data, as text, or `{"b64": "..."}` if it isn't text. |
+| `attributes` | The attributes. `{}` for none. |
+| `ordering_key` | The ordering key, if it has one. |
+| `published` | When it was published. |
+| `attempts` | How often it came, as Google counts. Google counts only for a subscription with a dead-letter topic. For the others the field isn't there. |
+
+- **A slow consumer is fine.** The subscription's acknowledgment deadline
+  doesn't have to fit your work: combd moves it for as long as a message is
+  here.
+- **One that failed comes again** after 10 seconds, or later if the
+  subscription has a retry policy. If the node dies, its messages come again
+  after 30 seconds at most.
+- **To give up on a message**, give the subscription a dead-letter topic, or
+  put the message elsewhere yourself and answer 2xx. Without either it comes
+  until Google drops it, after 7 days by default.
+- **Order.** Messages with the same ordering key go to the consumer one at a
+  time, in the order Google gives them. For the order they were published in,
+  turn on message ordering in the subscription. When one fails, those after it
+  with its key wait, and come again with it. So with a dead-letter topic, their
+  `attempts` go up too. Messages without a key go at once.
+- **A message can still come twice**, also from a subscription that delivers
+  exactly once: when the consumer did its work and its answer got lost, say.
+  Keep the `id` of what's done. [`examples/sales`](https://github.com/jtwebman/combd/tree/main/examples/sales)
+  does.
+- combd takes no more messages than it has free calls for
+  (`max_concurrency`). The rest waits at Google. While the consumer fails, it
+  takes none. A message that waits for another with its key has a place too, so
+  if a few keys have most of the messages, raise `max_concurrency`.
+- A message over 1 MB (as JSON) comes with `"too_big": true` and no `message`.
+  It has its attributes, so put a link to the data there, or answer 2xx to be
+  rid of it.
+- Two sources on one subscription share its messages. So give each app, and
+  each environment, a subscription of its own.
+- One pull at a time is asked for. That's simple, and not the fastest: Google
+  recommends its streaming pull for the most messages, and combd doesn't have
+  it yet.
+
+A wrong key, a missing role, or a subscription that isn't there looks like a
+quiet topic to the app. The node's log says what Google said, and
+`sources_down` in the [stats](stats.md) is above 0.
+
+The nodes must reach `oauth2.googleapis.com` and `pubsub.googleapis.com` on
+port 443, at addresses on the internet. The app's `fetch` list doesn't need
+them, and what a source asks doesn't count in the app's `fetch` limits.
+
+If you'd rather have Google call you, its push subscriptions work with any
+public route, with no source. Then your app must check the token that comes
+with each request.
+
 ## Channels: at most once, and you're told of gaps
 
 Redis and Postgres send a channel's message once, to whoever is connected,
@@ -134,6 +214,6 @@ source's object is still its own, and each proof is good for one lease
   between them, and a channel's may come twice. The calls already at work
   when the time runs out are finished.
 
-If the broker is down, or refuses the password, combd tries again after 1
+If the broker is down, or refuses the password or key, combd tries again after 1
 second, then 2, up to every 30, and the log says why. The rest of the app
 goes on.

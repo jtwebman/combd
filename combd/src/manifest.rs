@@ -515,7 +515,7 @@ fn environment(app: &Json, base: Option<&Manifest>, name: &str, over: &Json, has
 
 /// Each source calls its consumer, and holds a connection of its pool: both
 /// know it by its own settings, with no word in their `callers`.
-fn sources(processes: &mut BTreeMap<String, Process>, pools: &mut BTreeMap<String, Pool>, errs: &mut Vec<String>) {
+fn sources(processes: &mut BTreeMap<String, Process>, pools: &mut BTreeMap<String, Pool>, secrets: &BTreeMap<String, Spec>, errs: &mut Vec<String>) {
     let all: Vec<(String, Process)> = processes.iter().filter(|(_, p)| p.kind == crate::source::KIND.name).map(|(n, p)| (n.clone(), p.clone())).collect();
     if all.len() > crate::source::MAX_PER_APP {
         errs.push(format!("{} sources: at most {}", all.len(), crate::source::MAX_PER_APP));
@@ -527,8 +527,20 @@ fn sources(processes: &mut BTreeMap<String, Process>, pools: &mut BTreeMap<Strin
         if !p.callers.is_empty() {
             errs.push(format!("{at}.callers: nothing calls a source: it runs by itself"));
         }
-        if (has("channels") || has("patterns")) == has("stream") {
-            errs.push(format!("{at}: say what to take: channels (and patterns), or a stream"));
+        let google = has("subscription");
+        if [has("channels") || has("patterns"), has("stream"), google].iter().filter(|x| **x).count() != 1 {
+            errs.push(format!("{at}: say what to take: channels (and patterns), a stream, or a subscription"));
+        }
+        if google != has("key") {
+            errs.push(format!("{at}.key: a subscription needs one, and nothing else has one: the key of a Google service account"));
+        } else if google && !reference(&p.settings["key"]).is_some_and(|n| secrets.contains_key(n)) {
+            // (Not what it says: it may be the key itself.)
+            errs.push(format!("{at}.key: it must come from the app's [secrets], as \"$NAME\""));
+        }
+        if google && has("pool") {
+            errs.push(format!("{at}.pool: a subscription is Google's: it has no pool"));
+        } else if !google && !has("pool") {
+            errs.push(format!("{at}.pool: required"));
         }
         if has("group") && !has("stream") {
             errs.push(format!("{at}.group: it goes with a stream"));
@@ -876,7 +888,7 @@ fn from_tree(tree: &Json, has_module: &dyn Fn(&str) -> bool) -> Result<Manifest,
         }
         processes.get_mut(&t).unwrap().subscribers = all;
     }
-    sources(&mut processes, &mut pools, &mut errs);
+    sources(&mut processes, &mut pools, &secrets, &mut errs);
     // Nothing declared that nothing can reach. (A source runs by itself.)
     for (n, (ty, _)) in &procs {
         if let Some(p) = processes.get(n).filter(|p| *ty != "pool" && p.kind != crate::source::KIND.name) {

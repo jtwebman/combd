@@ -40,6 +40,13 @@
   than one write a second to one object, so combd speaks its own form of the
   API there. S3 and R2 work as before. It's tested on a server that follows
   Google's documents, and not yet on a real bucket.
+- Google Pub/Sub as a [source](docs/src/sources.md#google-pubsub): a source with
+  a `subscription`, and a service account's `key` as a secret. Messages come at
+  least once, and those with the same ordering key one at a time and in order.
+  It's tested on a server that follows Google's documents, and not yet on the
+  real one. `examples/sales`.
+- `sources_down` in the stats: sources that should read on this node and can't.
+  It counts Redis's and Postgres's too.
 - A listing of the bucket that says there's more, but not from where, is an
   error. It was taken for the whole list.
 - `redis::resp` in `combd-sdk`, and a session's `resp`: commands and answers in
