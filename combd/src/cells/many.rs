@@ -73,6 +73,10 @@ impl Many {
         Many { gen, proc, max, reqs: HashMap::new(), tickets: HashMap::new(), queue: VecDeque::new(), running: 0 }
     }
 
+    pub(super) fn waits(&self, gen: u64, ticket: u64) -> bool {
+        self.gen == gen && self.tickets.contains_key(&ticket)
+    }
+
     pub(super) fn part_way(&self) -> bool {
         !self.reqs.is_empty()
     }
@@ -104,6 +108,8 @@ struct Stretch {
     out: Vec<WsOut>,
     timers: Vec<(u64, u64)>,
     closes: Vec<u64>,
+    /// `fetch`es in `out`: who waits for each.
+    fetches: Vec<CallTo>,
     /// Queries on handles the request doesn't have.
     refused: Vec<(u64, Vec<u8>)>,
     wrote: bool,
@@ -234,7 +240,7 @@ impl<E: Engine> CellLoop<'_, E> {
         if let Some(p) = m.reqs.get_mut(&m.running).filter(|p| !p.first) {
             p.q.open = p.q.open.saturating_sub(1);
         }
-        let mut s = Stretch { answers: vec![], out: vec![], timers: vec![], closes: vec![], refused: vec![], wrote: false, wake: None, dirty: false, jobs: false };
+        let mut s = Stretch { answers: vec![], out: vec![], timers: vec![], closes: vec![], fetches: vec![], refused: vec![], wrote: false, wake: None, dirty: false, jobs: false };
         let (mut ops, mut later) = (vec![], vec![]);
         for a in actions {
             match a {
@@ -260,7 +266,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 }
                 EvAction::Send(msg) => later.push(WsOut::Message(msg)),
-                EvAction::Start(..) | EvAction::Cut(_) => {}
+                EvAction::Start(..) | EvAction::Cut(_) | EvAction::Stream(..) => {}
                 EvAction::PgClose(req, h) => {
                     if let Some(p) = m.reqs.get_mut(&req).filter(|p| p.q.handles.contains(&h)) {
                         p.q.handles.retain(|&x| x != h);
@@ -289,7 +295,10 @@ impl<E: Engine> CellLoop<'_, E> {
                     continue;
                 }
                 AsyncOp::Call(msg) => WsOut::Call(to, msg),
-                AsyncOp::Fetch(r) => WsOut::Db(to, DbAsk::Fetch(r)),
+                AsyncOp::Fetch(r) => {
+                    s.fetches.push(to);
+                    WsOut::Db(to, DbAsk::Fetch(r))
+                }
                 AsyncOp::PgOpen(r) => WsOut::Db(to, DbAsk::Open(r)),
                 AsyncOp::PgQuery(0, r) => WsOut::Db(to, DbAsk::Query(r)),
                 AsyncOp::PgQuery(h, r) if m.reqs[&req].q.handles.contains(&h) => WsOut::Db(to, DbAsk::QueryOn(h, r)),
@@ -300,6 +309,10 @@ impl<E: Engine> CellLoop<'_, E> {
                 // An object's bodies are whole: there's no stream.
                 AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => {
                     s.refused.push((ticket, vec![WHOLE_EV]));
+                    continue;
+                }
+                AsyncOp::Stream(..) => {
+                    s.refused.push((ticket, vec![GONE_EV]));
                     continue;
                 }
             });
@@ -432,6 +445,7 @@ impl<E: Engine> CellLoop<'_, E> {
         for h in s.closes {
             self.pg_close(h);
         }
+        self.fetching.extend(s.fetches);
         // (Or stopped while this ran.)
         self.many_reap(name, |p| p.q.stopped || p.q.responded && p.q.open == 0);
     }

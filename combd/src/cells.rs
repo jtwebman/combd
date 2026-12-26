@@ -10,10 +10,10 @@ use crate::app::{App, ForCells, Sleep};
 use crate::cpu::{self, Cpu};
 use crate::jobs::{self, Note, Settled};
 use crate::engine::{CellVm, Engine, Outcome};
-use crate::host::{now_ms, AsyncOp, EvAction, HostState, WsOut};
+use crate::host::{fetch_id, now_ms, AsyncOp, EvAction, FetchOp, HostState, WsOut};
 use crate::msg::{frame, unframe, CellReq, Reply};
 use crate::http::{json_err, owner, session_sock, ws_accepted, Origin, ALARM_BACKOFF_MS, ALARM_TRIES, MAX_EV_TICKETS, ROUND, SLICE_TIME, SQUEEZED_IDLE, TICK};
-use crate::line::{Asked, Back, CallTo, DbAsk, Down, End, Up};
+use crate::line::{FETCH, Asked, Back, CallTo, DbAsk, Down, End, Up};
 use mio::{Events, Interest, Poll, Token};
 use std::sync::mpsc::Receiver;
 use crate::own::{self, Act};
@@ -319,8 +319,10 @@ enum FlowDo {
     Whole(u64),
     Start(Vec<u8>),
     Cut,
-    /// It cancelled this ticket (maybe not a stream's).
-    Forget(u64),
+    /// It cancelled this ticket (maybe not a stream's), its request's.
+    Forget(u64, u64),
+    /// For a request, on a fetch's handle; and the ticket, if it waits.
+    Fetch(u64, Option<u64>, u64, FetchOp),
 }
 
 enum EvCall {
@@ -482,7 +484,11 @@ struct Job {
     answers: Sender<(u64, Vec<u8>)>,
 }
 
-/// A worker's request whose bodies are streams (`stream_mb`).
+/// Streaming fetches one request may have open.
+const MAX_FETCHES: usize = 100;
+
+/// A worker's request whose bodies are streams (`stream_mb`); or a fetch that
+/// streams, where the server's answer is `rx`, and the request's body `tx`.
 struct Flow<E: Engine> {
     /// The request's body, from the node; the answer's, to it.
     rx: stream::Rx,
@@ -497,6 +503,42 @@ struct Flow<E: Engine> {
     read: Option<(FlowTo<E>, usize)>,
     /// Who waits for these bytes to go, and how many of them have.
     write: Option<(FlowTo<E>, Vec<u8>, usize)>,
+    fetch: Option<Fetching<E>>,
+    /// Joined to another stream (`flow_pipe`): where the rest of what's read
+    /// here goes, and where what's written here comes from.
+    to: Option<u64>,
+    from: Option<u64>,
+    /// Its cell is done, and what's piped to its answer goes on.
+    done: bool,
+}
+
+/// What only a fetch has.
+struct Fetching<E: Engine> {
+    /// The client's request it's for: it stops if that client goes.
+    by: Option<u64>,
+    /// Its answer's status and headers, or why there's none; and who waits
+    /// for them.
+    head: Option<Vec<u8>>,
+    asks: Option<FlowTo<E>>,
+    /// The cell has written all of the request's body.
+    ended: bool,
+    /// And the node knows, or takes no more: the fetch is over.
+    shut: bool,
+}
+
+impl<E: Engine> Flow<E> {
+    /// `by`: a fetch's (`Fetching::by`).
+    fn new(by: Option<Option<u64>>) -> Flow<E> {
+        let fetch = by.map(|by| Fetching { by, head: None, asks: None, ended: false, shut: false });
+        Flow { rx: Default::default(), tx: Default::default(), started: fetch.is_some(), gone: false, cut: false, read: None, write: None, fetch, to: None, from: None, done: false }
+    }
+
+    /// A cell waits on it. (Not for the answer to what it hasn't finished
+    /// asking: that could be for good.)
+    fn waited_on(&self) -> bool {
+        let asked = self.fetch.as_ref().is_none_or(|x| x.ended || self.from.is_some());
+        self.write.is_some() || asked && (self.read.is_some() || self.fetch.as_ref().is_some_and(|x| x.asks.is_some()))
+    }
 }
 
 /// Who waits on a stream: a cell that's paused, or an event cell's ticket.
@@ -506,12 +548,15 @@ enum FlowTo<E: Engine> {
 }
 
 enum Want {
+    /// A fetch's answer's head.
+    Head,
     Read(usize),
     Write(Vec<u8>),
 }
 
 /// How it went.
 enum Went {
+    Head(Vec<u8>),
     Read(Vec<u8>),
     Wrote(usize),
     End,
@@ -524,6 +569,9 @@ const GONE: u64 = u32::MAX as u64;
 const GONE_EV: u8 = 2;
 /// And: its request has no streams. Its bodies are whole.
 const WHOLE_EV: u8 = 3;
+/// A fetch's head when there's no fetch. (The request may have gone out.)
+const NO_FETCH: &str = r#"{"error":"no such fetch: it was closed, or its request has 100 open","kind":"bad","sent":true}"#;
+const CLIENT_GONE: &str = r#"{"error":"the client is gone, so its fetch stopped","kind":"failed","sent":true}"#;
 
 /// A Durable Object in memory.
 struct Object<E: Engine> {
@@ -713,6 +761,8 @@ pub(crate) struct CellLoop<'a, E: Engine> {
     next_job: u64,
     /// Requests whose bodies are streams, by token.
     flows: HashMap<u64, Flow<E>>,
+    /// Who waits for each `fetch` that's at work (`fetches_left`).
+    fetching: HashSet<CallTo>,
     /// The cells': each handle's object (it outlives requests), or `None`
     /// for a stateless request's (it closes when the request ends), and
     /// how long it may sit unused.
@@ -770,6 +820,7 @@ impl<'a, E: Engine> CellLoop<'a, E> {
             jobs: HashMap::new(),
             next_job: 0,
             flows: HashMap::new(),
+            fetching: HashSet::new(),
             pg_of: HashMap::new(),
             ev_mode: vec![],
             ev: vec![],
@@ -1019,6 +1070,7 @@ impl<E: Engine> CellLoop<'_, E> {
 
     fn round_end(&mut self) {
         self.wake_ready();
+        self.fetches_left();
     }
 
     /// An answer is ready (after the output gate): send it, then do the
@@ -1037,10 +1089,23 @@ impl<E: Engine> CellLoop<'_, E> {
     fn answer(&mut self, origin: Origin, reply: Reply) -> std::io::Result<()> {
         match origin {
             Origin::Token(token) => {
+                // What's piped to it goes on without its cell.
+                if let Some(f) = self.flows.get_mut(&token).filter(|f| f.started && !f.cut && !f.gone && f.from.is_some()) {
+                    f.done = true;
+                    if let Some((to, _)) = f.read.take() {
+                        self.flow_tell(to, Went::Gone);
+                    }
+                    self.flow_go(token);
+                    return Ok(());
+                }
                 self.cancelled.remove(&token);
                 let Some(f) = self.flows.remove(&token) else { return self.up(Up::Answer { token, reply }) };
-                // An event cell may answer with some of it still to go.
-                let end = if f.cut || f.write.is_some() { stream::End::Cut } else { stream::End::Whole };
+                for h in f.from.into_iter().chain(f.to) {
+                    self.fetch_close(h);
+                }
+                // An event cell may answer with some of it still to go. (And
+                // one that was piped here, and isn't done, never will be.)
+                let end = if f.cut || f.write.is_some() || f.from.is_some() { stream::End::Cut } else { stream::End::Whole };
                 for to in f.read.map(|r| r.0).into_iter().chain(f.write.map(|w| w.0)) {
                     self.flow_tell(to, Went::Gone);
                 }
@@ -1183,6 +1248,10 @@ impl<E: Engine> CellLoop<'_, E> {
                         let want = match op {
                             AsyncOp::BodyRead(cap) => Want::Read(cap),
                             AsyncOp::AnswerWrite(b) => Want::Write(b),
+                            AsyncOp::Stream(h, op) => {
+                                flows.push((None, FlowDo::Fetch(req, Some(ticket), h, op)));
+                                continue;
+                            }
                             op => {
                                 ops.push((req, ticket, op));
                                 continue;
@@ -1192,6 +1261,7 @@ impl<E: Engine> CellLoop<'_, E> {
                     }
                 }
                 EvAction::Start(req, head) => flows.extend(inst.reqs.get(&req).map(|q| (q.stream(), FlowDo::Start(head)))),
+                EvAction::Stream(req, h, op) => flows.push((None, FlowDo::Fetch(req, None, h, op))),
                 EvAction::Cut(req) => flows.extend(inst.reqs.get(&req).map(|q| (q.stream(), FlowDo::Cut))),
                 EvAction::Cancel(req, ticket) => {
                     // Its own requests' only. One that's back already (its
@@ -1201,7 +1271,7 @@ impl<E: Engine> CellLoop<'_, E> {
                         ops.retain(|&(_, t, _)| t != ticket);
                         if let Some(q) = inst.reqs.get_mut(&req) {
                             q.open = q.open.saturating_sub(1);
-                            flows.push((q.stream(), FlowDo::Forget(ticket)));
+                            flows.push((q.stream(), FlowDo::Forget(req, ticket)));
                         }
                     }
                 }
@@ -1225,7 +1295,13 @@ impl<E: Engine> CellLoop<'_, E> {
                     self.flow_start(k, head);
                 }
                 (FlowDo::Cut, Some(k)) => self.flow_cut(k),
-                (FlowDo::Forget(ticket), Some(k)) => self.flow_forget(k, to(ticket)),
+                (FlowDo::Forget(req, ticket), k) => {
+                    let its = self.ev[i].as_ref().and_then(|e| e.reqs.get(&req)).map_or(vec![], |q| q.handles.clone());
+                    for k in k.into_iter().chain(its) {
+                        self.flow_forget(k, to(ticket));
+                    }
+                }
+                (FlowDo::Fetch(req, ticket, h, op), _) => self.ev_fetch(i, req, ticket.map(to), h, op),
                 _ => {}
             }
         }
@@ -1264,9 +1340,40 @@ impl<E: Engine> CellLoop<'_, E> {
                 }
                 DbAsk::QueryOn(h, r)
             }
-            AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) => unreachable!("a stream's: `ev_finish` did it"),
+            AsyncOp::BodyRead(_) | AsyncOp::AnswerWrite(_) | AsyncOp::Stream(..) => unreachable!("a stream's: `ev_finish` did it"),
         };
+        self.db_up(to, proc, ask);
+    }
+
+    fn db_up(&mut self, to: CallTo, proc: usize, ask: DbAsk) {
+        if let DbAsk::Fetch(_) = ask {
+            self.fetching.insert(to);
+        }
         let _ = self.up(Up::Db { to, proc, ask });
+    }
+
+    /// Stop the fetches that nobody waits for now, whatever became of who
+    /// did: cancelled, stopped, out of time, crashed.
+    fn fetches_left(&mut self) {
+        if self.fetching.is_empty() {
+            return;
+        }
+        let mut all = std::mem::take(&mut self.fetching);
+        all.retain(|&to| {
+            let there = match to {
+                CallTo::Park(p) => self.parked.get(&p).is_some_and(|w| self.of(w).is_some()),
+                CallTo::Ev(many::MANY, gen, t) => self.many.get(&gen).and_then(|n| self.objects.get(n)?.many.as_ref()).is_some_and(|m| m.waits(gen, t)),
+                CallTo::Ev(i, gen, t) => self.ev.get(i).and_then(Option::as_ref).is_some_and(|e| e.gen == gen && e.tickets.contains_key(&t)),
+            };
+            if !there {
+                if let CallTo::Park(p) = to {
+                    self.parked.remove(&p);
+                }
+                let _ = self.up(Up::FetchStop(to));
+            }
+            there
+        });
+        self.fetching = all;
     }
 
     /// An async call is back: queue its event for the instance.
@@ -1349,8 +1456,10 @@ impl<E: Engine> CellLoop<'_, E> {
             let mut over = vec![];
             for (&id, q) in inst.reqs.iter_mut() {
                 // What a stream waits for its client isn't the request's
-                // time: the node gives up on a client that does nothing.
-                if q.stream().and_then(|k| self.flows.get(&k)).is_some_and(|f| f.read.is_some() || f.write.is_some()) {
+                // time: the node gives up on a client that does nothing. Nor
+                // is what its fetches wait for a server that does.
+                let waits = |k: &u64| self.flows.get(k).is_some_and(Flow::waited_on);
+                if q.stream().is_some_and(|k| waits(&k) || q.handles.iter().any(waits)) {
                     q.start = now;
                 }
                 if !q.responded && (q.stopped || q.start.elapsed() > answer_in) {
@@ -1401,6 +1510,9 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// Close a database handle: its connection is reset and goes back.
     fn pg_close(&mut self, h: u64) {
+        if h & FETCH != 0 {
+            return self.fetch_close(h);
+        }
         let Some((obj, _)) = self.pg_of.remove(&h) else { return };
         if let Some(n) = obj {
             if let Some(o) = self.objects.get_mut(&n) {
@@ -1431,6 +1543,9 @@ impl<E: Engine> CellLoop<'_, E> {
         if matches!(op, DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_)) {
             return self.flow_op(w, op);
         }
+        if let DbOp::Stream(h, op) = op {
+            return self.fetch_op(w, h, op);
+        }
         let Some((_, proc, obj, pg)) = self.of(&w) else { return };
         // A call to another process: nothing to do with the database.
         if let DbOp::Call(msg) = op {
@@ -1447,7 +1562,7 @@ impl<E: Engine> CellLoop<'_, E> {
             None => pg.contains(&h),
         };
         let ask = match op {
-            DbOp::Call(_) | DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_) => unreachable!("handled above"),
+            DbOp::Call(_) | DbOp::Stream(..) | DbOp::BodyRead(_) | DbOp::AnswerStart(_) | DbOp::AnswerWrite(_) => unreachable!("handled above"),
             DbOp::Open(_) if obj.is_some_and(|n| self.sessions.contains_key(n)) => {
                 return self.db_resume(w, 0, fail("pg_open: a socket process uses pooled queries (pg_query with no handle)".into()));
             }
@@ -1477,7 +1592,7 @@ impl<E: Engine> CellLoop<'_, E> {
         self.next_park += 1;
         let park = self.next_park;
         self.parked.insert(park, w);
-        let _ = self.up(Up::Db { to: CallTo::Park(park), proc, ask });
+        self.db_up(CallTo::Park(park), proc, ask);
     }
 
     /// Its object was dropped while it ran, and may be here again, restored:
@@ -1576,6 +1691,193 @@ impl<E: Engine> CellLoop<'_, E> {
         self.flow_want(Some(token), FlowTo::Cell(w), want);
     }
 
+    /// A paused cell's call on a streaming fetch: `h` must be its request's.
+    fn fetch_op(&mut self, mut w: Waiter<E>, h: u64, op: FetchOp) {
+        let Some((origin, proc, obj, pg)) = self.of(&w) else { return };
+        let (own, may) = (pg.contains(&h), obj.is_none() && pg.len() < MAX_FETCHES);
+        let by = if let Origin::Token(k) = origin { Some(k) } else { None };
+        let want = match op {
+            FetchOp::Open(_) if !may => return self.db_resume(w, 0, vec![]),
+            FetchOp::Open(_) => {
+                let h = fetch_id();
+                if let Some(pg) = self.pg_mut(&mut w) {
+                    pg.push(h);
+                }
+                self.fetch_do(by, proc, h, op);
+                return self.db_resume(w, h ^ FETCH, vec![]);
+            }
+            FetchOp::PipeBody | FetchOp::PipeAnswer => {
+                let ok = by.is_some_and(|k| self.fetch_pipe(k, own.then_some(h), op == FetchOp::PipeBody));
+                return self.db_resume(w, if ok { 0 } else { GONE }, vec![]);
+            }
+            FetchOp::End | FetchOp::Close => {
+                if let (Some(pg), FetchOp::Close) = (self.pg_mut(&mut w), &op) {
+                    pg.retain(|&x| x != h);
+                }
+                if own {
+                    self.fetch_do(by, proc, h, op);
+                }
+                return self.db_resume(w, if own { 0 } else { GONE }, vec![]);
+            }
+            FetchOp::Write(b) => Want::Write(b),
+            FetchOp::Answer => Want::Head,
+            FetchOp::Read(cap) => Want::Read(cap),
+        };
+        // It can't write while it waits for the answer, so that was all.
+        if own && !matches!(want, Want::Write(_)) {
+            self.fetch_do(by, proc, h, FetchOp::End);
+        }
+        // It waits with the parked, where a stop finds it.
+        self.next_park += 1;
+        let park = self.next_park;
+        self.parked.insert(park, w);
+        self.flow_want(own.then_some(h), FlowTo::Ev(CallTo::Park(park)), want);
+    }
+
+    /// An event cell's, for request `req`.
+    fn ev_fetch(&mut self, i: usize, req: u64, to: Option<CallTo>, h: u64, op: FetchOp) {
+        let Some(e) = self.ev[i].as_mut() else { return };
+        let proc = e.proc;
+        let Some(q) = e.reqs.get_mut(&req) else { return };
+        let own = q.handles.contains(&h);
+        let by = if let Origin::Token(k) = q.origin { Some(k) } else { None };
+        let want = match op {
+            FetchOp::Write(b) => Want::Write(b),
+            FetchOp::Answer => Want::Head,
+            FetchOp::Read(cap) => Want::Read(cap),
+            FetchOp::PipeBody | FetchOp::PipeAnswer => {
+                if let Some(k) = by {
+                    self.fetch_pipe(k, own.then_some(h), op == FetchOp::PipeBody);
+                }
+                return;
+            }
+            op => {
+                match op {
+                    FetchOp::Open(_) if q.handles.len() < MAX_FETCHES => q.handles.push(h),
+                    FetchOp::Close if own => q.handles.retain(|&x| x != h),
+                    FetchOp::End if own => {}
+                    _ => return,
+                }
+                return self.fetch_do(by, proc, h, op);
+            }
+        };
+        if let Some(to) = to {
+            self.flow_want(own.then_some(h), FlowTo::Ev(to), want);
+        }
+    }
+
+    /// What doesn't wait: a fetch opens, its request's body is all written,
+    /// or it's done with.
+    fn fetch_do(&mut self, by: Option<u64>, proc: usize, h: u64, op: FetchOp) {
+        match op {
+            FetchOp::Open(msg) => {
+                // (Its client may have left already.)
+                let gone = by.is_some_and(|t| self.cancelled.contains(&t));
+                self.flows.insert(h, Flow { gone, ..Flow::new(Some(by)) });
+                if gone {
+                    return;
+                }
+                let _ = self.up(Up::FetchOpen { token: h, by, proc, msg });
+            }
+            FetchOp::End => {
+                // (What's piped to it has an end of its own.)
+                if let Some(x) = self.flows.get_mut(&h).filter(|f| f.from.is_none()).and_then(|f| f.fetch.as_mut()) {
+                    x.ended = true;
+                }
+                self.flow_go(h);
+            }
+            _ => self.fetch_close(h),
+        }
+    }
+
+    /// A fetch and its request's client are joined, one way: the rest of what
+    /// the one sends is the rest of what the other gets, and so is its end.
+    /// False: they can't be, and what was to get the rest breaks off.
+    fn fetch_pipe(&mut self, client: u64, h: Option<u64>, body: bool) -> bool {
+        let (src, dst) = if body { (Some(client), h) } else { (h, Some(client)) };
+        let from = src.filter(|k| self.flows.get(k).is_some_and(|f| !f.gone && f.to.is_none() && f.read.is_none()));
+        let Some((dst, f)) = dst.and_then(|k| Some((k, self.flows.get_mut(&k)?))) else { return false };
+        let ready = f.started && !f.gone && !f.cut && f.from.is_none() && f.write.is_none() && !f.fetch.as_ref().is_some_and(|x| x.ended);
+        let Some(src) = from.filter(|_| ready) else {
+            f.cut = true;
+            if let Some(x) = &mut f.fetch {
+                x.ended = true;
+            }
+            self.flow_go(dst);
+            return false;
+        };
+        f.from = Some(src);
+        self.flows.get_mut(&src).unwrap().to = Some(dst);
+        self.pump(src);
+        true
+    }
+
+    /// What has come for `src` goes on to the stream it's piped to, as far as
+    /// there's room there.
+    fn pump(&mut self, src: u64) {
+        loop {
+            let Some(dst) = self.flows.get(&src).and_then(|f| f.to) else { return };
+            let [Some(f), Some(t)] = self.flows.get_disjoint_mut([&src, &dst]) else { return };
+            if t.gone || t.cut || t.fetch.as_ref().is_some_and(|x| x.shut || x.ended) {
+                return; // it takes no more
+            }
+            let end = match f.rx.read(t.tx.room()) {
+                _ if f.gone => stream::End::Cut,
+                stream::Got::Bytes(b, _) if b.is_empty() => return,
+                stream::Got::Bytes(bytes, n) => {
+                    t.tx.take(bytes.len());
+                    if n > 0 {
+                        self.ups.push_back(Up::BodyMore { token: src, n });
+                    }
+                    self.ups.push_back(Up::AnswerBytes { token: dst, bytes });
+                    continue;
+                }
+                stream::Got::Wait => return,
+                stream::Got::End(e) => e,
+            };
+            t.cut = end == stream::End::Cut;
+            if let Some(x) = &mut t.fetch {
+                x.ended = true;
+                return self.flow_go(dst);
+            }
+            // The answer is over once its cell is, too.
+            if t.done {
+                self.pipe_over(dst, end);
+            }
+            return;
+        }
+    }
+
+    /// An answer that went on without its cell is over.
+    fn pipe_over(&mut self, client: u64, end: stream::End) {
+        self.cancelled.remove(&client);
+        let Some(f) = self.flows.remove(&client) else { return };
+        let _ = self.up(Up::AnswerEnd { token: client, end });
+        for h in f.from.into_iter().chain(f.to) {
+            self.fetch_close(h);
+        }
+    }
+
+    /// A fetch is done with, wherever it is: the node stops it. But not while
+    /// its answer goes to the client by itself.
+    fn fetch_close(&mut self, h: u64) {
+        let client = self.flows.get(&h).and_then(|f| f.to).and_then(|k| self.flows.get(&k));
+        if client.is_some_and(|c| c.started && !c.cut && !c.gone) {
+            return;
+        }
+        let Some(mut f) = self.flows.remove(&h) else { return };
+        // (Its client left: it's stopped already.)
+        if !f.gone {
+            let _ = self.up(Up::FetchClose(h));
+        }
+        if let Some(to) = f.fetch.as_mut().and_then(|x| x.asks.take()) {
+            self.flow_tell(to, Went::Head(NO_FETCH.into()));
+        }
+        for to in f.read.map(|r| r.0).into_iter().chain(f.write.map(|w| w.0)) {
+            self.flow_tell(to, Went::Gone);
+        }
+    }
+
     /// A stream's answer begins. False: there's no stream, or nobody there.
     fn flow_start(&mut self, token: u64, head: Vec<u8>) -> bool {
         let Some(f) = self.flows.get_mut(&token).filter(|f| !f.started && !f.gone) else { return false };
@@ -1590,11 +1892,16 @@ impl<E: Engine> CellLoop<'_, E> {
     fn flow_want(&mut self, token: Option<u64>, to: FlowTo<E>, want: Want) {
         let flow = token.and_then(|k| Some((k, self.flows.get_mut(&k)?)));
         let k = match (flow, want) {
-            (Some((k, f)), Want::Read(cap)) if cap > 0 && f.read.is_none() => {
+            (Some((k, f)), Want::Read(cap)) if cap > 0 && f.read.is_none() && f.to.is_none() => {
                 f.read = Some((to, cap));
                 k
             }
-            (Some((k, f)), Want::Write(b)) if f.started && !f.cut && f.write.is_none() => {
+            (Some((k, f)), Want::Head) if f.fetch.as_ref().is_some_and(|x| x.asks.is_none()) => {
+                f.fetch.as_mut().unwrap().asks = Some(to);
+                k
+            }
+            (_, Want::Head) => return self.flow_tell(to, Went::Head(NO_FETCH.into())),
+            (Some((k, f)), Want::Write(b)) if f.started && !f.cut && f.write.is_none() && f.from.is_none() && !f.fetch.as_ref().is_some_and(|x| x.ended) => {
                 f.write = Some((to, b, 0));
                 k
             }
@@ -1609,6 +1916,10 @@ impl<E: Engine> CellLoop<'_, E> {
     /// now is done.
     fn flow_go(&mut self, token: u64) {
         let Some(f) = self.flows.get_mut(&token) else { return };
+        // Nobody else would end it.
+        if f.done && (f.cut || f.gone) {
+            return self.pipe_over(token, stream::End::Cut);
+        }
         let (mut ups, mut told) = (vec![], vec![]);
         if let Some((to, cap)) = f.read.take() {
             match f.rx.read(cap) {
@@ -1624,11 +1935,12 @@ impl<E: Engine> CellLoop<'_, E> {
             }
         }
         if let Some((to, b, sent)) = f.write.take() {
-            let n = if f.gone { 0 } else { f.tx.take(b.len() - sent) };
+            let gone = f.gone || f.fetch.as_ref().is_some_and(|x| x.shut);
+            let n = if gone { 0 } else { f.tx.take(b.len() - sent) };
             if n > 0 {
                 ups.push(Up::AnswerBytes { token, bytes: b[sent..sent + n].to_vec() });
             }
-            if f.gone {
+            if gone {
                 told.push((to, Went::Gone));
             } else if sent + n == b.len() {
                 told.push((to, Went::Wrote(b.len())));
@@ -1636,7 +1948,23 @@ impl<E: Engine> CellLoop<'_, E> {
                 f.write = Some((to, b, sent + n));
             }
         }
+        if let Some(x) = &mut f.fetch {
+            if x.ended && !x.shut && !f.gone && f.write.is_none() {
+                x.shut = true;
+                ups.push(Up::AnswerEnd { token, end: if f.cut { stream::End::Cut } else { stream::End::Whole } });
+            }
+            if x.head.is_none() && f.gone {
+                x.head = Some(CLIENT_GONE.into());
+            }
+            if let (Some(head), Some(to)) = (&x.head, x.asks.take_if(|_| x.head.is_some())) {
+                told.push((to, Went::Head(head.clone())));
+            }
+        }
+        let piped = [f.to.map(|_| token), f.from];
         self.ups.extend(ups);
+        for src in piped.into_iter().flatten() {
+            self.pump(src);
+        }
         for (to, went) in told {
             self.flow_tell(to, went);
         }
@@ -1644,9 +1972,14 @@ impl<E: Engine> CellLoop<'_, E> {
 
     fn flow_tell(&mut self, to: FlowTo<E>, went: Went) {
         match to {
+            FlowTo::Ev(CallTo::Park(p)) => {
+                if let Some(w) = self.parked.remove(&p).filter(|w| self.of(w).is_some()) {
+                    self.flow_tell(FlowTo::Cell(w), went);
+                }
+            }
             FlowTo::Cell(w) => {
                 let (value, out) = match went {
-                    Went::Read(b) => (b.len() as u64, b),
+                    Went::Read(b) | Went::Head(b) => (b.len() as u64, b),
                     Went::Wrote(n) => (n as u64, vec![]),
                     Went::End => (0, vec![]),
                     Went::Gone => (GONE, vec![]),
@@ -1654,6 +1987,7 @@ impl<E: Engine> CellLoop<'_, E> {
                 self.db_resume(w, value, out);
             }
             FlowTo::Ev(to) => self.defer(to, match went {
+                Went::Head(b) => b,
                 Went::Read(b) => [&[0], &b[..]].concat(),
                 Went::Wrote(_) => vec![0],
                 Went::End => vec![1],
@@ -1666,6 +2000,7 @@ impl<E: Engine> CellLoop<'_, E> {
     fn flow_cut(&mut self, token: u64) {
         if let Some(f) = self.flows.get_mut(&token) {
             f.cut = true;
+            self.flow_go(token);
         }
     }
 
@@ -1684,6 +2019,9 @@ impl<E: Engine> CellLoop<'_, E> {
         }
         if matches!(f.write, Some((FlowTo::Ev(t), ..)) if t == ticket) {
             (f.write, f.cut) = (None, true);
+        }
+        if let Some(x) = &mut f.fetch {
+            x.asks.take_if(|a| matches!(a, FlowTo::Ev(t) if *t == ticket));
         }
     }
 
@@ -1839,6 +2177,9 @@ impl<E: Engine> CellLoop<'_, E> {
 
     /// The cells' side of the line (`line.rs`): what the node tells them.
     fn on_down(&mut self, m: Down) {
+        if let Down::Back { to, .. } = &m {
+            self.fetching.remove(to);
+        }
         match m {
             Down::SockOpen(sock) => {
                 self.socks_open.insert(sock);
@@ -1855,7 +2196,19 @@ impl<E: Engine> CellLoop<'_, E> {
             Down::Back { to: CallTo::Park(park), back } => self.db_done(park, back),
             Down::Back { to: CallTo::Ev(i, gen, ticket), back } => self.ev_done(i, gen, ticket, back),
             Down::Body { token, bytes } => self.flow_down(token, |f| f.rx.came(&bytes)),
-            Down::BodyEnd { token, end } => self.flow_down(token, |f| f.rx.ended(end)),
+            Down::BodyEnd { token, end } => self.flow_down(token, |f| {
+                // A fetch that's over takes no more of its request either.
+                if let Some(x) = &mut f.fetch {
+                    x.shut = true;
+                }
+                f.rx.ended(end)
+            }),
+            Down::Fetched { token, head } => self.flow_down(token, |f| {
+                if let Some(x) = &mut f.fetch {
+                    x.head = Some(head);
+                }
+                Ok(())
+            }),
             Down::AnswerMore { token, n } => self.flow_down(token, |f| f.tx.more(n)),
             Down::Cancel(t) => {
                 self.cancelled.insert(t);
@@ -1865,6 +2218,16 @@ impl<E: Engine> CellLoop<'_, E> {
                     (f.gone, f.rx) = (true, stream::Rx::default());
                     Ok(())
                 });
+                // And its fetches stop, those that stream. (A whole one goes
+                // on, as the request itself does: it may be a payment.)
+                let its: Vec<u64> = self.flows.iter().filter(|(_, f)| f.fetch.as_ref().is_some_and(|x| x.by == Some(t))).map(|(&k, _)| k).collect();
+                for k in its {
+                    let _ = self.up(Up::FetchClose(k));
+                    self.flow_down(k, |f| {
+                        (f.gone, f.rx) = (true, stream::Rx::default());
+                        Ok(())
+                    });
+                }
             }
             Down::Stop(all) => self.stop(all),
             Down::Seal { name, act, image } => self.seal(name, act, image),
@@ -2742,7 +3105,7 @@ impl<E: Engine> CellLoop<'_, E> {
     fn run_worker(&mut self, origin: Origin, p: usize, req: CellReq, stream: bool) -> std::io::Result<()> {
         if self.app.procs[p].stream_max > 0 {
             if let (Origin::Token(k), true) = (origin, stream) {
-                self.flows.insert(k, Flow { rx: Default::default(), tx: Default::default(), started: false, gone: false, cut: false, read: None, write: None });
+                self.flows.insert(k, Flow::new(None));
             }
         }
         if let Some(cfg) = self.app.procs[p].cpu {
