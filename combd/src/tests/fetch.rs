@@ -318,6 +318,57 @@ fn private_addresses_need_both_() {
     settled(&f);
 }
 
+/// Clouds' metadata services, and some of them as other addresses hold them:
+/// mapped, by NAT64 (its own prefix, and ones networks pick).
+pub const METADATA: &[&str] = &[
+    "169.254.169.254", "169.254.169.252", "169.254.170.2", "169.254.170.23", "169.254.42.42", "169.254.0.23", "100.100.100.200", "168.63.129.16", "192.0.0.192",
+    "fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254", "fd00:42::42", "fd00:a9fe:a9fe::1", "fd00:c1::a9fe:a9fe", "fe80::a9fe:a9fe",
+    "::ffff:169.254.169.254", "::ffff:100.100.100.200", "::ffff:168.63.129.16", "::169.254.169.254", "64:ff9b::a9fe:a9fe", "64:ff9b::a9fe:aa02", "64:ff9b:1::a9fe:a9fe", "fd12:3456::a9fe:a9fe", "2606:4700::6464:64c8",
+];
+
+/// No list opens one: not `*`, not a network the app names and the owner
+/// allows, and not a sidecar at one. What's beside them in those lists is
+/// open as before.
+#[test]
+fn a_clouds_metadata_is_never_reached() {
+    each_way(EACH, a_clouds_metadata_is_never_reached_);
+}
+
+fn a_clouds_metadata_is_never_reached_() {
+    let all = "0.0.0.0/0, ::/0, 169.254.169.254, fd20:ce::254";
+    let list = ["*", "0.0.0.0/0", "::/0", "169.254.169.254", "fd20:ce::254"];
+    for ip in METADATA {
+        assert!(metadata(ip.parse().unwrap()), "{ip}");
+        let at = if ip.contains(':') { format!("http://[{ip}]") } else { format!("http://{ip}") };
+        let f = Arc::new(Fetcher::new(all, Limits::default()).sidecars(&format!("rec={at}:80 *")));
+        for ask in [json!({ "url": format!("{at}/latest/"), "timeout_ms": 1000 }), json!({ "url": "/", "sidecar": "rec", "timeout_ms": 1000 })] {
+            let (r, _) = send(&f, &[&list[..], &["sidecar:rec"]].concat(), ask, b"");
+            assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("denied"), Some(false)), "{ip}: {r}");
+        }
+        settled(&f);
+    }
+    let own = [net("0.0.0.0/0").unwrap(), net("::/0").unwrap()];
+    for ip in ["10.0.0.5", "169.254.1.1", "169.254.169.253", "100.100.100.201", "168.63.129.17", "fc00::1", "fd00:ec2::253", "fd20:ce::1", "fe80::1", "64:ff9b::a00:1"] {
+        let ip = ip.parse().unwrap();
+        assert!(!metadata(ip) && open_to(&rules(&list), &own, ip, 80), "{ip}");
+    }
+    // By names that lead there. (The system reads these as 169.254.169.254.)
+    for host in ["2852039166", "0xa9fea9fe", "169.254.43518", "0251.0376.0251.0376"] {
+        let f = Arc::new(Fetcher::new(all, Limits::default()));
+        let (r, _) = send(&f, &["*", "0.0.0.0/0"], json!({ "url": format!("http://{host}/latest/"), "timeout_ms": 1000 }), b"");
+        assert!(matches!(r["kind"].as_str(), Some("denied" | "bad")) && r["sent"] == false, "{host}: {r}");
+        settled(&f);
+    }
+    // By a redirect, from where it may go. (One isn't followed at all with a
+    // body that was streamed.)
+    HOW.set(How::Whole);
+    let (port, _) = server(vec![b"HTTP/1.1 302 x\r\nlocation: http://169.254.169.254/latest/\r\ncontent-length: 0\r\n\r\n".to_vec()]);
+    let f = Arc::new(Fetcher::new(all, Limits::default()));
+    let (r, _) = send(&f, &list, json!({ "url": format!("http://127.0.0.1:{port}/") }), b"");
+    assert_eq!(r["kind"], "denied", "{r}");
+    settled(&f);
+}
+
 #[test]
 fn a_request_goes_out_as_asked() {
     each_way(&[How::Whole, How::Answer], a_request_goes_out_as_asked_);

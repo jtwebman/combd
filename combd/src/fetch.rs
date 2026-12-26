@@ -38,7 +38,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use mio::net::TcpStream;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -157,6 +157,42 @@ fn public(ip: IpAddr) -> bool {
                 && s[0] != 0x2002 // 6to4: an IPv4 address in disguise
                 && !(s[0] == 0x3fff && s[1] < 0x1000) // documentation
         }
+    }
+}
+
+/// Where a cloud answers a machine about itself, and gives whoever asks the
+/// machine's own rights in that cloud. Nothing that connects where an app
+/// says ever goes to one, whatever a list allows: `fetch`, sidecars, and
+/// pools (`pg::Egress`) all ask here.
+///
+/// The addresses are from the clouds' own pages and cloud-init's sources,
+/// but for Tencent's and Oracle's older one, which are only widely told.
+/// (CloudStack's is the network's router, which no list can have.)
+pub fn metadata(ip: IpAddr) -> bool {
+    const V4: [[u8; 4]; 9] = [
+        [169, 254, 169, 254], // AWS, Google, Azure, Oracle, and most others
+        [169, 254, 169, 252], // Google: where a pod's asks for the first end up (GKE)
+        [169, 254, 170, 2],   // AWS: a container's (ECS)
+        [169, 254, 170, 23],  // AWS: a pod's (EKS)
+        [169, 254, 42, 42],   // Scaleway
+        [169, 254, 0, 23],    // Tencent
+        [100, 100, 100, 200], // Alibaba
+        [168, 63, 129, 16],   // Azure's own side of a machine: a public address
+        [192, 0, 0, 192],     // Oracle's older one
+    ];
+    const V6: [Ipv6Addr; 5] = [
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254), // AWS
+        Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23),  // AWS: a pod's
+        Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254),  // Google
+        Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42),   // Scaleway
+        Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1), // Akamai
+    ];
+    match ip {
+        IpAddr::V4(a) => V4.contains(&a.octets()),
+        // One that ends in an IPv4 address of these is that one: mapped, by
+        // NAT64 (each network picks its own prefix), or as Oracle
+        // (fd00:c1::a9fe:a9fe) and OpenStack (fe80::a9fe:a9fe) write theirs.
+        IpAddr::V6(a) => V6.contains(&a) || V4.contains(&(u128::from(a) as u32).to_be_bytes()),
     }
 }
 
@@ -1003,7 +1039,7 @@ fn pack(ask: &Ask, mut a: Answer) -> Vec<u8> {
 /// Where the URL's host is, each address checked. DNS has no time limit of
 /// its own, so it's asked on a thread that can be left behind; that one keeps
 /// its slot, so they can't pile up. A sidecar's address is the owner's word:
-/// it's not checked.
+/// it's not checked, but for a cloud's metadata service.
 fn addresses(w: &mut Wire, slot: &Arc<Slot>, rules: &[Rule], ask: &Ask) -> Result<Vec<SocketAddr>, Failed> {
     let (u, at) = (&ask.url, ask.at());
     let all: Vec<IpAddr> = match &u.host {
@@ -1029,12 +1065,12 @@ fn addresses(w: &mut Wire, slot: &Arc<Slot>, rules: &[Rule], ask: &Ask) -> Resul
             }
         }
     };
-    let mut ok: Vec<SocketAddr> = all.iter().filter(|&&ip| ask.sidecar.is_some() || open_to(rules, &slot.f.owner, ip, u.port)).map(|&ip| (v4(ip), u.port).into()).collect();
+    let mut ok: Vec<SocketAddr> = all.iter().filter(|&&ip| !metadata(ip) && (ask.sidecar.is_some() || open_to(rules, &slot.f.owner, ip, u.port))).map(|&ip| (v4(ip), u.port).into()).collect();
     ok.dedup();
     ok.truncate(MAX_TRIED);
     if ok.is_empty() {
         // Which address isn't said: a name's private address is news.
-        return Err(Failed::new("denied", format!("{at} isn't on the public internet: its network must be in the `fetch` list, and in the node's COMBD_FETCH_ALLOW")));
+        return Err(Failed::new("denied", format!("{at} isn't on the public internet: its network must be in the `fetch` list, and in the node's COMBD_FETCH_ALLOW. (A cloud's metadata service is never open.)")));
     }
     Ok(ok)
 }

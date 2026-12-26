@@ -57,10 +57,11 @@ and gigabytes of memory and disk. Every host-side cost has a cap now:
 
 - A cell has no sockets. The node makes its HTTP requests, only to hosts in
   the process's `fetch` list, which is empty by default.
-- Private addresses, the machine itself, and cloud metadata services are
-  refused, under `*` too, unless both the app and the node's owner name the
-  network. That's checked after DNS, on the address connected to, and on
-  every redirect.
+- Private addresses and the machine itself are refused, under `*` too, unless
+  both the app and the node's owner name the network. That's checked after
+  DNS, on the address connected to, and on every redirect.
+- A cloud's metadata service is refused always, whatever a list says, and for
+  sidecars and pools too. It gives out the machine's own rights in that cloud.
 - A [sidecar](fetch.md#sidecars) is reached by a name, at an address only
   the node's owner sets, by the apps the owner lists. No URL or redirect
   leads to one, and its own redirects lead nowhere else.
@@ -155,8 +156,7 @@ a process it runs never gets them. On Linux it makes itself non-dumpable,
 so another process of the same user can't read its memory or its
 environment.
 
-In a fleet, a Postgres or Redis pool can't reach the node's own ports or the
-cloud's metadata service ([Postgres](postgres.md#where-a-pool-may-connect)).
+In a fleet, a Postgres or Redis pool can't reach the node's own ports ([Postgres](postgres.md#where-a-pool-may-connect)).
 
 ## The cells' own process
 

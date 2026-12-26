@@ -241,8 +241,8 @@ never sees more than 100.
 
 In a fleet, a pool's URL comes from a deploy, so a node checks where it
 points. A database on a public or private network works with no setting.
-A pool can't reach the node itself, at any of its addresses, link-local addresses, where the
-cloud's metadata service lives, or a Unix socket. So an app can't log in
+A pool can't reach the node itself, at any of its addresses, a link-local
+address, or a Unix socket. So an app can't log in
 to a Postgres on the node that trusts local users, or probe the node's
 own ports. The name is looked up once, and the connection goes to the
 address that was checked.
@@ -251,7 +251,10 @@ For a Postgres on the same machine as the node, list it in
 `COMBD_POOL_ALLOW`, like `127.0.0.1/32`.
 
 On one node, with `combd dev` or `serve-apps`, the apps are your own, and
-nothing is checked.
+nothing else is checked.
+
+No pool reaches a cloud's [metadata service](fetch.md#private-networks), on one
+node or in a fleet, whatever is listed.
 
 ## TLS
 

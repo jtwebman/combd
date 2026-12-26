@@ -347,7 +347,7 @@ pub struct PoolFleet {
 /// what the operator lists in `COMBD_POOL_ALLOW` (say `127.0.0.1/32`, for a
 /// Postgres on the node itself). A pool's URL is the tenant's, so without
 /// this it could reach the node's own ports (a local Postgres that trusts
-/// local logins, the admin port) or the cloud's metadata service.
+/// local logins, the admin port). A cloud's metadata service is never open.
 #[derive(Clone, Default)]
 pub struct Egress(Vec<(std::net::IpAddr, u8)>);
 
@@ -378,7 +378,7 @@ impl Egress {
 
     pub fn allows(&self, ip: std::net::IpAddr) -> bool {
         let ip = v4(ip);
-        (ordinary(ip) && !crate::fetch::own(ip)) || self.0.iter().any(|&(net, bits)| within(ip, net, bits))
+        !crate::fetch::metadata(ip) && ((ordinary(ip) && !crate::fetch::own(ip)) || self.0.iter().any(|&(net, bits)| within(ip, net, bits)))
     }
 
     /// `pg` with each host pinned to an address it allows, resolved now, so
@@ -411,6 +411,19 @@ impl Egress {
     }
 }
 
+/// `pg` as it is, for a node whose apps are its owner's own, unless it leads
+/// to a cloud's metadata service.
+fn no_metadata(pg: &Config) -> Result<Config, String> {
+    let named = pg.get_hosts().iter().filter_map(|h| match h {
+        tokio_postgres::config::Host::Tcp(n) => std::net::ToSocketAddrs::to_socket_addrs(&(n.as_str(), 0)).ok(),
+        _ => None,
+    });
+    match named.flatten().map(|a| a.ip()).chain(pg.get_hostaddrs().iter().copied()).find(|&ip| crate::fetch::metadata(ip)) {
+        Some(ip) => Err(format!("{ip} is a cloud's metadata service")),
+        None => Ok(pg.clone()),
+    }
+}
+
 /// An IPv6 address that holds an IPv4 one (`::ffff:a.b.c.d`, NAT64's
 /// `64:ff9b::a.b.c.d`) as that IPv4 address.
 pub fn v4(ip: std::net::IpAddr) -> std::net::IpAddr {
@@ -422,17 +435,17 @@ pub fn v4(ip: std::net::IpAddr) -> std::net::IpAddr {
 }
 
 /// Somewhere a database could be, public or private: not this machine,
-/// (nor at its other addresses: `fetch::own`), not link-local or a cloud's metadata service (169.254.169.254, AWS's
-/// fd00:ec2::254, Alibaba's 100.100.100.200), not multicast or reserved.
+/// (nor at its other addresses: `fetch::own`), not link-local, not multicast
+/// or reserved.
 fn ordinary(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(a) => {
             let o = a.octets();
-            !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || o[0] == 0 || o[0] >= 240 || o == [100, 100, 100, 200])
+            !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || o[0] == 0 || o[0] >= 240)
         }
         std::net::IpAddr::V6(a) => {
             let s = a.segments()[0];
-            !(a.is_loopback() || a.is_unspecified() || a.is_multicast() || s & 0xffc0 == 0xfe80 || a.to_ipv4().is_some() || a == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254))
+            !(a.is_loopback() || a.is_unspecified() || a.is_multicast() || s & 0xffc0 == 0xfe80 || a.to_ipv4().is_some())
         }
     }
 }
@@ -1554,7 +1567,7 @@ impl Target {
             },
             Target::Pg(pg, tls) => {
                 let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| false)?;
-                let pg = egress.map_or(Ok((**pg).clone()), |e| e.pin(pg)).map_err(|e| {
+                let pg = egress.map_or_else(|| no_metadata(pg), |e| e.pin(pg)).map_err(|e| {
                     eprintln!("combd     postgres: won't connect: {e}");
                     false
                 })?;
@@ -1804,6 +1817,28 @@ mod tls_tests {
         for (s, ok) in [("127.0.0.1", true), ("::ffff:127.0.0.1", true), ("127.0.0.2", false), ("169.254.169.254", false)] {
             assert_eq!(lan.allows(ip(s)), ok, "{s}");
         }
+        // Lists that have a cloud's metadata service in them open the rest.
+        let wide = Egress::parse("0.0.0.0/0, ::/0, 169.254.169.254/32, fd20:ce::254/128");
+        for s in crate::fetch::tests::METADATA {
+            assert!(!none.allows(ip(s)) && !wide.allows(ip(s)), "{s}");
+            let (host, url) = (if s.contains(':') { format!("[{s}]") } else { s.to_string() }, |h: &str| format!("postgres://u@{h}/db").parse::<Config>());
+            // (Postgres's URLs have no address in brackets: `hostaddr` has it.)
+            let pg = if s.contains(':') { format!("host=x hostaddr={s} user=u").parse() } else { url(&host) }.unwrap();
+            assert!(wide.pin(&pg).is_err() && no_metadata(&pg).is_err(), "{s}");
+            let to = crate::redis::Target::parse(&format!("redis://{host}:6379")).unwrap();
+            let times = crate::redis::Times { connect: Duration::from_millis(50), request: Duration::from_millis(50) };
+            for e in [None, Some(wide.clone())] {
+                assert!(crate::redis::Conn::open(&to, e, times).err().unwrap().why.contains("isn't allowed"), "{s}");
+            }
+        }
+        for name in ["2852039166", "0xa9fea9fe"] {
+            let pg = format!("postgres://u@{name}/db").parse().unwrap();
+            assert!(wide.pin(&pg).is_err() && no_metadata(&pg).is_err(), "{name}, as the system reads it");
+        }
+        for s in ["127.0.0.1", "169.254.1.1", "169.254.169.253", "100.100.100.201", "fe80::1", "fd00:ec2::253", "fd20:ce::1"] {
+            assert!(wide.allows(ip(s)), "{s}");
+        }
+        assert!(no_metadata(&"postgres://u@localhost/db".parse().unwrap()).is_ok() && no_metadata(&"host=/tmp user=u".parse().unwrap()).is_ok());
         let pin = |e: &Egress, url: &str| e.pin(&url.parse().unwrap());
         for url in ["postgres://u@localhost/db", "postgres://u@169.254.169.254/db", "postgres://u@db.example.com/db?hostaddr=127.0.0.1", "host=/tmp user=u"] {
             assert!(pin(&none, url).is_err(), "{url}");

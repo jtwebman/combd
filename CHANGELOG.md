@@ -42,6 +42,11 @@
   Google's documents, and not yet on a real bucket.
 - A listing of the bucket that says there's more, but not from where, is an
   error. It was taken for the whole list.
+- A cloud's metadata service can't be reached from an app, whatever
+  `COMBD_FETCH_ALLOW`, `COMBD_POOL_ALLOW`, or a manifest lists: by `fetch`, a
+  sidecar, or a pool. A wide list opened it before, and pools let Google's IPv6
+  one through. Azure's `168.63.129.16`, a public address, is closed too.
+  Everything else in those lists is open as it was.
 - `redis::resp` in `combd-sdk`, and a session's `resp`: commands and answers in
   Redis's own protocol, for a library that speaks it. The same commands are
   allowed, and the same limits hold.

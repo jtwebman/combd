@@ -482,7 +482,7 @@ impl Conn {
         let no = |why: String| NoConn { why, full: false };
         let until = Instant::now() + times.connect;
         let all: Vec<SocketAddr> = (to.host.as_str(), to.port).to_socket_addrs().map_err(|e| no(format!("{}: {e}", to.host)))?.collect();
-        let ok: Vec<SocketAddr> = all.into_iter().filter(|a| egress.as_ref().is_none_or(|e| e.allows(a.ip()))).collect();
+        let ok: Vec<SocketAddr> = all.into_iter().filter(|a| !crate::fetch::metadata(a.ip()) && egress.as_ref().is_none_or(|e| e.allows(a.ip()))).collect();
         if ok.is_empty() {
             return Err(no(format!("{} isn't allowed (COMBD_POOL_ALLOW)", to.host)));
         }

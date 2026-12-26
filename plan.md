@@ -2783,14 +2783,9 @@ node's rights on the bucket, which is every app's data. Today:
 - `fetch` refuses it. It opens only public addresses, and checks the address
   that it connects to, after DNS and on each redirect. That holds for
   `169.254.169.254` and for Google's IPv6 one, `fd20:ce::254`.
-- Two people can open a private network: the app names it and the node's owner
-  lists it (`COMBD_FETCH_ALLOW`). A list such as `169.254.0.0/16` or `fc00::/7`
-  would open the metadata server. **To add with this piece:** the metadata
-  addresses are refused whatever a list says.
-- Pools refuse `169.254.169.254`, AWS's IPv6 address, and Alibaba's, **but not
-  `fd20:ce::254`**, which passes for a private network. A pool speaks Postgres
-  or Redis there and not HTTP, so it can't get a token, but it should be
-  refused. One line and a test in `pg.rs`, whether or not this piece is built.
+- The metadata addresses of every cloud we know are refused by `fetch`,
+  sidecars, and pools, whatever a list or a manifest says. One list and one
+  function, `fetch::metadata` (done 2026-12-26).
 - Native processes (planned next) have sockets of their own, so no check of
   ours is in their way. They must have no route to that address, from a network
   namespace or a firewall rule. Until that's there, a node with credentials

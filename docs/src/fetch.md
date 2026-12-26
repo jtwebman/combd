@@ -71,6 +71,12 @@ The address is checked after DNS, and that same address is connected to. All
 of it is checked again on every redirect. On the node's own public address,
 only ports 80 and 443 are open to cells.
 
+A cloud's metadata service stays closed, whatever the two lists say. It gives
+whoever asks the machine's own rights in that cloud. That's
+`169.254.169.254`, and the others that AWS, Google, Azure, Oracle, Alibaba,
+Tencent, Scaleway, and Akamai use. A wide list, like `169.254.0.0/16`, opens
+everything else in it.
+
 ## Sidecars
 
 A sidecar is a service that runs beside the node, on the same machine or a
