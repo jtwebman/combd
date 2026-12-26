@@ -124,7 +124,7 @@ pub(crate) fn carry(headers: &mut HeaderMap, next: &Url, last: &Url, referer: bo
         headers.extend(keep);
     }
     if referer {
-        let mut from = last.clone();
+        let mut from = super::client::nameless(last);
         from.set_fragment(None);
         if let Ok(v) = HeaderValue::from_str(from.as_str()) {
             headers.insert(header::REFERER, v);

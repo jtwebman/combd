@@ -2,7 +2,7 @@ use crate::types::Mood;
 use crate::{Done, Out};
 use futures_util::{StreamExt, TryStreamExt};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
-use sqlx::{Acquire, Column, Connection, Executor, PgPool, QueryBuilder, Row, Statement};
+use sqlx::{Acquire, Column, Connection, Executor, PgConnection, PgPool, QueryBuilder, Row, Statement};
 use std::time::Duration;
 
 async fn count(db: &PgPool, what: &str) -> Result<i64, sqlx::Error> {
@@ -295,6 +295,81 @@ pub async fn settings(db: &PgPool, out: &mut Out, [url, _]: [&str; 2]) -> Done {
     Ok(())
 }
 
+/// A script does its work once, and what it set stays.
+pub async fn settings_in_scripts(_: &PgPool, out: &mut Out, [url, _]: [&str; 2]) -> Done {
+    let one = PgPoolOptions::new().max_connections(1).connect(url).await?;
+    one.execute("SET search_path = other; SET lock_timeout = '3s';\n-- its work\nINSERT INTO public.users (name, email) VALUES ('once;', 'once'); CREATE TABLE public.once (id int)").await?;
+    for i in 0..3 {
+        out.got(&format!("later {i}"), sqlx::query_as::<_, (i64, String, String)>("SELECT (SELECT count(*) FROM public.users WHERE name = 'once;'), current_setting('search_path'), current_setting('lock_timeout')").fetch_one(&one).await);
+    }
+    out.got("undone, in a script", one.execute("BEGIN; SET search_path = public; ROLLBACK").await.map(|_| ()));
+    out.got("and then", sqlx::query_scalar::<_, String>(PATH).fetch_one(&one).await);
+    one.execute("DROP TABLE public.once; RESET ALL; SET work_mem = '2MB'").await?;
+    out.got("reset, and one more", sqlx::query_as::<_, (String, String)>("SELECT current_setting('search_path'), current_setting('work_mem')").fetch_one(&one).await);
+    // The same setting, again and again: the last is what counts.
+    let big = "x".repeat(600_000);
+    for i in 0..20 {
+        one.execute(&format!("SET app.big = '{i} {big}'")[..]).await?;
+    }
+    one.execute("SET work_mem = '3MB'").await?;
+    one.execute("SET SESSION TIME ZONE 'Asia/Tokyo'").await?;
+    one.execute("SET timezone = 'Asia/Seoul'").await?;
+    out.got("the last ones", sqlx::query_as::<_, (String, String, String)>("SELECT left(current_setting('app.big'), 4), current_setting('work_mem'), current_setting('TimeZone')").fetch_one(&one).await);
+    // What `RESET ALL` leaves as it is.
+    let mut c = one.acquire().await?;
+    c.execute("SET ROLE pg_read_all_data").await?;
+    c.execute("CREATE TEMP TABLE kept (id int)").await?;
+    c.execute("RESET ALL").await?;
+    out.got("a role and a temp table", sqlx::query_as::<_, (String, bool, String, String)>("SELECT current_user::text, to_regclass('kept') IS NOT NULL, current_setting('work_mem'), current_setting('TimeZone')").fetch_one(&mut *c).await);
+    drop(c);
+    let mut c = one.acquire().await?;
+    out.got("the role, later", sqlx::query_scalar::<_, String>("SELECT current_user::text").fetch_one(&mut *c).await);
+    c.execute("DISCARD ALL").await?;
+    out.got("and all gone", sqlx::query_scalar::<_, bool>("SELECT current_user = session_user AND to_regclass('kept') IS NULL").fetch_one(&mut *c).await);
+    drop(c);
+    one.close().await;
+    // One whose settings can't be told from its words.
+    let mut c = PgConnection::connect(url).await?;
+    c.execute("BEGIN; SET work_mem = '5MB'; SAVEPOINT a; SET work_mem = '6MB'; ROLLBACK TO a; COMMIT").await?;
+    out.got("with a savepoint", sqlx::query_scalar::<_, String>("SELECT current_setting('work_mem')").fetch_one(&mut c).await);
+    c.close().await?;
+    Ok(())
+}
+
+/// The id a connection made last is never another's.
+pub async fn last_ids(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
+    let add = "INSERT INTO users (name) VALUES ('last') RETURNING id";
+    let last = "SELECT lastval()";
+    // (Each of the database's connections has made one.)
+    futures_util::future::join_all((0..5).map(|_| sqlx::query("INSERT INTO users (name) SELECT 'last' FROM pg_sleep(0.1)").execute(db))).await;
+    let (mut a, mut b) = (db.acquire().await?, db.acquire().await?);
+    let mine = sqlx::query_scalar::<_, i64>(add).fetch_one(&mut *a).await?;
+    let theirs = sqlx::query_scalar::<_, i64>(add).fetch_one(&mut *b).await?;
+    let whose = |id: i64| if id == mine { "mine" } else if id == theirs { "another's" } else { "nobody's" };
+    out.got("on a connection", sqlx::query_scalar::<_, i64>(last).fetch_one(&mut *a).await.map(whose));
+    out.got("in a script", sqlx::raw_sql(last).fetch_one(&mut *a).await.and_then(|r| r.try_get(0)).map(whose));
+    let mut tx = a.begin().await?;
+    out.got("made before the transaction", sqlx::query_scalar::<_, i64>("SELECT currval('users_id_seq')").fetch_one(&mut *tx).await.map(whose));
+    tx.rollback().await?;
+    let mut tx = a.begin().await?;
+    let id = sqlx::query_scalar::<_, i64>(add).fetch_one(&mut *tx).await?;
+    out.got("in a transaction", sqlx::query_scalar::<_, i64>(last).fetch_one(&mut *tx).await.map(|last| last == id));
+    tx.commit().await?;
+    out.got("made in the same script", sqlx::raw_sql("INSERT INTO users (name) VALUES ('last'); SELECT lastval() = max(id) FROM users").fetch_all(&mut *a).await.map(|r| r.len()));
+    out.got("only its name", sqlx::query_scalar::<_, String>("SELECT 'lastval()'").fetch_one(&mut *a).await);
+    Ok(())
+}
+
+/// A ping is all a pool does before it gives a connection to the next.
+pub async fn pinged(db: &PgPool, out: &mut Out, _: [&str; 2]) -> Done {
+    let mut c = db.acquire().await?;
+    c.execute("CREATE TEMP TABLE pinged (id int)").await?;
+    c.ping().await?;
+    out.got("a temp table, after a ping", sqlx::query_scalar::<_, bool>("SELECT to_regclass('pinged') IS NOT NULL").fetch_one(&mut *c).await);
+    c.close().await?;
+    Ok(())
+}
+
 pub async fn time_zone(_: &PgPool, out: &mut Out, [_, far]: [&str; 2]) -> Done {
     let far = PgPoolOptions::new().max_connections(2).connect(far).await?;
     let q = "SELECT current_setting('TimeZone'), '2026-12-25 23:30:00+00'::timestamptz::text, ('2026-12-25 23:30:00-05'::timestamptz)::date::text, '1.5 days'::interval::text, 0.1::float8::text";
@@ -302,6 +377,11 @@ pub async fn time_zone(_: &PgPool, out: &mut Out, [_, far]: [&str; 2]) -> Done {
     let mut tx = far.begin().await?;
     out.got("in a transaction", sqlx::query_as::<_, (String, String, String, String, String)>(q).fetch_one(&mut *tx).await);
     drop(tx);
+    let mut c = far.acquire().await?;
+    c.execute("CREATE TEMP TABLE kept (id int)").await?;
+    c.execute("RESET ALL").await?;
+    out.got("after RESET ALL", sqlx::query_as::<_, (String, bool)>("SELECT current_setting('TimeZone'), to_regclass('kept') IS NOT NULL").fetch_one(&mut *c).await);
+    c.close().await?;
     far.close().await;
     Ok(())
 }

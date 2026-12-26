@@ -8,14 +8,20 @@ publish = false
 
 [features]
 acl = ["real/acl"]
+ahash = ["real/ahash"]
+bigdecimal = ["real/bigdecimal"]
 bloom = ["real/bloom"]
+bytes = ["real/bytes"]
 connection-manager = ["real/connection-manager"]
 geospatial = ["real/geospatial"]
+hashbrown = ["real/hashbrown"]
 json = ["real/json"]
 num-bigint = ["real/num-bigint"]
+rust_decimal = ["real/rust_decimal"]
 script = ["real/script"]
 search_unfinished = ["real/search_unfinished"]
 streams = ["real/streams"]
+uuid = ["real/uuid"]
 vector-sets = ["real/vector-sets"]
 
 # (`tokio` is combd's, in a cell.)

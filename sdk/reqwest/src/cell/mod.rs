@@ -58,7 +58,7 @@ async fn within<F: Future>(until: Option<Instant>, work: F) -> std::result::Resu
         (Poll::Ready(v), _) => Poll::Ready(Ok(v)),
         (Poll::Pending, None) => Poll::Pending,
         (Poll::Pending, Some(until)) => {
-            let left = || until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as u64;
+            let left = || until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(u64::MAX as u128) as u64;
             let late = late.get_or_insert_with(|| Box::pin(combd_sdk::task::sleep(left())));
             late.as_mut().poll(cx).map(|()| Err(error::TimedOut))
         }

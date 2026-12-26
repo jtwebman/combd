@@ -82,6 +82,10 @@ for up to 60 s after the request came, or longer with a longer `timeout_ms`. A
 job that runs forever doesn't work, even one that `app()` starts. Neither does
 a crate that needs one, such as tower's `Buffer`.
 
+After the answer, a task lasts only while something it asked combd for is on
+its way, like a timer, a query, or a call. If it only waits for another request,
+on a channel or a semaphore, it's dropped at the next thing it asks for.
+
 For a job that comes back, give the process a [`cron`](queues.md#cron). It
 comes as a request to `/` with the method `CRON`, which nobody outside can
 send:
@@ -108,7 +112,8 @@ goes out as it's made. That's server-sent events too. A request can go on for as
 long as its client keeps up. An answer that sends nothing for 30 s is given up
 on, or for `timeout_ms` if that's longer. So use `Sse::keep_alive`.
 
-- An upload that's cut off gives an error from the body, as in axum.
+- An upload that's cut off gives an error from the body, as in axum. So does
+  one that a task reads after the answer. Read it first.
 - When an answer's body fails, the connection breaks off, so the client knows
   it isn't whole. The error goes to the log.
 - When a client goes away, the body it was getting is dropped at its next

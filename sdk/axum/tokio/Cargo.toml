@@ -8,7 +8,8 @@ description = "Stands in for `tokio` in a combd cell (see ../README.md)"
 
 [workspace]
 
-# All of them, so that what an app asks for is there. They change nothing.
+# All of them, so that what an app asks for is there. They change nothing, but
+# for `tracing`, which isn't in tokio's own `full`.
 [features]
 full = []
 fs = []
@@ -24,6 +25,7 @@ signal = []
 sync = []
 test-util = []
 time = []
+tracing = ["real/tracing"]
 
 # The real one, by its tag: a patch hides the registry's.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

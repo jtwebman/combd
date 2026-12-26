@@ -167,6 +167,16 @@ pub async fn all() -> String {
     say("join", format!("{a} {b}"));
     let r = tokio::try_join!(async { Ok::<_, &str>(1) }, async { Err::<i32, _>("no") });
     say("try_join", format!("{r:?}"));
-    tokio::task::yield_now().await;
+    // It lets timers and requests in, not only this one's tasks.
+    let slept = Arc::new(Mutex::new(false));
+    let s = slept.clone();
+    tokio::spawn(async move {
+        sleep(ms(5)).await;
+        *s.lock().unwrap() = true;
+    });
+    while !*slept.lock().unwrap() {
+        tokio::task::yield_now().await;
+    }
+    say("yield_now", "all had their turn".into());
     out.join("\n")
 }

@@ -53,7 +53,7 @@ impl HttpBody for Coming {
 /// its end, and says so.)
 async fn next(mut f: From_) -> std::result::Result<Option<(Bytes, From_)>, BoxError> {
     loop {
-        let by = [f.until, f.each.map(|t| Instant::now() + t)].into_iter().flatten().min();
+        let by = [f.until, f.each.and_then(|t| Instant::now().checked_add(t))].into_iter().flatten().min();
         let got = within(by, f.up.read()).await.map_err(error::body)?;
         let b = match got {
             Ok(Some(b)) => f.unpack.next(b)?,

@@ -13,6 +13,14 @@
 > streams rows before it, in a transaction: (true, false)
 < scripts typed, of two: 2
 > scripts typed, of two: "error occurred while decoding column 0: mismatched types; Rust type `i32` (as SQL type `INT4`) is not compatible with SQL type `TEXT`"
+< last_ids on a connection: "mine"
+< last_ids in a script: "mine"
+< last_ids made before the transaction: "mine"
+> last_ids on a connection: "Other Some(\"55000\") Error table None column None constraint None detail None hint None: lastval() and currval() don't work here: in a cell each statement outside a transaction may run on another connection. Use RETURNING, or do both in one transaction"
+> last_ids in a script: "Other Some(\"55000\") Error table None column None constraint None detail None hint None: lastval() and currval() don't work here: in a cell each statement outside a transaction may run on another connection. Use RETURNING, or do both in one transaction"
+> last_ids made before the transaction: "Other Some(\"55000\") Error table None column None constraint None detail None hint None: lastval() and currval() don't work here: in a cell each statement outside a transaction may run on another connection. Use RETURNING, or do both in one transaction"
+< pinged a temp table, after a ping: true
+> pinged a temp table, after a ping: false
 < locks_and_temp_tables one left on a pool's connection is free: "Other Some(\"55P03\") Error table None column None constraint None detail None hint None: canceling statement due to lock timeout"
 > locks_and_temp_tables one left on a pool's connection is free: ()
 < changed_table after: "Other Some(\"0A000\") Error table None column None constraint None detail None hint None: cached plan must not change result type"

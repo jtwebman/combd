@@ -47,15 +47,17 @@
 > the client goes away before the answer | the waiting handler went on
 > a time limit | content-type: application/json
 < a panic | nothing
+< a panic | 
 > a panic | 500
 > a panic | content-length: 28
 > a panic | content-type: application/json
-< a panic | 
 < a panic |  (cut off)
 > a panic | {"error":"the cell crashed"}
 > news between two requests | content-type: application/octet-stream
 < a body that another request reads | b"secret" 200
 > a body that another request reads | a request's body can't be read by another request's task 200
+< a task that waits for another request after the answer | answered, the task heard Ok("hi")and it slept
+> a task that waits for another request after the answer | answered, the task heard Ok("hi")
 < a websocket | 101
 < a websocket | access-control-allow-origin: https://shop.example
 < a websocket | sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
@@ -170,6 +172,8 @@
 < whole, news between two requests | transfer-encoding: chunked
 > whole, news between two requests | content-length: 5
 > whole, news between two requests | content-type: application/json
+< whole, a task that waits for another request after the answer | answered, the task heard Ok("hi")and it slept
+> whole, a task that waits for another request after the answer | answered, the task heard Ok("hi")
 < whole, a websocket | 101
 < whole, a websocket | access-control-allow-origin: https://shop.example
 < whole, a websocket | sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=

@@ -112,8 +112,12 @@ redis = { git = "https://github.com/jtwebman/combd" }
 target = "wasm32-wasip1"
 ```
 
-Give both sqlx lines the features your app uses, like `uuid` and `chrono`. The
-patches change nothing on a server, where each one is the real crate.
+Give both sqlx lines the features your app uses, like `uuid` and `chrono`.
+
+On a server, the patches for tokio, reqwest, and redis change nothing. Each one
+is the real crate there. The three for sqlx aren't. With `runtime-tokio`, sqlx
+uses only `home` of them, to find `~/.pgpass`, and that works. Another crate
+that needs `async-std` or `async-io` 1.x doesn't work with them.
 
 Move the crates that only your tests use to `[dev-dependencies]`, like a
 `hyper-util` with all its features. Everything under `[dependencies]` is built

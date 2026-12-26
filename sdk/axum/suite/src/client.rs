@@ -356,6 +356,12 @@ const CASES: &[(&str, Case)] = &[
         let a = s.ask("POST", "/after", "", "").text();
         format!("{a}, {}", s.log_with("went on"))
     }),
+    ("a task that waits for another request after the answer", |s| {
+        let a = s.ask("POST", "/after/wait", "", "").text();
+        pause(100);
+        s.ask("POST", "/news", "", "hi");
+        format!("{a}, {}", s.log_with("is over"))
+    }),
     ("two on one connection", |s| {
         let mut c = s.send("GET", "/hello", "");
         let a = read(&mut c, false).text();
