@@ -53,10 +53,10 @@
   and their keys in order. A number in one that's too big for 64 bits stays
   whole. It was rounded.
 - Fixed: in a fleet, a request to a pool could fail after `wait_ms` with "no
-  database connection free in time" though one was free: when two nodes first
-  used the pool at the same moment, and on the other nodes after the pool's
-  manager restarted, until that node used the pool itself. The nodes still on
-  0.2.0 do this until they're updated.
+  database connection free in time" though one was free. It could be the first
+  request to the pool, or two nodes' first at the same moment. And after the
+  pool's manager restarted, it was every request from the other nodes, until
+  that node used the pool itself. A node on 0.2.0 does this until it's updated.
 - Fixed: after a `COPY` through a pool, its connection could give each
   statement the answer of the one before. It closes now.
 - Fixed: a server that isn't Postgres could end the node, with types made of
