@@ -2971,12 +2971,25 @@ that does what Google's pages say; `tests/sources.rs` for whole nodes):
 | A key in `combd.toml`, or a subscription's name that's more than a name | `a_manifest_says_what_a_source_takes` |
 | Very large messages and answers | `big_ones` |
 
-**What only the real one can show.** Google's pages don't say how long a pull
-with nothing to give waits (we give up after 120 seconds), what becomes of a
-message that goes to a pull we've closed, or whether the good IDs count in a
-request that's refused for a bad one. A test asks, and prints what it saw
-(`googles_own_pubsub`, about 7 minutes). On a machine that's logged in to the
-project:
+**What the real one showed** (2026-12-26). Google's pages don't say these, so a
+test asked, and it passed (`googles_own_pubsub`, about 2 minutes):
+- A pull with nothing to give is answered after 20 seconds, with `{}`. We give
+  up after 120.
+- A message published after we closed a pull came to the next one 11 seconds
+  later, the deadline of that subscription.
+- One bad ID in an acknowledgment refuses the whole request, with a 400. The
+  good one is taken when it's sent alone, which is what we do.
+- One that failed came again after 11 seconds. With a dead-letter topic
+  `attempts` was 1, then 2. With a key, the second of four failing once gave
+  1, 2, 2, 3, 4.
+- A subscription that isn't there and one the key may not read both give a 403.
+
+`examples/sales` ran on it too, with `combd dev`: two sales came in, and their
+sum was right. What wasn't seen on the real one is Google sending a key's
+messages again by itself, as its deadlines had no reason to pass.
+
+To do it again, on a machine that's logged in to the project
+(`COMBD_PUBSUB_NAMES` is for other names than `combd-test`):
 
 ```sh
 P=<project> SA=combd-test-pubsub@$P.iam.gserviceaccount.com
