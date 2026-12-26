@@ -527,7 +527,9 @@ fn a_gigabyte_each_way() {
         sender.join().unwrap();
         println!("{how}: 1 GB each way in {:?}: {} MB before, {} MB at most", t.elapsed(), was >> 10, most >> 10);
         assert_eq!(got, n + if how == "pipe" { 2 } else { 0 });
-        assert!(most - was < 64 << 10, "it grew by {} KB", most - was);
+        // (It may shrink, too.)
+        let grew = most.saturating_sub(was);
+        assert!(grew < 64 << 10, "it grew by {grew} KB");
     });
 }
 
