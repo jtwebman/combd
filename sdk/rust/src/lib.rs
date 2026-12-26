@@ -28,6 +28,7 @@ pub use serde_json::{json, Value};
 
 pub mod db;
 pub mod fetch;
+pub mod pg;
 pub mod redis;
 pub mod stream;
 pub mod task;
@@ -332,38 +333,6 @@ pub mod sql {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn raw(_: &str) -> Vec<u8> {
-        unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
-    }
-}
-
-/// Postgres, through a pool the host runs (`[pool.<name>]` in combd.toml,
-/// with this process among its `callers`). The cell waits, paused, while
-/// the statement runs; it never holds a socket or a password.
-pub mod pg {
-    use super::Value;
-
-    /// One statement on a pooled connection of pool `db`, `$1`, `$2`... for
-    /// `params`; the rows it returns. An error starts with its SQLSTATE
-    /// (`23505 duplicate key value...`). Each statement is its own
-    /// transaction. The connection isn't reset after it, as with most pools:
-    /// what it changes in the session (a `SET`, a session advisory lock, a
-    /// temp table) stays for whichever statement uses that connection next.
-    /// Undo it yourself, or keep it to one request.
-    pub fn query(db: &str, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
-        super::sql::rows(&raw(&super::sql::statement(Some(db), q, params)))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn raw(req: &str) -> Vec<u8> {
-        let n = unsafe { super::host::pg_query(0, req.as_ptr(), req.len() as u32) } as usize;
-        let mut out = vec![0u8; n];
-        let got = unsafe { super::host::pg_read(out.as_mut_ptr(), n as u32) } as usize;
-        out.truncate(got);
-        out
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn raw(_: &str) -> Vec<u8> {
         unreachable!("combd-sdk calls the host: build for wasm32-unknown-unknown")
     }
 }

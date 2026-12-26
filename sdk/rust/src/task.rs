@@ -362,11 +362,12 @@ impl<F> Drop for Wait<F> {
 
 /// Send the host `msg` with `start`, and wait for what it says. `late`
 /// cleans up if this is dropped first.
-async fn ask(msg: String, late: Option<Cleanup>, start: impl FnOnce(u64, &str) -> u64 + Unpin) -> Result<Vec<u8>, String> {
-    if msg.len() > MAX_ASK {
+async fn ask<M: AsRef<[u8]> + Unpin>(msg: M, late: Option<Cleanup>, start: impl FnOnce(u64, &M) -> u64 + Unpin) -> Result<Vec<u8>, String> {
+    let len = msg.as_ref().len();
+    if len > MAX_ASK {
         return Err("too large: a statement or a message is at most 1 MB".into());
     }
-    if !spend(msg.len()) {
+    if !spend(len) {
         return Err("too much at once: 16 MB of statements, messages, and answers".into());
     }
     let mut wait = Wait::new(move |req| start(req, &msg));
@@ -400,7 +401,7 @@ pub(crate) async fn ask_fetch(msg: Vec<u8>) -> Result<Vec<u8>, String> {
 /// connection.
 pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Result<Vec<u8>, String> {
     let handle = on.map_or(0, |s| s.handle());
-    ask(msg, None, move |req, m| host::pg_query(req, handle, m)).await
+    ask(msg, None, move |req, m| host::pg_query(req, handle, m.as_bytes())).await
 }
 
 /// Ask another process, as [`crate::call`] does, letting other requests run
@@ -408,7 +409,7 @@ pub(crate) async fn ask_pool(msg: String, on: Option<&mut pg::Session>) -> Resul
 pub fn call(msg: &Value) -> impl Future<Output = Value> + 'static {
     let msg = to_json(msg);
     async move {
-        match ask(msg, None, host::call).await {
+        match ask(msg, None, |req, m| host::call(req, m)).await {
             Ok(answer) => serde_json::from_slice(&answer).unwrap_or(Value::Null),
             Err(e) => crate::json!({ "error": e }),
         }
@@ -499,6 +500,7 @@ pub mod db {
 /// Postgres, as [`crate::pg`], letting other requests run while it works.
 pub mod pg {
     use super::{ask, current, host};
+    use crate::pg::{answer, request, Error, Param, Rows};
     use crate::sql::{rows, statement};
     use crate::Value;
     use std::future::Future;
@@ -507,7 +509,16 @@ pub mod pg {
     /// [`crate::pg::query`].
     pub fn query(db: &str, q: &str, params: &[Value]) -> impl Future<Output = Result<Vec<Vec<Value>>, String>> + 'static {
         let msg = statement(Some(db), q, params);
-        async move { rows(&ask(msg, None, |req, m| host::pg_query(req, 0, m)).await?) }
+        async move { rows(&ask(msg, None, |req, m| host::pg_query(req, 0, m.as_bytes())).await?) }
+    }
+
+    /// The same, in Postgres's own bytes, as [`crate::pg::exec`].
+    pub fn exec(db: &str, q: &str, params: &[Param]) -> impl Future<Output = Result<Rows, Error>> + 'static {
+        run(0, request(db, q, params))
+    }
+
+    async fn run(handle: u64, msg: Vec<u8>) -> Result<Rows, Error> {
+        answer(ask(msg, None, move |req, m| host::pg_query(req, handle, m)).await.map_err(Error::said)?)
     }
 
     /// Lease one connection of pool `db`, for a transaction, locks, or a
@@ -516,7 +527,7 @@ pub mod pg {
     pub async fn open(db: &str) -> Result<Session, String> {
         let msg = crate::to_json(&crate::json!({ "db": db }));
         let req = current();
-        let answer = ask(msg, Some(close_late), host::pg_open).await?;
+        let answer = ask(msg, Some(close_late), |req, m| host::pg_open(req, m)).await?;
         match handle(&answer) {
             Some(handle) => Ok(Session { req, handle }),
             None => rows(&answer).and(Err("no connection".into())),
@@ -545,7 +556,12 @@ pub mod pg {
         /// One statement on this connection. (`&mut`: one at a time.)
         pub async fn query(&mut self, q: &str, params: &[Value]) -> Result<Vec<Vec<Value>>, String> {
             let handle = self.handle;
-            rows(&ask(statement(None, q, params), None, move |req, m| host::pg_query(req, handle, m)).await?)
+            rows(&ask(statement(None, q, params), None, move |req, m| host::pg_query(req, handle, m.as_bytes())).await?)
+        }
+
+        /// The same, in Postgres's own bytes, as [`crate::pg::exec`].
+        pub async fn exec(&mut self, q: &str, params: &[Param]) -> Result<Rows, Error> {
+            run(self.handle, request("", q, params)).await
         }
 
         pub(crate) fn handle(&self) -> u64 {
@@ -673,7 +689,7 @@ mod host {
     pub fn pg_open(req: u64, msg: &str) -> u64 {
         unsafe { pg_open_async(req, msg.as_ptr(), msg.len() as u32) }
     }
-    pub fn pg_query(req: u64, handle: u64, msg: &str) -> u64 {
+    pub fn pg_query(req: u64, handle: u64, msg: &[u8]) -> u64 {
         unsafe { pg_query_async(req, handle, msg.as_ptr(), msg.len() as u32) }
     }
     pub fn pg_close(req: u64, handle: u64) {
@@ -723,7 +739,7 @@ mod host {
     pub fn pg_open(_: u64, _: &str) -> u64 {
         none()
     }
-    pub fn pg_query(_: u64, _: u64, _: &str) -> u64 {
+    pub fn pg_query(_: u64, _: u64, _: &[u8]) -> u64 {
         none()
     }
     pub fn pg_close(_: u64, _: u64) {
@@ -801,8 +817,8 @@ mod host {
     pub fn pg_open(req: u64, msg: &str) -> u64 {
         ticket(req, format!("open {msg}"))
     }
-    pub fn pg_query(req: u64, handle: u64, msg: &str) -> u64 {
-        ticket(req, format!("query {handle} {msg}"))
+    pub fn pg_query(req: u64, handle: u64, msg: &[u8]) -> u64 {
+        ticket(req, format!("query {handle} {}", String::from_utf8_lossy(msg)))
     }
     pub fn pg_close(req: u64, handle: u64) {
         note(req, format!("close {handle}"));

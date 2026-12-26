@@ -127,7 +127,7 @@ impl Batch {
     /// Each command's answer, in order. `None`: atomic, and a key this
     /// session `WATCH`ed changed, so nothing ran.
     pub fn send(self, db: &str) -> Result<Option<Vec<Reply>>, Error> {
-        unpack(&crate::pg::raw(&self.pack(Some(db))?))
+        unpack(&crate::pg::raw(self.pack(Some(db))?.as_bytes()))
     }
 
     pub async fn wait(self, db: &str) -> Result<Option<Vec<Reply>>, Error> {
