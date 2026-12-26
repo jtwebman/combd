@@ -101,6 +101,7 @@ fn router(app: App) -> Router {
         .route("/beat", get(beat))
         .route("/desk", get(take).post(hand))
         .route("/after", post(after))
+        .route("/after/wait", post(wait_after))
         .route("/log", get(|State(app): State<App>| async move { std::mem::take(&mut *app.log.lock().unwrap()).join("\n") }))
         .route("/tasks", get(tasks::all))
         .route("/ws", any(ws))
@@ -293,6 +294,20 @@ async fn after(State(app): State<App>) -> &'static str {
     tokio::spawn(async move {
         sleep(Duration::from_millis(100)).await;
         app.note("the task went on after the answer");
+    });
+    "answered"
+}
+
+/// Its task waits for another request, then for a timer.
+async fn wait_after(State(app): State<App>) -> &'static str {
+    let mut news = app.news.subscribe();
+    let guard = Dropped(app.clone(), "the waiting task is over");
+    tokio::spawn(async move {
+        let _guard = guard;
+        let heard = news.recv().await;
+        app.note(format!("the task heard {heard:?}"));
+        sleep(Duration::from_millis(5)).await;
+        app.note("and it slept");
     });
     "answered"
 }

@@ -1,7 +1,7 @@
 //! Tasks, on combd's. One belongs to the request that spawned it, and is
 //! dropped with it, 60 s after the request came at the latest.
 
-pub use real::task::{coop, futures, unconstrained, yield_now, LocalKey, Unconstrained};
+pub use real::task::{coop, futures, unconstrained, LocalKey, Unconstrained};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -196,6 +196,13 @@ impl std::fmt::Debug for AbortHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AbortHandle").field("id", &self.id()).finish()
     }
+}
+
+/// Every other task and request that's ready goes first. (The real one, with
+/// no runtime under it, is back at once, and a loop on it would keep the host
+/// out for ever.)
+pub async fn yield_now() {
+    combd_sdk::task::sleep(0).await
 }
 
 /// (`Send`, though a cell has one thread: what compiles here compiles
