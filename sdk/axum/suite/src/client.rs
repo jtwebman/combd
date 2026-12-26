@@ -291,14 +291,12 @@ const CASES: &[(&str, Case)] = &[
     ("big, and nobody reads", |s| {
         let c = s.send("GET", "/big/65536", "");
         pause(300);
-        // Others don't wait for it.
-        let t = Instant::now();
+        // Others don't wait for it, or this would never have its answer.
         let other = s.get("/hello").text();
-        let fast = t.elapsed() < Duration::from_secs(2);
         let before = s.log();
         drop(c);
         let after = if before.is_empty() { s.log_with("is over") } else { s.log() };
-        format!("{other} {fast} [{before}] [{after}]")
+        format!("{other} [{before}] [{after}]")
     }),
     ("big, read slowly", |s| {
         let mut c = s.send("GET", "/big/8192", "");

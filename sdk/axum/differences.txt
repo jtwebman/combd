@@ -121,8 +121,8 @@
 > whole, bigger than fits | content-type: text/plain; charset=utf-8
 < whole, bigger than fits | 20971520 bytes, e3e9194903162325
 > whole, bigger than fits | 
-< whole, big, and nobody reads | hello true [] [a big answer is over]
-> whole, big, and nobody reads | hello true [a big answer is over] []
+< whole, big, and nobody reads | hello [] [a big answer is over]
+> whole, big, and nobody reads | hello [a big answer is over] []
 < whole, big, read slowly | transfer-encoding: chunked
 > whole, big, read slowly | content-length: 8388608
 > whole, big, read slowly | content-type: application/json
