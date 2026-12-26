@@ -70,6 +70,10 @@ if [ -n "$COMBD_PG_TEST" ]; then
     ../sdk/sqlx/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: sqlx in a cell failed"; exit 1; }
     grep "^sqlx: " "$out"
 fi
+# reqwest in a cell, against the real one.
+cargo build --release -q
+../sdk/reqwest/check.sh >"$out" 2>&1 || { tail -40 "$out"; echo "check: reqwest in a cell failed"; exit 1; }
+grep "^reqwest: " "$out"
 # The guard-page wall: a fault in the running cell's memory traps, and every
 # other fault still kills the process (combd-aot's own tests).
 cargo test --release -q -p combd-aot --features guard >"$out" 2>&1 || true

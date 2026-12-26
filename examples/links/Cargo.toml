@@ -1,0 +1,29 @@
+[package]
+name = "links"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Its own workspace: it builds for wasm32 on its own.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+combd-sdk = { path = "../../sdk/rust" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", features = ["gzip"] }
+
+# reqwest on combd's fetch, in a cell. Elsewhere it's the real one.
+[patch.crates-io]
+reqwest = { path = "../../sdk/reqwest" }
+
+[package.metadata.combd]
+target = "wasm32-wasip1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

@@ -11,6 +11,14 @@
   adds three lines to its `Cargo.toml` and names the pool in the URL. What
   doesn't work, or works in another way, is in the docs. `sdk/sqlx` and
   `examples/bookings`.
+- reqwest 0.12's async API runs in a cell, on combd's own fetch. An app, and
+  the crates it uses, add one line to `Cargo.toml` and name the hosts in
+  `combd.toml`. The `fetch` list, the address checks, private CAs, and limits
+  hold for it, on each redirect too. A client that asks for what a cell can't
+  have, like skipping the check of certificates, isn't built, and the error
+  says why. `sdk/reqwest` and `examples/links`.
+- `Fetch::connect_timeout_ms`, and `connect_timeout_ms` for other languages: a
+  limit for connecting alone, with DNS and TLS.
 - `combd-sdk`: `task::pg::describe` says what a statement takes and gives. A
   session has `pages`, for a result of any size, and `script`, for many
   statements at once.

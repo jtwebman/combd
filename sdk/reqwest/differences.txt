@@ -1,0 +1,42 @@
+< headers all of them: "GET /echo\naccept: */*\naccept-encoding: gzip,deflate,br\nhost: 127.0.0.1:28471\n\n"
+> headers all of them: "GET /echo\naccept: */*\naccept-encoding: gzip,deflate,br\nhost: 127.0.0.1:28471\nuser-agent: combd\n\n"
+< methods empty: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> methods empty: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 0; "
+< methods empty: "PUT /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> methods empty: "PUT /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 0; "
+< methods empty: "PATCH /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> methods empty: "PATCH /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 0; "
+< methods another: "PURGE /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+< methods another: "TRACE /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> methods another: "request error, None: error sending request for url (http://127.0.0.1:28471/echo)"
+> methods another: "request error, None: error sending request for url (http://127.0.0.1:28471/echo)"
+< bodies none of it: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> bodies none of it: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 0; "
+< streams_up a get with one: "GET /echo; accept: */*; accept-encoding: gzip,deflate,br; "
+> streams_up a get with one: "request error, None: error sending request for url (http://127.0.0.1:28471/echo)"
+< statuses in its own words: "status error, Some(404): HTTP status client error (404 Gone fishing) for url (http://127.0.0.1:28471/worded)"
+> statuses in its own words: "status error, Some(404): HTTP status client error (404 Not Found) for url (http://127.0.0.1:28471/worded)"
+< redirect_headers another: "GET /echo; accept: */*; accept-encoding: gzip,deflate,br; accept-language: en; referer: http://127.0.0.1:28471/to/302?http://127.0.0.1:28472/echo; x-key: secret; "
+< redirect_headers there and back: "GET /echo; accept: */*; accept-encoding: gzip,deflate,br; accept-language: en; referer: http://127.0.0.1:28472/to/302?http://127.0.0.1:28471/echo; x-key: secret; "
+> redirect_headers another: "GET /echo; accept: */*; accept-encoding: gzip,deflate,br; accept-language: en; referer: http://127.0.0.1:28471/to/302?http://127.0.0.1:28472/echo; "
+> redirect_headers there and back: "GET /echo; accept: */*; accept-encoding: gzip,deflate,br; accept-language: en; referer: http://127.0.0.1:28472/to/302?http://127.0.0.1:28471/echo; "
+< odd_headers another host: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 3; ; abc"
+> odd_headers another host: "request error, None: error sending request for url (http://127.0.0.1:28471/echo)"
+< odd_headers te: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 3; te: trailers; ; abc"
+> odd_headers te: "POST /echo; accept: */*; accept-encoding: gzip,deflate,br; content-length: 3; ; abc"
+< cannot any certificate: Ok("a client")
+< cannot any host's certificate: Ok("a client")
+> cannot any certificate: Err("builder error: danger_accept_invalid_certs: in a cell the node checks certificates. For a CA of your own, give the host a `ca` in the `fetch` list in combd.toml")
+> cannot any host's certificate: Err("builder error: danger_accept_invalid_hostnames: in a cell the node checks certificates. For a CA of your own, give the host a `ca` in the `fetch` list in combd.toml")
+< cannot a CA: Ok("a client")
+< cannot no CAs: Ok("a client")
+< cannot a proxy: Ok("a client")
+> cannot a CA: Err("builder error: add_root_certificate: in a cell the node checks certificates. For a CA of your own, give the host a `ca` in the `fetch` list in combd.toml")
+> cannot no CAs: Err("builder error: tls_built_in_root_certs: in a cell the node checks certificates. For a CA of your own, give the host a `ca` in the `fetch` list in combd.toml")
+> cannot a proxy: Err("builder error: proxy: a cell has none, its requests go straight from the node to the server")
+< cannot an address: Ok("a client")
+< cannot its own address: Ok("a client")
+< cannot http/2 only: Ok("a client")
+> cannot an address: Err("builder error: resolve: in a cell the node makes the connections, to the address DNS gives")
+> cannot its own address: Err("builder error: local_address: in a cell the node makes the connections, to the address DNS gives")
+> cannot http/2 only: Err("builder error: http2_prior_knowledge: a cell's requests go over HTTP/1.1")

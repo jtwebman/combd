@@ -2396,6 +2396,52 @@ row over 16 MB are errors.
 sqlx 0.9 needs `async-io` 2 and two more crates in place of `async-std`. It
 isn't done. The server in the cell wouldn't change.
 
+## reqwest and redis in a cell (0.2.1, piece 5; designed 2026-12-25)
+
+Code written for reqwest 0.12 and for the `redis` crate should run in a cell
+with as few changed lines as possible, as sqlx's does.
+
+**reqwest: tried first, the real crate on swapped parts.** It doesn't fit. On
+any wasm the real one is its browser client. It calls JavaScript, which a cell
+doesn't have, and lacks timeouts, redirect policies, `chunk`, and
+`wrap_stream`, so native code doesn't compile. That's decided in its own
+source, not in a crate under it.
+
+**What fits: a library of ours with its names,** in the place of the real one
+by one `[patch.crates-io]` line, so crates that use reqwest get it too. On
+other targets the same package passes the real crate through, from its
+repository, so an app's own tests run on the real one. It isn't a fork: none
+of its code is copied, and 0.12's API no longer changes, as 0.13 is out. It
+lives in `sdk/reqwest`, on `combd_sdk`'s streaming fetch.
+
+**What can go wrong, each with a test:**
+- It's a way around the node's checks. It has no socket: each request is a
+  `fetch`. It follows redirects itself, so a policy can see each, and asks the
+  node for none. So every hop is a request with every check: the list, the
+  address after DNS, the CA of its host.
+- A redirect carries a key to another origin. Only headers known to be
+  harmless go along, which is combd's rule and stricter than reqwest's.
+- An app says to skip the check of certificates, or to go through a proxy, and
+  the client is quietly made without. It's an error at `build()` that names
+  the setting and what to use.
+- A half-sent body looks whole to the server, or a cut-off answer looks whole
+  to the app. Chunked, with a length, packed, and in an object.
+- Something is sent twice. A request that failed isn't sent again, and one
+  whose stream is gone gives the redirect as its answer.
+- An error's kind differs, and the app's retry does the wrong thing.
+  `is_connect` means nothing was sent.
+- A time limit that counts wrong: in all, between reads, or to connect, which
+  the node learned for this (`connect_timeout_ms`).
+- It looks the same but acts differently. One suite runs on the real one and
+  in a cell, on the same server, and `differences.txt` holds every difference.
+
+**As built.** 30 cases. The differences are in the docs. Three crates from
+crates.io that use reqwest 0.12 (`reqwest-middleware`, `oauth2`, and
+`elasticsearch`) compile on it. They call its browser methods on wasm, so it
+has those, and they do nothing. reqwest 0.13 isn't done. It no longer takes
+`wasm32-wasip1` for a browser, and stops at tokio's sockets, which don't build
+there.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,

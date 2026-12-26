@@ -72,7 +72,7 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `send_durable(ptr, len) -> i64` | An object's only: a [durable send](processes.md#durable-sends). Returns its id, or 0 if too many wait. |
 | `object_id(ptr, cap: u32) -> u32` | Writes this object's own id, cut to `cap` bytes. Returns its whole length, or 0 if this isn't an object. |
 | `unsend(id: u64) -> u32` | Take back one that hasn't gone yet. 1: it never will, 0: too late. |
-| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
+| `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "connect_timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
 | `fetch_open(ptr, len) -> u64` | The same request, but bodies go [as they come](fetch.md#bodies-as-they-come). For a body you'll write, add `"stream"` to the JSON: `true`, or its length. Returns a handle, or 0 if this request can't have one. |
 | `fetch_write(handle: u64, ptr, len) -> i32` | More of the request's body, up to 1 MiB at once. It waits while the server is behind. -1: it takes no more, and `fetch_answer` says why. |
 | `fetch_end(handle: u64) -> i32` | That was all of the request's body. |

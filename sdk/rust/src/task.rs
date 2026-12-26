@@ -904,6 +904,13 @@ pub mod fetch {
     }
 
     impl Open {
+        /// The host won't have it, and none of it went out: its request has
+        /// too many open, or is an object's. ([`answer`](Open::answer) says
+        /// so too.) [`Fetch::wait`](crate::fetch::Fetch::wait) may still do.
+        pub fn refused(&self) -> bool {
+            self.h == 0
+        }
+
         /// More of the request's body. It waits while the server is behind.
         /// `Gone`: the server takes no more of it, and `answer` says how it
         /// went. If this is dropped before it's done, some of its bytes may
