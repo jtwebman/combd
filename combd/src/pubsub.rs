@@ -8,7 +8,8 @@
 //!   acknowledged, and what's held stays held, on requests of their own.
 //! - **In order**: of the messages with one ordering key, one is at work at a
 //!   time (`Feed::next`). When one fails, those behind it are given back with
-//!   it, and Google sends them all again, in order.
+//!   it, and Google sends them all again, in order. When Google sends one
+//!   again by itself, those after it are done again too (`take`).
 //!
 //! **Where it goes** is fixed: Google's two hosts below, over HTTPS, at
 //! addresses on the internet, with no redirect. The key is the app's, a
@@ -16,7 +17,7 @@
 //! (`token_uri`) is never read. Neither it nor the token it's traded for is in
 //! an error, a log, or a `Debug`.
 
-use super::{backoff, Feed, GRACE, MAX_PER_APP, WAIT};
+use super::{backoff, Feed, Item, GRACE, MAX_PER_APP, WAIT};
 use crate::fetch::{Fetcher, Held, Limits, List, Said};
 use crate::redis::Val;
 use crate::stream::End;
@@ -351,7 +352,7 @@ pub fn read(feed: &Arc<Feed>, source: &str, sub: &Sub, let_go: &AtomicBool) -> R
             continue;
         };
         pull = None;
-        match r.and_then(|b| g.take(&b)) {
+        match r.and_then(|b| g.take(&b, &mut acks, &mut lost)) {
             Ok(n) => {
                 feed.up();
                 (fails, most) = (0, (most * 2).min(AT_ONCE));
@@ -474,7 +475,13 @@ impl Google<'_> {
     }
 
     /// Take in what a pull gave: how many that was.
-    fn take(&mut self, answer: &[u8]) -> Result<usize, Bad> {
+    ///
+    /// Google gives a key's messages again from the first that isn't done, so
+    /// what it gives now counts, and not what was here. Only what's done
+    /// already, or at work, at the start of them isn't done again. After those
+    /// all are, whatever became of them here: or the consumer would see an old
+    /// one last.
+    fn take(&mut self, answer: &[u8], acks: &mut Vec<String>, lost: &mut Vec<String>) -> Result<usize, Bad> {
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "camelCase", default)]
         struct Pulled {
@@ -486,21 +493,66 @@ impl Google<'_> {
         let n = all.len();
         // Ours for a while, before anything is done with them. (If that can't
         // be said, they come again.)
-        let acks: Vec<String> = all.iter().map(|m| m.ack_id.clone()).collect();
-        let gone = self.say("modifyAckDeadline", &acks, json!({ "ackDeadlineSeconds": HOLD.as_secs() }))?;
-        let mut keys = BTreeSet::new();
-        for m in all.into_iter().filter(|m| !gone.contains(&m.ack_id)) {
-            let (id, key) = (m.message.message_id.clone(), m.message.ordering_key.clone().filter(|k| !k.is_empty()));
-            // Google gives a key's messages again from the first that isn't
-            // done: these are the ones that count, not those that wait.
-            if let Some(k) = key.as_ref().filter(|k| keys.insert((*k).clone())) {
-                self.forget("", Some(k));
+        let ids: Vec<String> = all.iter().map(|m| m.ack_id.clone()).collect();
+        let gone = self.say("modifyAckDeadline", &ids, json!({ "ackDeadlineSeconds": HOLD.as_secs() }))?;
+        let all: Vec<_> = all
+            .into_iter()
+            .filter_map(|m| {
+                let key = m.message.ordering_key.clone().filter(|k| !k.is_empty());
+                let (id, mark) = (m.message.message_id.clone(), Mark { ack: m.ack_id.clone(), key });
+                // The first of these that isn't too big.
+                Some((id, mark, m.bodies().into_iter().find_map(|b| self.feed.cfg.call(b))?))
+            })
+            .collect();
+        let feed = self.feed;
+        // No call begins or ends until all of them are in. What ended while
+        // Google was asked counts too.
+        let mut st = feed.st();
+        acks.append(&mut st.acks);
+        lost.append(&mut st.lost);
+        // The keys so far, those with one to be done, and those with one
+        // that's ours no more.
+        let (mut seen, mut again, mut broken) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for (id, mark, call) in all {
+            let ours = !gone.contains(&mark.ack);
+            if let Some(k) = &mark.key {
+                if seen.insert(k.clone()) {
+                    for id in st.unwait("", Some(k)) {
+                        self.marks.remove(&id);
+                    }
+                }
+                // It comes again, and with it those behind it.
+                if !ours {
+                    broken.insert(k.clone());
+                }
+                if broken.contains(k) {
+                    continue;
+                }
+                let first = !again.contains(k);
+                if !(first && acks.contains(&id)) {
+                    again.insert(k.clone());
+                    let at_work = st.out.values_mut().find(|o| o.entry.as_ref() == Some(&id));
+                    if !(first && at_work.is_some()) {
+                        // What comes of the call at work is nothing now.
+                        if let Some(o) = at_work {
+                            o.entry = None;
+                        }
+                        acks.retain(|a| *a != id);
+                        lost.retain(|l| *l != id);
+                        self.marks.remove(&id);
+                    }
+                }
+            } else if !ours {
+                continue;
             }
             // Here already (at work, say): the same message, come again.
-            if self.marks.insert(id.clone(), Mark { ack: m.ack_id.clone(), key: key.clone() }).is_none() {
-                self.feed.push_held(id, key, m.bodies());
+            let key = mark.key.clone();
+            if self.marks.insert(id.clone(), mark).is_none() {
+                st.bytes += call.len();
+                st.waiting.push_back(Item { entry: Some(id), key, call });
             }
         }
+        feed.tell(st);
         Ok(n)
     }
 }
