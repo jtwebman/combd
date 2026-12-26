@@ -1,0 +1,26 @@
+[app]
+name = "suite"
+domains = ["suite.localhost"]
+
+[secrets]
+PG_URL = { secret = "pg-url", type = "url" }
+FAR_URL = { secret = "far-url", type = "url" }
+
+[modules.sqlx-suite]
+engine = "interpreted"
+
+[http.web]
+module = "sqlx-suite"
+routes = ["/*"]
+max_concurrent = 100
+
+[pool.main]
+module = "combd:postgres"
+url = "$PG_URL"
+callers = ["web"]
+
+# A database whose own time zone isn't UTC.
+[pool.far]
+module = "combd:postgres"
+url = "$FAR_URL"
+callers = ["web"]

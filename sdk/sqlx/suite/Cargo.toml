@@ -1,0 +1,43 @@
+# The same sqlx code on a real connection (`cargo run`) and in a cell, whose
+# results check.sh compares.
+[package]
+name = "sqlx-suite"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chrono = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+rust_decimal = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = "1"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "chrono", "uuid", "rust_decimal", "json"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+combd-sdk = { path = "../../rust" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-async-std", "postgres", "macros", "migrate", "chrono", "uuid", "rust_decimal", "json"] }
+
+[patch.crates-io]
+async-io = { path = "../async-io" }
+async-std = { path = "../async-std" }
+home = { path = "../home" }
+
+# What `combd dev` builds it for.
+[package.metadata.combd]
+target = "wasm32-wasip1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

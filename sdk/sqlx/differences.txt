@@ -1,0 +1,39 @@
+< nulls no columns: (1, Some(0))
+> nulls no columns: (0, None)
+< wrong_types too few: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: bind message supplies 1 parameters, but prepared statement \"sqlx_s_5\" requires 2"
+> wrong_types too few: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: the statement takes 2 parameters, got 1"
+< errors a zero byte: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: insufficient data left in message"
+> errors a zero byte: "Other Some(\"08P01\") Error table None column None constraint None detail None hint None: invalid message format"
+< streams then an error: 3
+< streams then an error: 5
+< streams then an error: 10
+< streams rows before it, in a transaction: 299
+> streams rows before it, in a transaction: 297
+< scripts typed, of two: 2
+> scripts typed, of two: "error occurred while decoding column 0: mismatched types; Rust type `i32` (as SQL type `INT4`) is not compatible with SQL type `TEXT`"
+< locks_and_temp_tables one left on a pool's connection is free: false
+> locks_and_temp_tables one left on a pool's connection is free: true
+< changed_table after: "Other Some(\"0A000\") Error table None column None constraint None detail None hint None: cached plan must not change result type"
+> changed_table after: (2, Ok(1), Err("error occurred while decoding column 0: mismatched types; Rust type `i32` (as SQL type `INT4`) is not compatible with SQL type `INT8`"))
+< described described: (["id", "name", "age", "one"], [Some(false), Some(false), Some(true), None])
+< listen heard: "hello"
+< copy in: 2
+< said_of_errors_and_columns position, routine: ("Some(Original(8))", Some("errorMissingColumn"))
+< said_of_errors_and_columns schema: Some("public")
+< said_of_errors_and_columns a column's table: true
+< said_of_errors_and_columns results before a script's error: 2
+> described failed: "Other Some(\"26000\") Error table None column None constraint None detail None hint None: prepared statement \"sqlx_s_1\" does not exist"
+> listen failed: "Other Some(\"0A000\") Error table None column None constraint None detail None hint None: LISTEN doesn't work in a cell: a source in combd.toml sends an app its notifications"
+> copy failed: "Other Some(\"0A000\") Error table None column None constraint None detail None hint None: COPY doesn't work in a cell: insert many rows with UNNEST, and read many with fetch"
+> said_of_errors_and_columns position, routine: ("None", None)
+> said_of_errors_and_columns schema: None
+> said_of_errors_and_columns a column's table: false
+> said_of_errors_and_columns results before a script's error: 0
+< large_parameter 2 MB: 2097152
+> large_parameter 2 MB: "error communicating with database: too large: a statement or a message is at most 1 MB"
+< one_large_value 20 MB: 20971520
+< one_large_value rows from a write: 200
+> one_large_value 20 MB: "error communicating with database: result too large"
+> one_large_value rows from a write: "error communicating with database: result too large: over 16 MB, from a statement that writes. What it wrote is saved. Run it in a transaction to get a result of any size"
+< urls another database: "Other Some(\"3D000\") Fatal table None column None constraint None detail None hint None: database \"nowhere\" does not exist"
+> urls another database: "Other Some(\"3D000\") Fatal table None column None constraint None detail None hint None: the pool \"main\" connects to the database \"postgres\", not \"nowhere\": take it out of the URL"

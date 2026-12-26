@@ -1,0 +1,11 @@
+[package]
+name = "async-io"
+version = "1.13.0"
+edition = "2021"
+publish = false
+description = "Stands in for `async-io` under sqlx in a combd cell (see ../README.md)"
+
+[workspace]
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+combd-sdk = { path = "../../rust" }

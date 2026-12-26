@@ -2242,6 +2242,17 @@ pool each don't use up the database.
 - An answer or a statement that makes the server in the cell loop or panic.
   Both sides are the app's own, so it could only hurt itself, but it says so.
 
+**As built.** The suite has 28 cases. A cell gives what real sqlx gives, but
+for the list in `sdk/sqlx/differences.txt`, which the check holds it to. A
+changed table turned out better than planned: the server tells sqlx its new
+columns before the rows, so there's no error. The other checks: 100 requests
+at once on one pool of sqlx's, transactions dropped with the request, and an
+instance that crashes in one. `LISTEN`, `COPY`, a statement over 1 MB, and a
+row over 16 MB are errors. The 1 MB is the host's limit for a call.
+
+sqlx 0.9 needs `async-io` 2 and two more crates in place of `async-std`. It
+isn't done. The server in the cell wouldn't change.
+
 ## Name and shipping
 
 **Name: combd** (say "comb-dee"). Like a honeycomb: tiny cells packed tight,
