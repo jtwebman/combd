@@ -34,8 +34,9 @@
 //!   and whichever member is taking from it runs it: no lease, and no word
 //!   to the agent. The agent asks for members to take from the line (asks
 //!   like a session's, so `max`, the manager and other nodes' members work
-//!   as for any lease) when it has work and nobody on it, and while it's
-//!   longer than the members on it. A member with nothing to take waits on
+//!   as for any lease) when it has work and nobody on it, while it's longer
+//!   than the members on it, and for each statement that has waited `LATE`:
+//!   the members may all be on slow ones. A member with nothing to take waits on
 //!   the line for `KEEP`, then is free as usual; it stops after its
 //!   statement when it's called back, a new manager takes over, or a
 //!   session is waiting (`set_yield`). Through one agent thread, every
@@ -252,7 +253,7 @@ type Key = (u32, u64);
 /// What a pool's agent hears.
 enum Msg {
     Ask(LeaseReply),
-    /// The line has work and nobody to take it.
+    /// The line has work and nobody to take it, or nobody free to.
     Kick,
     /// From its own members.
     Started(Key, Result<(), bool>),
@@ -748,6 +749,13 @@ struct Mine {
 /// How long a node keeps a member no ask of its own has used, before it
 /// goes back to the pool.
 const KEEP: Duration = Duration::from_secs(5);
+/// How long a pooled statement waits before a member is asked for it alone,
+/// whatever the others do. A quick statement's member is free long before
+/// this, and one that isn't by then may stay on its statement for seconds,
+/// while a new connection takes about this long.
+const LATE: Duration = Duration::from_millis(20);
+/// How often the agent looks around.
+const TICK: Duration = Duration::from_millis(100);
 /// Lease ids a node gives out itself, apart from the manager's.
 const LOCAL_LEASE: u64 = 1 << 62;
 
@@ -789,6 +797,8 @@ struct Agent {
     queries: HashMap<u64, (Reply, Instant)>,
     next_query: u64,
     last_tick: Instant,
+    /// The line has statements waiting: when to look at it next.
+    watch: Option<Instant>,
     last_report: Instant,
     local: std::collections::VecDeque<Env>,
     /// Pooled statements in line, and the asks this node made for members to
@@ -823,6 +833,7 @@ impl Agent {
             queries: HashMap::new(),
             next_query: 0,
             last_tick: Instant::now(),
+            watch: None,
             last_report: Instant::now(),
             local: Default::default(),
             work,
@@ -851,14 +862,21 @@ impl Agent {
                 }
                 return;
             }
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            let wait = self.watch.map_or(TICK, |t| t.saturating_duration_since(Instant::now()).min(TICK));
+            match rx.recv_timeout(wait) {
                 Ok(m) => self.on(m),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            if self.last_tick.elapsed() >= Duration::from_millis(100) {
+            if self.last_tick.elapsed() >= TICK {
                 self.last_tick = Instant::now();
                 self.tick();
+            }
+            if self.watch.is_some_and(|t| Instant::now() >= t) {
+                self.watch = self.work.watch().then(|| Instant::now() + LATE);
+                if self.late() > 0 {
+                    self.top_up();
+                }
             }
             while let Some(env) = self.local.pop_front() {
                 self.net(env);
@@ -904,7 +922,10 @@ impl Agent {
                 self.unsent += 1;
                 self.top_up();
             }
-            Msg::Kick => self.top_up(),
+            Msg::Kick => {
+                self.watch.get_or_insert_with(|| Instant::now() + LATE);
+                self.top_up()
+            }
             Msg::Started(key, r) => {
                 let (ask, lease) = self.starting.remove(&key).unwrap_or_default();
                 match r {
@@ -923,6 +944,8 @@ impl Agent {
                             if let Some((reply, ..)) = self.take_ask(&ask) {
                                 reply(Err("the database is unreachable".into()));
                             }
+                            // (The next try is a while off, not at the next look.)
+                            self.watch = self.watch.map(|_| Instant::now() + TICK);
                         }
                     }
                 }
@@ -1137,15 +1160,23 @@ impl Agent {
         }
     }
 
+    /// Statements in line that have waited `LATE`, with every member busy.
+    fn late(&self) -> usize {
+        self.work.late(Instant::now() + Duration::from_millis(self.cfg.wait_ms) - LATE, self.cfg.max)
+    }
+
     /// Members to take from the line: one per statement waiting, up to the
-    /// pool's max, counting those pulling or asked for already. Each is an
-    /// ask like a session's (local, from the manager, or another node's).
+    /// pool's max, counting those pulling or asked for already. One that's
+    /// late has waited for those pulling, so only those asked for count. Each
+    /// is an ask like a session's (local, from the manager, or another
+    /// node's).
     fn want_pullers(&mut self) {
         if self.retiring {
             return;
         }
         let (waiting, pulling, asked) = self.work.look();
-        let n = waiting.min(self.cfg.max).saturating_sub(pulling + asked);
+        let late = self.late().min(self.cfg.max.saturating_sub(pulling));
+        let n = waiting.min(self.cfg.max).saturating_sub(pulling).max(late).saturating_sub(asked);
         self.work.asked(n);
         for _ in 0..n {
             self.next_ask += 1;
@@ -1887,3 +1918,7 @@ mod tls_tests {
         assert!(target(&PoolCfg { ca: Some("ca.pem".into()), ..PoolCfg::new("main", "postgres://u@h/x") }).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pool.rs"]
+mod pool_tests;

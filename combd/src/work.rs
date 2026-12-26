@@ -10,6 +10,10 @@
 //! push wakes it, with no word to the agent), then stops pulling inside the
 //! same lock a push checks for pullers, so either it takes the item or the
 //! push sees nobody pulling and says to tell the agent.
+//!
+//! And an item isn't left behind pullers that are all busy for long: a push
+//! that finds none waiting says to tell the agent too, once, and the agent
+//! watches the line until it's empty (`watch`, `late`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -30,6 +34,8 @@ struct Inner<T> {
     asked: usize,
     /// The agent has been told, and hasn't looked since.
     told: bool,
+    /// The agent watches the line: it needs no telling that items wait.
+    watched: bool,
     /// Pullers to let go at their next pull, for others waiting on a whole
     /// connection (a session): a puller with work never stops otherwise.
     yielding: usize,
@@ -39,18 +45,21 @@ struct Inner<T> {
 
 impl<T> Default for Work<T> {
     fn default() -> Work<T> {
-        Work { inner: Mutex::new(Inner { line: VecDeque::new(), pulling: 0, asked: 0, told: false, yielding: 0, idle: 0 }), ready: Condvar::new() }
+        Work { inner: Mutex::new(Inner { line: VecDeque::new(), pulling: 0, asked: 0, told: false, watched: false, yielding: 0, idle: 0 }), ready: Condvar::new() }
     }
 }
 
 impl<T> Work<T> {
-    /// In line until `deadline`. True: nobody pulls or is on the way, so
-    /// tell the agent (once, until it looks).
+    /// In line until `deadline`. True: tell the agent. Nobody pulls or is on
+    /// the way (once, until it looks), or none that pull are waiting for an
+    /// item (once, until the line is empty when it checks, `watch`).
     pub fn push(&self, item: T, deadline: Instant) -> bool {
         let mut w = self.inner.lock().unwrap();
         w.line.push_back((item, deadline));
-        let tell = w.pulling == 0 && w.asked == 0 && !w.told;
-        w.told |= tell;
+        let none = w.pulling == 0 && w.asked == 0 && !w.told;
+        let tell = none || !w.watched && w.line.len() > w.idle;
+        w.told |= none;
+        w.watched |= tell;
         if w.idle > 0 {
             self.ready.notify_one();
         }
@@ -146,6 +155,25 @@ impl<T> Work<T> {
         out
     }
 
+    /// For the agent, which was told: is there still something to watch? If
+    /// not, the next push that has to wait tells it again.
+    pub fn watch(&self) -> bool {
+        let mut w = self.inner.lock().unwrap();
+        w.watched = !w.line.is_empty();
+        w.watched
+    }
+
+    /// Items with a deadline of `by` or before (they've waited that long),
+    /// `most` at most, behind pullers that are all busy. With nobody pulling,
+    /// `look` says all there is to know.
+    pub fn late(&self, by: Instant, most: usize) -> usize {
+        let w = self.inner.lock().unwrap();
+        if w.pulling == 0 {
+            return 0;
+        }
+        w.line.iter().skip(w.idle).take(most).take_while(|(_, d)| *d <= by).count()
+    }
+
     /// For the agent: (waiting, pulling, asked for). It's looked, so the
     /// next push into an idle line tells it again.
     pub fn look(&self) -> (usize, usize, usize) {
@@ -219,7 +247,8 @@ mod tests {
         let p = puller(w.clone(), flag.clone());
         std::thread::sleep(Duration::from_millis(50));
         assert!(!w.push(1, later), "someone waits: no word to the agent");
-        assert!(!w.push(2, later));
+        // (It may not have taken the first yet: then this one has to wait.)
+        w.push(2, later);
         std::thread::sleep(Duration::from_millis(50));
         w.set_yield(1);
         assert_eq!(p.join().unwrap(), vec![1, 2]);
@@ -236,6 +265,28 @@ mod tests {
         assert_eq!(w.pull_wait(Duration::from_millis(50), &flag), None);
         assert!(t.elapsed() >= Duration::from_millis(50));
         assert_eq!(w.look(), (0, 0, 0));
+    }
+
+    /// Items that wait behind busy pullers: one word to the agent, however
+    /// many there are, until it finds the line empty. It hears which waited
+    /// long.
+    #[test]
+    fn a_line_behind_busy_pullers_is_watched() {
+        let w = Work::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        w.add_puller();
+        assert!(w.push(0, at(0)), "the puller isn't waiting for it");
+        assert_eq!((1..1000).filter(|&i| w.push(i, at(i))).count(), 0);
+        assert_eq!((w.late(at(4), 100), w.late(at(999), 100)), (5, 100));
+        assert!(w.watch(), "it goes on");
+        while w.take().is_some() {}
+        assert!(!w.push(1, at(1)), "the agent hasn't looked");
+        w.take();
+        assert!(!w.watch());
+        assert!(w.push(2, at(2)), "it stopped, so it's told again");
+        w.stop_pulling();
+        assert_eq!(w.late(at(9), 100), 0, "nobody pulls: not for this");
     }
 
     #[test]

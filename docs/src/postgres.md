@@ -209,6 +209,9 @@ with no change. See [sqlx](sqlx.md).
 ## How the pool behaves
 
 - It starts a connection when it's asked and none is free, up to `max`.
+- A pooled statement waits about 20 ms for a connection that's at work, then
+  asks for one more. So quick statements share a few connections, and a slow
+  one doesn't hold up the others while there's room under `max`.
 - At `max`, an ask waits in line, and fails after `wait_ms`. A session
   waiting for a whole connection goes ahead of pooled statements.
 - A connection free for `idle_ms` closes.

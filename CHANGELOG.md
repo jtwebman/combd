@@ -47,6 +47,9 @@
   1 MB. An app can have 64 MB of requests over 1 MB on their way from one
   node. On a node from before, a larger one ends the instance, so update
   every node first.
+- Fixed: one slow statement on a Postgres or Redis pool could hold up quick
+  ones, with room for more connections under `max`. A statement that has waited
+  20 ms gets one more connection now, if there's room.
 - Fixed: a pooled `SELECT` with a result far over 16 MB was read to its end
   before it failed. It fails as soon as it's over, and its connection closes.
 - `pg::query`, and `pg_query` for other languages, learned more types:
