@@ -3293,3 +3293,42 @@ Measured again with 10 connections, two turns each, 8 s a turn:
 
 What's left of `/api/count` is 0.8 us a request, in small parts all over the
 event loop.
+
+## 0.2.0 against 0.2.1 (2026-12-26)
+
+`A=../v0.2.0 SECS=30 REQ_SECS=10 bench/ab.sh`: as for 0.2.0 above, in turns
+(old, new, new, old), on the Mac. The mean of each version's two turns:
+
+| Test | 0.2.0 | 0.2.1 |
+|---|---|---|
+| Arena, 8 bots: ping p50 | 0.76 ms | 0.78 ms |
+| Arena, 8 bots: ping p99 | 1.91 ms | 1.85 ms |
+| `GET /`, 10 conns | 75,063 req/s | 75,581 |
+| `GET /`, 100 conns | 99,397 req/s | 98,259 (-1%) |
+| `GET /api/count`, 10 conns | 55,513 req/s | 55,204 (-1%) |
+| `GET /api/count`, 100 conns | 112,203 req/s | 111,003 (-1%) |
+| 1,000 clicking pages: CPU, echo p99 | 11%, 164 ms | 12%, 162 ms |
+| X clone, 10 conns | 5,551 req/s | 5,769 (turns differ by 8%) |
+| X clone, 100 conns | 8,126 req/s | 8,637 (+6%) |
+| X clone, 1,000 conns | 8,140 req/s | 8,694 (+7%) |
+
+No errors, and no click lost, on either.
+
+With 1,000 connections those turns gave `GET /` 6% less and `/api/count` 5%
+less. Eight more turns of 12 s, four each, say it was chance:
+
+| Test | 0.2.0 | 0.2.1 |
+|---|---|---|
+| `GET /`, 1,000 conns | 85,253 req/s | 87,067 (turns differ by 9%) |
+| `GET /api/count`, 1,000 conns | 87,807 req/s | 86,070 (turns differ by 8%) |
+
+**Large answers through a pool.** 0.2.1 looks at each message's length as it
+comes from Postgres, so a server can't fill the node's memory. It doesn't show.
+The same guest on both, JSON answers, two turns of 4 s each:
+
+| Statement | 0.2.0, p50 | 0.2.1, p50 |
+|---|---|---|
+| `SELECT 1`, 4 at a time | 0.53 ms | 0.55 ms |
+| 10,000 small rows, 2 at a time | 17.1 ms | 17.0 ms |
+| A row of 1 MB, 2 at a time | 25.7 ms | 25.8 ms |
+| 8 rows of 1 MB, 1 at a time | 257 ms | 252 ms |
