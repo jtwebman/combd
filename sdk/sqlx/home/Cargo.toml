@@ -1,0 +1,8 @@
+[package]
+name = "home"
+version = "0.5.12"
+edition = "2021"
+publish = false
+description = "Stands in for `home` under sqlx in a combd cell (see ../README.md)"
+
+[workspace]

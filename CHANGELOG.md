@@ -6,6 +6,14 @@
   `exec` in `combd-sdk` pass parameters and rows in Postgres's binary format.
   Every type goes through exact, and the node doesn't read the values.
   `examples/ledger`.
+- sqlx runs in a cell, on a Postgres pool: the real crate, version 0.8, with
+  its queries, derives, transactions, streams, macros, and migrations. An app
+  adds three lines to its `Cargo.toml` and names the pool in the URL. What
+  doesn't work, or works in another way, is in the docs. `sdk/sqlx` and
+  `examples/bookings`.
+- `combd-sdk`: `task::pg::describe` says what a statement takes and gives. A
+  session has `pages`, for a result of any size, and `script`, for many
+  statements at once.
 - `pg::query`, and `pg_query` for other languages, learned more types:
   `numeric`, `date`, `time`, `timestamp`, `timestamptz`, `bytea`, `uuid`,
   enums, domains, arrays, and pgvector's `vector`. A parameter can be of any
@@ -21,6 +29,8 @@
 - Changed: `json` and `jsonb` come as Postgres writes them, with their spaces
   and their keys in order. A number in one that's too big for 64 bits stays
   whole. It was rounded.
+- Fixed: after a `COPY` through a pool, its connection could give each
+  statement the answer of the one before. It closes now.
 - Fixed: a server that isn't Postgres could end the node, with types made of
   other types without end.
 - What an app prints (stdout and stderr) goes to combd's log as it runs, a

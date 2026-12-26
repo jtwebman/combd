@@ -1468,7 +1468,7 @@ impl Target {
                 })?;
                 loop {
                     match connect(&rt, &pg, tls) {
-                        Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::new(), broken: false, notes })),
+                        Ok((client, notes)) => return Ok(Link::Pg(PgLink { rt, client, stmts: Stmts::default(), broken: false, notes })),
                         Err(e) => {
                             let full = e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS);
                             if !again(full, "postgres", why(&e)) {
@@ -1486,7 +1486,8 @@ impl Link {
     /// Its session, transaction, and locks are gone.
     fn broken(&self) -> bool {
         match self {
-            Link::Pg(p) => p.broken,
+            // (Or it's in the middle of a result nobody will read.)
+            Link::Pg(p) => p.broken || p.stmts.open.is_some(),
             Link::Redis(c) => c.broken,
         }
     }
@@ -1522,7 +1523,7 @@ impl Link {
         let answer = if dirty {
             // The reset, then the statement, sent back to back: the
             // server runs them in order, so it starts clean.
-            let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req)));
+            let (r, a) = p.rt.block_on(in_order(p.client.batch_execute(RESET), run(&p.client, &mut p.stmts, req, leased)));
             if r.is_err() {
                 p.broken = true;
                 pgstmt::refuse(req, LOST)
@@ -1530,9 +1531,9 @@ impl Link {
                 a
             }
         } else {
-            p.rt.block_on(run(&p.client, &mut p.stmts, req))
+            p.rt.block_on(run(&p.client, &mut p.stmts, req, leased))
         };
-        p.broken |= p.client.is_closed();
+        p.broken |= p.client.is_closed() || p.stmts.lost;
         answer
     }
 }
@@ -1743,6 +1744,31 @@ mod tls_tests {
         assert!(connect(&rt, &url.parse().unwrap(), &crate::s3::tls_config()).is_ok(), "plain");
         let e = connect(&rt, &format!("{url}{sep}sslmode=require").parse().unwrap(), &crate::s3::tls_config()).err().expect("require: no TLS, no connection");
         assert!(e.to_string().to_lowercase().contains("tls"), "{e}");
+    }
+
+    /// A session given back in the middle of a result: its connection closes,
+    /// and isn't kept busy with rows nobody reads. (`COPY` closes it too.)
+    #[test]
+    fn half_a_result_ends_the_connection() {
+        use combd_sdk::pg::host;
+        let Ok(url) = std::env::var("COMBD_PG_TEST") else {
+            eprintln!("skipping: set COMBD_PG_TEST to a Postgres URL");
+            return;
+        };
+        let to = target(&PoolCfg::new("main", &url)).unwrap();
+        let rows = "SELECT repeat('x', 100000) FROM generate_series(1, 20)";
+        for (kind, q, more, broken) in [(host::PAGES, rows, true, true), (host::PAGES, "SELECT 1", false, false), (host::RUN, rows, false, false), (host::RUN, "COPY (SELECT 1) TO STDOUT", false, true)] {
+            let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+            let r = host::told(link.exec(&host::asks(kind, q, &[]), false, true));
+            assert_eq!((r.is_ok_and(|r| r.more), link.broken()), (more, broken), "{q}");
+        }
+        // Read to its end, it's kept.
+        let Ok(mut link) = to.open(None, 0) else { panic!("no connection") };
+        let mut r = host::told(link.exec(&host::asks(host::PAGES, rows, &[]), false, true)).unwrap();
+        while r.more {
+            r = host::told(link.exec(&host::asks(host::NEXT, "", &[]), false, true)).unwrap();
+        }
+        assert!(!link.broken() && link.reset());
     }
 
     /// A pool's `ca` alone vouches for its server: over TLS, whatever its URL

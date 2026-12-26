@@ -142,8 +142,25 @@ for r in 0..rows.len() {
 - The error is a `pg::Error`, with `code`, `message`, `detail`, `hint`,
   `constraint`, `table`, and `column`.
 
-To read many rows, open a session, declare a cursor in a transaction, and
-fetch some at a time. An answer holds 16 MB at most.
+An answer holds 16 MB at most. To read more, use a session's `pages`, which
+gives about 1 MB at a time and has no limit:
+
+```rust
+let mut db = task::pg::open("main").await?;
+let mut page = db.pages("SELECT id, body FROM posts", &[]).await?;
+loop {
+    for r in 0..page.len() {
+        let id: i64 = page.get(r, 0)?;
+    }
+    if !page.more {
+        break;
+    }
+    page = db.next().await?;
+}
+```
+
+The database waits between pages. If the session closes before the last page,
+its connection closes too.
 
 This needs combd 0.2.1 on every node. On an older one the call gives an error
 that says so, and the statement doesn't run.
@@ -172,6 +189,11 @@ is reset with a rollback, then what `DISCARD ALL` does. Every lock is
 released. The holder's next call after `lease_ms` gets an error.
 
 To hear `NOTIFY`, use a [source](sources.md), not a session with `LISTEN`.
+
+## sqlx
+
+Code written for [sqlx](https://github.com/launchbadge/sqlx) runs on a pool
+with no change. See [sqlx](sqlx.md).
 
 ## How the pool behaves
 
@@ -262,6 +284,9 @@ why, like `invalid peer certificate: UnknownIssuer`.
 [`examples/ledger`](https://github.com/jtwebman/combd/tree/main/examples/ledger)
 keeps money in `numeric` with `pg::exec`, and answers by the constraint that
 failed. It can also run on a database with a private CA.
+
+[`examples/bookings`](https://github.com/jtwebman/combd/tree/main/examples/bookings)
+uses sqlx, with migrations, a transaction, and a stream of rows.
 
 [`examples/x`](https://github.com/jtwebman/combd/tree/main/examples/x) is
 an X clone on Postgres: users, posts, follows, likes, a home timeline. It

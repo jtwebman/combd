@@ -18,6 +18,7 @@
 - [Storage and durability](storage.md)
 - [Shared SQL databases](sql.md)
 - [Postgres pools](postgres.md)
+- [sqlx](sqlx.md)
 - [Redis pools](redis.md)
 - [HTTP requests to the outside](fetch.md)
 - [The Rust SDK](rust-sdk.md)
