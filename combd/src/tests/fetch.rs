@@ -369,6 +369,32 @@ fn a_clouds_metadata_is_never_reached_() {
     settled(&f);
 }
 
+/// On a machine of Google's, where its metadata server really answers
+/// (plan.md, "Credentials from the host"): the test can reach it, and an app
+/// can't, by its addresses or its names, though every list allows it.
+#[test]
+#[ignore = "needs a machine on Google"]
+fn on_googles_machine_an_app_cant_ask_for_its_token() {
+    let mut s = std::net::TcpStream::connect_timeout(&"169.254.169.254:80".parse().unwrap(), Duration::from_secs(3)).expect("no metadata server: is this a machine of Google's?");
+    s.write_all(b"GET /computeMetadata/v1/instance/id HTTP/1.1\r\nhost: metadata.google.internal\r\nmetadata-flavor: Google\r\nconnection: close\r\n\r\n").unwrap();
+    let mut said = String::new();
+    s.read_to_string(&mut said).unwrap();
+    assert!(said.starts_with("HTTP/1.1 200"), "{said}");
+    let list = ["*", "0.0.0.0/0", "::/0", "169.254.169.254", "metadata.google.internal", "metadata", "sidecar:rec"];
+    for host in ["169.254.169.254", "metadata.google.internal", "metadata", "[::ffff:169.254.169.254]", "[fd20:ce::254]"] {
+        let f = Arc::new(Fetcher::new("0.0.0.0/0, ::/0", Limits::default()).sidecars(&format!("rec=http://{host}:80 *")));
+        let path = "/computeMetadata/v1/instance/service-accounts/default/token";
+        for mut ask in [json!({ "url": format!("http://{host}{path}") }), json!({ "url": path, "sidecar": "rec" })] {
+            ask["headers"] = json!([["metadata-flavor", "Google"]]);
+            let (r, body) = send(&f, &list, ask, b"");
+            println!("{host}: {r}");
+            assert_eq!((r["kind"].as_str(), r["sent"].as_bool()), (Some("denied"), Some(false)), "{host}: {r}");
+            assert!(body.is_empty(), "{host}");
+        }
+        settled(&f);
+    }
+}
+
 #[test]
 fn a_request_goes_out_as_asked() {
     each_way(&[How::Whole, How::Answer], a_request_goes_out_as_asked_);

@@ -80,6 +80,12 @@ impl Lent {
         Lent::new(at)
     }
 
+    /// The token it has.
+    #[cfg(test)]
+    pub fn now(&self) -> Option<String> {
+        self.have(Duration::ZERO)
+    }
+
     /// The token, unless it has no more than `left`.
     fn have(&self, left: Duration) -> Option<String> {
         let t = self.token.lock().unwrap();

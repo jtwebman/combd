@@ -825,5 +825,33 @@ fn googles_own_bucket_does_what_its_documents_say() {
     assert!(keys.len() == 1005 && keys.is_sorted(), "{}", keys.len());
     each(&|i| b.delete(&keys[i]).unwrap());
     // Another secret is refused, and reads as an error, never as "not there".
-    assert!(S3 { secret: "nope".into(), ..b.clone() }.get(&k).is_err());
+    // (With the machine's credentials there is none.)
+    assert!(b.lent.is_some() || S3 { secret: "nope".into(), ..b.clone() }.get(&k).is_err());
+}
+
+/// On a machine of Google's, with `COMBD_S3_KEY=host`: a call every 5 seconds
+/// for `COMBD_MINUTES` (70, past the first token's end), and none fails.
+#[test]
+#[ignore = "needs a machine on Google, for over an hour"]
+fn on_googles_machine_the_bucket_outlives_a_token() {
+    let b = S3::from_env().expect("set COMBD_S3, COMBD_S3_BUCKET, and COMBD_S3_KEY=host");
+    let lent = b.lent.clone().expect("COMBD_S3_KEY=host");
+    let minutes = std::env::var("COMBD_MINUTES").map_or(70, |m| m.parse().unwrap());
+    let (t, k) = (Instant::now(), format!("_combd/real/{}", crate::host::now_ms()));
+    let mut tag = b.put(&k, b"0", &Cond::IfAbsent).unwrap().unwrap();
+    // (Never the tokens themselves, only that there's another.)
+    let (mut first, mut n, mut others) = (lent.now(), 0, 0);
+    while t.elapsed() < Duration::from_secs(60 * minutes) {
+        n += 1;
+        std::thread::sleep(Duration::from_secs(5));
+        tag = b.put(&k, n.to_string().as_bytes(), &Cond::IfMatch(tag)).unwrap_or_else(|e| panic!("after {:?}: {e}", t.elapsed())).expect("nobody else writes");
+        assert_eq!(b.get(&k).unwrap().unwrap(), (n.to_string().into_bytes(), tag.clone()));
+        if lent.now() != first {
+            (first, others) = (lent.now(), others + 1);
+            println!("another token after {:?}", t.elapsed());
+        }
+    }
+    b.delete(&k).unwrap();
+    println!("{n} writes and reads in {:?}, with {others} tokens after the first", t.elapsed());
+    assert!(minutes < 65 || others > 0, "the first token never ended: this shows nothing");
 }

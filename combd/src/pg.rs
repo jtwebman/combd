@@ -1958,6 +1958,28 @@ mod tls_tests {
     use super::*;
     use combd_sdk::pg::host;
 
+    /// On a machine of Google's, a pool can't reach its metadata server by the
+    /// names that lead there, though the owner's list has everything in it.
+    /// (`on_googles_machine_an_app_cant_ask_for_its_token` shows that it's there.)
+    #[test]
+    #[ignore = "needs a machine on Google"]
+    fn on_googles_machine_a_pool_cant_reach_its_metadata() {
+        let wide = Egress::parse("0.0.0.0/0, ::/0, 169.254.169.254/32");
+        for host in ["169.254.169.254", "metadata.google.internal", "metadata"] {
+            let named: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&(host, 80)).expect(host).collect();
+            assert!(named.iter().any(|a| crate::fetch::metadata(a.ip())), "{host}: {named:?}");
+            let pg = format!("postgres://u@{host}:80/db").parse::<Config>().unwrap();
+            assert!(wide.pin(&pg).is_err() && no_metadata(&pg).is_err(), "{host}");
+            let to = crate::redis::Target::parse(&format!("redis://{host}:80")).unwrap();
+            for e in [None, Some(wide.clone())] {
+                let times = crate::redis::Times { connect: Duration::from_secs(1), request: Duration::from_secs(1) };
+                let why = crate::redis::Conn::open(&to, e, times).err().expect(host).why;
+                assert!(why.contains("isn't allowed"), "{host}: {why}");
+            }
+            println!("{host}: refused");
+        }
+    }
+
     /// A fleet's pools reach public and private networks, and loopback
     /// only where the operator lists it, never link-local or a metadata
     /// service (not even dressed as IPv6), and connect to the address they

@@ -831,105 +831,116 @@ fn big_ones() {
 fn googles_own_pubsub() {
     let project = std::env::var("COMBD_PUBSUB_PROJECT").expect("COMBD_PUBSUB_PROJECT");
     let key = std::fs::read_to_string(std::env::var("COMBD_PUBSUB_KEY").expect("COMBD_PUBSUB_KEY")).unwrap();
-    let sub = |s: &str| format!("projects/{project}/subscriptions/combd-test{s}");
+    let names = std::env::var("COMBD_PUBSUB_NAMES").unwrap_or("combd-test".into());
+    let sub = |s: &str| format!("projects/{project}/subscriptions/{names}{s}");
     let f = reads_of(&sub("-none"), "", 1).f;
     // Requests of the test's own, to a topic or a subscription.
     let direct = |what: String| super::Google { feed: &f, source: "test", key: Key::read(&key).unwrap(), from: TOKEN.into(), at: format!("{API}/v1/{what}"), token: None, marks: HashMap::new() };
     let publish = |s: &str, all: &[(&[u8], &str)]| {
         let all: Vec<Json> = all.iter().map(|(b, k)| json!({ "data": crate::ws::base64(b), "attributes": { "at": "x" }, "orderingKey": k })).collect();
-        direct(format!("projects/{project}/topics/combd-test{s}")).ask("publish", &json!({ "messages": all }), ASK).unwrap_or_else(|e| panic!("{}", e.why)).wait(&f).unwrap_or_else(|e| panic!("{}", e.why));
+        direct(format!("projects/{project}/topics/{names}{s}")).ask("publish", &json!({ "messages": all }), ASK).unwrap_or_else(|e| panic!("{}", e.why)).wait(&f).unwrap_or_else(|e| panic!("{}", e.why));
     };
     let secret = |t: &str| t.contains("ya29") || t.contains("assertion=e") || t.contains("PRIVATE");
 
-    publish("", &[(b"one", "")]);
-    let r = reads_of(&sub(""), &key, 5);
-    let (token, m) = r.next();
-    println!("a message: {m}");
-    assert!(m["message"] == "one" && m["attributes"]["at"] == "x" && m["attempts"].is_null() && m["published"] != "", "{m}");
-    r.answer(token, false);
-    let t = Instant::now();
-    let (token, again) = r.within(90_000).expect("it didn't come again");
-    println!("one that failed came again after {:?}", t.elapsed());
-    assert!(again == m && t.elapsed() > AGAIN / 2);
-    // At work for longer than the subscription's 10 seconds.
-    assert_eq!(r.within(40_000), None, "it came again while it was at work");
-    r.answer(token, true);
-    publish("", &[(&vec![b'x'; 9 << 20], "")]);
-    let (token, m) = r.within(60_000).expect("the big one didn't come");
-    assert_eq!(m["too_big"], true);
-    r.answer(token, true);
-    assert_eq!(r.within(45_000), None, "what's done came again");
-    r.leave();
+    // Each part has a subscription of its own, so they go at once.
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            publish("", &[(b"one", "")]);
+            let r = reads_of(&sub(""), &key, 5);
+            let (token, m) = r.next();
+            println!("a message: {m}");
+            assert!(m["message"] == "one" && m["attributes"]["at"] == "x" && m["attempts"].is_null() && m["published"] != "", "{m}");
+            r.answer(token, false);
+            let t = Instant::now();
+            let (token, again) = r.within(90_000).expect("it didn't come again");
+            println!("one that failed came again after {:?}", t.elapsed());
+            assert!(again == m && t.elapsed() > AGAIN / 2);
+            // At work for longer than the subscription's 10 seconds.
+            assert_eq!(r.within(40_000), None, "it came again while it was at work");
+            r.answer(token, true);
+            // (A request to Google may be 10 MB, and this is a third bigger in it.)
+            publish("", &[(&vec![b'x'; 7 << 20], "")]);
+            let (token, m) = r.within(60_000).expect("the big one didn't come");
+            assert_eq!(m["too_big"], true);
+            r.answer(token, true);
+            assert_eq!(r.within(45_000), None, "what's done came again");
+            r.leave();
 
-    let t = Instant::now();
-    let mut call = direct(sub("")).ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
-    let got = loop {
-        if let Some(r) = call.done() {
-            break r;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    println!("a pull with nothing to give: {:?} after {:?}", got.map(|b| String::from_utf8(b).unwrap()), t.elapsed());
-    assert!(t.elapsed() < PULL - Duration::from_secs(15), "PULL is too short");
-    let call = direct(sub("")).ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
-    std::thread::sleep(Duration::from_secs(3));
-    drop(call);
-    std::thread::sleep(WAIT / 4);
-    publish("", &[(b"two", "")]);
-    let (t, r) = (Instant::now(), reads_of(&sub(""), &key, 5));
-    let (token, _) = r.within(90_000).expect("a pull that was dropped took it");
-    println!("after a pull that was dropped, a message came in {:?}", t.elapsed());
-    r.answer(token, true);
-    r.leave();
-
-    publish("-ordered", &[(b"1", "k"), (b"2", "k"), (b"3", "k"), (b"4", "k")]);
-    let r = reads_of(&sub("-ordered"), &key, 10);
-    let mut order = String::new();
-    while !order.ends_with('4') {
-        let (token, m) = r.within(120_000).unwrap_or_else(|| panic!("nothing after {order}"));
-        order += m["message"].as_str().unwrap();
-        r.answer(token, order != "12");
-    }
-    println!("in the order of their key, the second failing once: {order}");
-    assert_eq!(order, "12234");
-    r.leave();
-
-    publish("-dead", &[(b"x", "")]);
-    let r = reads_of(&sub("-dead"), &key, 5);
-    for tries in 1..=2 {
-        let (token, m) = r.within(120_000).expect("nothing came");
-        println!("with a dead-letter topic: attempts {}", m["attempts"]);
-        assert!(m["attempts"].as_u64() >= Some(tries), "{m}");
-        r.answer(token, tries == 2);
-    }
-    r.leave();
-
-    // Exactly once: one good ID and one that isn't, in one request.
-    publish("-once", &[(b"x", "")]);
-    let mut g = direct(sub("-once"));
-    let ack = loop {
-        let mut call = g.ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
-        let b = loop {
-            if let Some(r) = call.done() {
-                break r.unwrap_or_else(|e| panic!("{}", e.why));
+            let t = Instant::now();
+            let mut call = direct(sub("")).ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
+            let got = loop {
+                if let Some(r) = call.done() {
+                    break r;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            println!("a pull with nothing to give: {:?} after {:?}", got.map(|b| String::from_utf8(b).unwrap()), t.elapsed());
+            assert!(t.elapsed() < PULL - Duration::from_secs(15), "PULL is too short");
+            let call = direct(sub("")).ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
+            std::thread::sleep(Duration::from_secs(3));
+            drop(call);
+            std::thread::sleep(WAIT / 4);
+            publish("", &[(b"two", "")]);
+            let (t, r) = (Instant::now(), reads_of(&sub(""), &key, 5));
+            let (token, _) = r.within(90_000).expect("a pull that was dropped took it");
+            println!("after a pull that was dropped, a message came in {:?}", t.elapsed());
+            r.answer(token, true);
+            r.leave();
+        });
+        sc.spawn(|| {
+            publish("-ordered", &[(b"1", "k"), (b"2", "k"), (b"3", "k"), (b"4", "k")]);
+            let r = reads_of(&sub("-ordered"), &key, 10);
+            let mut order = String::new();
+            while !order.ends_with('4') {
+                let (token, m) = r.within(120_000).unwrap_or_else(|| panic!("nothing after {order}"));
+                order += m["message"].as_str().unwrap();
+                r.answer(token, order != "12");
             }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let v: Json = serde_json::from_slice(&b).unwrap();
-        if let Some(a) = v["receivedMessages"][0]["ackId"].as_str() {
-            break a.to_string();
-        }
-    };
-    let mixed = g.ask("acknowledge", &json!({ "ackIds": [ack, "not-one"] }), ASK).ok().unwrap().wait(&f);
-    println!("one bad acknowledgment ID of two: {mixed:?}");
-    let good = g.ask("acknowledge", &json!({ "ackIds": [ack] }), ASK).ok().unwrap().wait(&f);
-    println!("and the good one again, alone: {good:?}");
-
-    for (what, s, key) in [("a subscription that isn't there", "-none", key.clone()), ("one it may not read", "-closed", key.clone()), ("another key", "", self::key().0)] {
-        let r = reads_of(&sub(s), &key, 5);
-        let why = r.trouble();
-        println!("{what}: {why}");
-        assert!(why.contains("Google says 4") && !secret(&why), "{why}");
-        r.leave();
-    }
+            println!("in the order of their key, the second failing once: {order}");
+            assert_eq!(order, "12234");
+            r.leave();
+        });
+        sc.spawn(|| {
+            publish("-dead", &[(b"x", "")]);
+            let r = reads_of(&sub("-dead"), &key, 5);
+            for tries in 1..=2 {
+                let (token, m) = r.within(120_000).expect("nothing came");
+                println!("with a dead-letter topic: attempts {}", m["attempts"]);
+                assert!(m["attempts"].as_u64() >= Some(tries), "{m}");
+                r.answer(token, tries == 2);
+            }
+            r.leave();
+        });
+        sc.spawn(|| {
+            // Exactly once: one good ID and one that isn't, in one request.
+            publish("-once", &[(b"x", "")]);
+            let mut g = direct(sub("-once"));
+            let ack = loop {
+                let mut call = g.ask("pull", &json!({ "maxMessages": 1 }), PULL).unwrap_or_else(|e| panic!("{}", e.why));
+                let b = loop {
+                    if let Some(r) = call.done() {
+                        break r.unwrap_or_else(|e| panic!("{}", e.why));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let v: Json = serde_json::from_slice(&b).unwrap();
+                if let Some(a) = v["receivedMessages"][0]["ackId"].as_str() {
+                    break a.to_string();
+                }
+            };
+            let mixed = g.ask("acknowledge", &json!({ "ackIds": [ack, "not-one"] }), ASK).ok().unwrap().wait(&f);
+            println!("one bad acknowledgment ID of two: {mixed:?}");
+            let good = g.ask("acknowledge", &json!({ "ackIds": [ack] }), ASK).ok().unwrap().wait(&f);
+            println!("and the good one again, alone: {good:?}");
+        });
+        sc.spawn(|| {
+            for (what, s, key) in [("a subscription that isn't there", "-none", key.clone()), ("one it may not read", "-closed", key.clone()), ("another key", "", self::key().0)] {
+                let r = reads_of(&sub(s), &key, 5);
+                let why = r.trouble();
+                println!("{what}: {why}");
+                assert!(why.contains("Google says 4") && !secret(&why), "{why}");
+                r.leave();
+            }
+        });
+    });
 }
