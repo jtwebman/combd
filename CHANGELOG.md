@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1 (not released yet)
+## 0.2.1 (2026-12-26)
 
 - Update every node before an app uses anything new here. A node on 0.2.0 can't
   run such an app. A fleet with its bucket on Google can't go back to 0.2.0.
