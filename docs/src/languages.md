@@ -73,11 +73,19 @@ Imports from the `combd` module. A call that waits, like Postgres or
 | `object_id(ptr, cap: u32) -> u32` | Writes this object's own id, cut to `cap` bytes. Returns its whole length, or 0 if this isn't an object. |
 | `unsend(id: u64) -> u32` | Take back one that hasn't gone yet. 1: it never will, 0: too late. |
 | `fetch(ptr, len) -> u32` | An [HTTP request](fetch.md) to the outside: `{"url", "method", "headers": [[name, value]], "timeout_ms", "redirects", "sidecar"}`, a newline, then the body. Returns the answer's length: `{"status", "headers", "url"}`, a newline, and the body, or `{"error", "kind", "sent"}`. |
+| `fetch_open(ptr, len) -> u64` | The same request, but bodies go [as they come](fetch.md#bodies-as-they-come). For a body you'll write, add `"stream"` to the JSON: `true`, or its length. Returns a handle, or 0 if this request can't have one. |
+| `fetch_write(handle: u64, ptr, len) -> i32` | More of the request's body, up to 1 MiB at once. It waits while the server is behind. -1: it takes no more, and `fetch_answer` says why. |
+| `fetch_end(handle: u64) -> i32` | That was all of the request's body. |
+| `fetch_answer(handle: u64) -> i32` | Ends the request's body, and waits for the answer's status and headers. Returns their length, for `pg_read`, written as `fetch`'s answer is, with no body. |
+| `fetch_read(handle: u64, cap) -> i32` | The next bytes of the answer's body: how many, for `pg_read`. It ends the request's body too. 0: that was all of it. -1: it was cut off. |
+| `fetch_close(handle: u64) -> i32` | Done with a fetch. It stops. |
+| `pipe_body(handle: u64) -> i32` | The rest of the client's body, and its end, go to the fetch. The process needs `stream_mb`. |
+| `pipe_answer(handle: u64) -> i32` | The rest of the fetch's answer, and its end, go to the client, after `answer_start`. It goes on when the cell is done. What can't be piped is -1, and the body it was for breaks off. |
 | `pg_open(ptr, len) -> u64` | Lease a Postgres connection with `{"db": "<pool>"}`. Returns a handle, or 0 with why in `pg_read`. |
 | `pg_query(handle: u64, ptr, len) -> u32` | One statement, `{"db", "q", "p"}`, on a handle, or pooled with handle 0. Returns the answer's length. A request can also be in [Postgres's own bytes](https://github.com/jtwebman/combd/blob/main/sdk/rust/src/pg.rs), and then the answer is too. |
 | `pg_open`, `pg_query` on a [Redis pool](redis.md) | The same calls. The request is `{"db", "cmds": [["SET", "k", "v"]], "atomic"}`, and the answer `{"results": [...]}` or `{"error", "sent"}`. Bytes that aren't text are `{"b64"}`, both ways. |
 | `pg_close(handle: u64) -> u32` | Done with a handle. It rolls back, releases its locks, and goes back. |
-| `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*`, `call`, or `fetch`, at most `cap` bytes. Returns how many. |
+| `pg_read(ptr, cap) -> u32` | Copy the last answer of `pg_*`, `call`, `fetch`, or `fetch_*`, at most `cap` bytes. Returns how many. |
 
 `env.abort` crashes the cell, as does a trap.
 
@@ -134,6 +142,19 @@ With [`stream_mb`](processes.md#streams), bodies are streams:
   the connection off. So does `respond` while a write waits, and
   `cancel_async` on one. A read that's cancelled leaves its bytes for the
   next.
+
+A [fetch whose bodies come as they go](fetch.md#bodies-as-they-come) has the
+calls of the table above with the request first and `_async` after their
+names:
+
+- `fetch_open_async(req, ptr, len)` returns its handle at once.
+- `fetch_write_async(req, handle, ptr, len)` and
+  `fetch_read_async(req, handle, cap)` return tickets, whose data starts with
+  the same byte as a client's body and answer.
+- `fetch_answer_async(req, handle)` returns a ticket. Its data is the answer's
+  status and headers.
+- `fetch_end_async`, `fetch_close_async`, `pipe_body_async`, and
+  `pipe_answer_async`, each `(req, handle)`, don't wait.
 
 [`guest-ev/`](https://github.com/jtwebman/combd/tree/main/guest-ev) is a
 whole one in Rust, by hand. The SDK does this for an

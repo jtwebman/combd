@@ -110,7 +110,7 @@ fn a_sidecar_answers_by_name() {
     let (port, _n) = node(&format!("rec=http://127.0.0.1:{at} acme/shop; byname = http://localhost:{at}/ acme/*"), r#""sidecar:rec", "sidecar:byname""#);
     let r = ask(port, json!({ "method": "POST", "url": "/rank?n=1", "body": "{}" }));
     assert_eq!((&r["status"], &r["text"], &r["url"]), (&json!(200), &json!("one"), &json!("sidecar:rec/rank?n=1")), "{r}");
-    assert_eq!(asked.recv().unwrap(), format!("POST /rank?n=1 HTTP/1.1\r\nhost: 127.0.0.1:{at}\r\nx-key: k\r\nuser-agent: combd\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"));
+    assert_eq!(asked.recv().unwrap(), format!("POST /rank?n=1 HTTP/1.1\r\nhost: 127.0.0.1:{at}\r\nx-key: k\r\nuser-agent: combd\r\ncontent-length: 2\r\n\r\n{{}}"));
     let r = ask_at(port, "shop.test", "/o/a/fetch", json!({ "method": "GET", "url": "/", "sidecar": "rec", "whole": true }));
     assert_eq!(r["text"], "two", "{r}");
     let r = ask(port, json!({ "sidecar": "byname" }));

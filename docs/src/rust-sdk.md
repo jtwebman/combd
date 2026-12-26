@@ -237,7 +237,11 @@ let page = Fetch::get("https://example.com/").send()?;
 
 In an async handler, `.wait().await?`. A
 [sidecar](fetch.md#sidecars) goes by name:
-`Fetch::get("/rank").sidecar("recommender")`. See
+`Fetch::get("/rank").sidecar("recommender")`.
+
+For bodies of any size, `.open()` gives you the answer
+[as it comes](fetch.md#bodies-as-they-come), and `pipe_body` and
+`pipe_answer` pass a body on without holding it. See
 [HTTP requests to the outside](fetch.md).
 
 ## `alarm`

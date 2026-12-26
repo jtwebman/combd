@@ -71,7 +71,7 @@ pub(super) fn guest() -> Vec<u8> {
 
 /// The same as an async handler (guest-sdk/src/streams.rs): all of these
 /// requests on one instance.
-fn guest_async() -> Vec<u8> {
+pub(super) fn guest_async() -> Vec<u8> {
     cells::tests::built("guest-sdk")
 }
 
@@ -94,7 +94,7 @@ where
     node_of(eng, &guest(), mb, more, set)
 }
 
-fn node_of<E: Engine + Sync + Send + 'static>(eng: E, wasm: &[u8], mb: u32, more: &str, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
+pub(super) fn node_of<E: Engine + Sync + Send + 'static>(eng: E, wasm: &[u8], mb: u32, more: &str, set: impl FnOnce(http::Config, &std::path::Path) -> http::Config) -> (u16, impl Sized)
 where
     E::Program: Sync + Send,
 {
@@ -114,13 +114,13 @@ pub(super) fn interp() -> interp::Interp {
     interp::Interp { max_pages: 16384 }
 }
 
-fn dial(port: u16) -> TcpStream {
+pub(super) fn dial(port: u16) -> TcpStream {
     let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     s
 }
 
-fn head(s: &mut impl Read) -> String {
+pub(super) fn head(s: &mut impl Read) -> String {
     let (mut h, mut b) = (vec![], [0]);
     while !h.ends_with(b"\r\n\r\n") {
         s.read_exact(&mut b).unwrap_or_else(|e| panic!("{e} after {:?}", String::from_utf8_lossy(&h)));
@@ -130,7 +130,7 @@ fn head(s: &mut impl Read) -> String {
 }
 
 /// A chunked answer's body, and whether its end came.
-fn body(s: &mut impl Read) -> (Vec<u8>, bool) {
+pub(super) fn body(s: &mut impl Read) -> (Vec<u8>, bool) {
     let (mut d, mut out, mut buf) = (stream::Chunked::default(), vec![], [0; 16384]);
     while !d.done() {
         match s.read(&mut buf) {
@@ -141,11 +141,11 @@ fn body(s: &mut impl Read) -> (Vec<u8>, bool) {
     (out, true)
 }
 
-fn bytes(n: usize) -> Vec<u8> {
+pub(super) fn bytes(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i % 251) as u8 ^ (i >> 13) as u8).collect()
 }
 
-fn chunked(b: &[u8], sizes: &[usize]) -> Vec<u8> {
+pub(super) fn chunked(b: &[u8], sizes: &[usize]) -> Vec<u8> {
     let (mut out, mut at, mut i) = (vec![], 0, 0);
     while at < b.len() {
         let n = sizes[i % sizes.len()].min(b.len() - at);
@@ -222,7 +222,7 @@ fn streams_carry_bodies_of_any_size() {
 
 /// An engine that has `wasm` compiled, and the folder it's in.
 #[cfg(feature = "aot-lite")]
-fn compiled(wasm: &[u8]) -> (both::Both, store::tempdir::Dir) {
+pub(super) fn compiled(wasm: &[u8]) -> (both::Both, store::tempdir::Dir) {
     let dir = store::tempdir::Dir::new();
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     build::build(wasm, &here.join("aot"), &here.join("target/aot-builds"), &dir.0.join(format!("{}.so", builds::module_id(wasm))), None, None).unwrap();
@@ -231,7 +231,7 @@ fn compiled(wasm: &[u8]) -> (both::Both, store::tempdir::Dir) {
 
 /// (A loop shows its processes' times every 250 ms.)
 #[cfg(feature = "aot-lite")]
-fn runs_compiled(port: u16) {
+pub(super) fn runs_compiled(port: u16) {
     let engine = || serde_json::from_str::<serde_json::Value>(&http(port, "GET", "/_combd/stats", "").1).unwrap()["procs"]["local/s/main"]["engine"].clone();
     let t = Instant::now();
     while engine().is_null() && t.elapsed() < PATIENCE {
@@ -525,7 +525,7 @@ fn until_stuck(mut some: impl FnMut() -> std::io::Result<usize>) -> usize {
     }
 }
 
-fn get(port: u16, path: &str) -> String {
+pub(super) fn get(port: u16, path: &str) -> String {
     let (st, r) = http(port, "GET", path, "");
     assert_eq!(st, 200, "{path}: {r}");
     r
@@ -583,7 +583,7 @@ fn slow_ones_hold_up_nobody(port: u16) {
 }
 
 /// The instance has let go of all it had (but the request that asks).
-fn nothing_left(port: u16) {
+pub(super) fn nothing_left(port: u16) {
     let t = Instant::now();
     loop {
         let held = get(port, "/held");

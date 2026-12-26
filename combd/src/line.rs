@@ -19,11 +19,17 @@ use std::time::Duration;
 
 /// Where an answer goes on the cells' side: a parked cell, or an event
 /// cell's ticket (instance, generation, ticket).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CallTo {
     Park(u64),
     Ev(usize, u64, u64),
 }
+
+/// A streaming fetch's id has this bit: the cells pick it, and it goes where
+/// a request's token does. It's a client's stream the other way round, with
+/// the same messages: its answer's bytes are `Body`, its request's
+/// `AnswerBytes`.
+pub const FETCH: u64 = 1 << 63;
 
 /// A request the cells start themselves.
 #[derive(Debug, PartialEq)]
@@ -108,6 +114,9 @@ pub enum Down {
     BodyEnd { token: u64, end: stream::End },
     /// The client took this much of a streamed answer: room for more.
     AnswerMore { token: u64, n: usize },
+    /// A streaming fetch's answer: its status and headers, or why there's
+    /// none. (Its `BodyEnd` always follows.)
+    Fetched { token: u64, head: Vec<u8> },
     /// Fleet mode: this much of what `name` let out (`Up::Part`) has left.
     Left { name: String, bytes: usize },
 }
@@ -154,6 +163,13 @@ pub enum Up {
     Db { to: CallTo, proc: usize, ask: DbAsk },
     /// A handle is done with: its connection goes back.
     DbClose(u64),
+    /// Nobody waits for this one's `fetch` any more.
+    FetchStop(CallTo),
+    /// A `fetch` that streams, for a cell of process `proc`.
+    /// `by`: the client's request it's for, if it's a client's.
+    FetchOpen { token: u64, by: Option<u64>, proc: usize, msg: Vec<u8> },
+    /// It's done with, at whatever point it is.
+    FetchClose(u64),
     /// The cells' counts, as asked (`Down::Stats`).
     Stats(crate::cells::Counts),
     /// The cell read this much of its request's body: room for more.
@@ -559,6 +575,11 @@ impl Down {
                 w.u64(*token);
                 w.u64(*n as u64);
             }
+            Down::Fetched { token, head } => {
+                w.u8(22);
+                w.u64(*token);
+                w.bytes(head);
+            }
         }
     }
 
@@ -584,6 +605,7 @@ impl Down {
             18 => Down::BodyEnd { token: r.u64()?, end: r.end()? },
             19 => Down::AnswerMore { token: r.u64()?, n: r.usize()? },
             20 => Down::Left { name: r.str()?, bytes: r.usize()? },
+            22 => Down::Fetched { token: r.u64()?, head: r.bytes()? },
             21 => Down::Stop(r.list(|r| Some((r.origin()?, r.str()?)))?),
             _ => return None,
         };
@@ -730,6 +752,21 @@ impl Up {
                 w.u64(*token);
                 w.end(*end);
             }
+            Up::FetchStop(to) => {
+                w.u8(19);
+                w.call_to(to);
+            }
+            Up::FetchOpen { token, by, proc, msg } => {
+                w.u8(20);
+                w.u64(*token);
+                w.opt(by, |w, t| w.u64(*t));
+                w.u64(*proc as u64);
+                w.bytes(msg);
+            }
+            Up::FetchClose(token) => {
+                w.u8(21);
+                w.u64(*token);
+            }
             Up::Part { name, wrote, ws } => {
                 w.u8(18);
                 w.str(name);
@@ -776,6 +813,9 @@ impl Up {
             15 => Up::AnswerStart { token: r.u64()?, reply: r.reply()? },
             16 => Up::AnswerBytes { token: r.u64()?, bytes: r.bytes()? },
             17 => Up::AnswerEnd { token: r.u64()?, end: r.end()? },
+            19 => Up::FetchStop(r.call_to()?),
+            20 => Up::FetchOpen { token: r.u64()?, by: r.opt(|r| r.u64())?, proc: r.usize()?, msg: r.bytes()? },
+            21 => Up::FetchClose(r.u64()?),
             18 => Up::Part { name: r.str()?, wrote: r.opt(alarm)?, ws: r.list(Rd::ws)? },
             _ => return None,
         };
@@ -1242,6 +1282,7 @@ mod tests {
             Down::BodyEnd { token: 9, end: stream::End::Whole },
             Down::BodyEnd { token: 9, end: stream::End::Cut },
             Down::AnswerMore { token: 9, n: 1 << 17 },
+            Down::Fetched { token: FETCH | 9, head: b"{}\n\0\xff".to_vec() },
             Down::Left { name: "o".into(), bytes: 5 },
         ]
     }
@@ -1314,6 +1355,9 @@ mod tests {
             Up::Db { to: CallTo::Park(3), proc: 1, ask: DbAsk::QueryOn(5, vec![1]) },
             Up::Db { to: CallTo::Ev(1, 2, 3), proc: 0, ask: DbAsk::Fetch(b"{}\n\0\xff".to_vec()) },
             Up::DbClose(6),
+            Up::FetchStop(CallTo::Ev(1, 2, 3)),
+            Up::FetchOpen { token: FETCH | 1, by: Some(3), proc: 2, msg: b"{}\n\0\xff".to_vec() },
+            Up::FetchClose(FETCH | 1),
             Up::Stats(crate::cells::Counts { objects_live: 3, fsync_max_us: u64::MAX, procs: vec![("a/b/c".into(), 1, 2, Kind::Compiled)], ..Default::default() }),
             Up::BodyMore { token: 9, n: 1 << 17 },
             Up::AnswerStart { token: 9, reply: Reply::with_head(200, "content-type: audio/mpeg", "") },

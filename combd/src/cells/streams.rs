@@ -12,8 +12,25 @@ use crate::stream::{End, Got, Rx, Tx};
 
 const APP: &str = "[app]\nname = \"x\"\n[http.w]\nmodule = \"sdk\"\nroutes = [\"/*\"]\nstream_mb = 1\nmax_concurrent = 5\n";
 
+/// A streaming fetch's other end: it takes a whole body, then sends it back.
+struct Server {
+    h: u64,
+    tx: Tx,
+    rx: Rx,
+    /// What it took, and how much of that it sent back.
+    got: usize,
+    back: usize,
+    /// It took all of a body that ended as whole.
+    whole: bool,
+    over: bool,
+    /// The cells are done with it.
+    closed: bool,
+}
+
 /// One request that sends back what it's sent.
 struct Echo {
+    /// By a fetch, once it's opened (`/relay`).
+    server: Option<Server>,
     token: u64,
     /// Its body: byte `i` is `at(i)`, `len` in all.
     len: usize,
@@ -51,6 +68,28 @@ impl<E: Engine> World<'_, '_, E> {
         self.c.ev_timers = due;
         self.c.ev_tick();
         for up in turn(self.c) {
+            let at = |s: &Echo, h: u64| s.server.as_ref().is_some_and(|s| s.h == h);
+            match &up {
+                Up::FetchOpen { token, by, .. } => {
+                    let e = self.all.iter_mut().find(|e| Some(e.token) == *by).unwrap();
+                    assert!(e.server.is_none());
+                    e.server = Some(Server { h: *token, tx: Tx::default(), rx: Rx::default(), got: 0, back: 0, whole: false, over: false, closed: false });
+                    continue;
+                }
+                Up::FetchClose(token) | Up::BodyMore { token, .. } | Up::AnswerBytes { token, .. } | Up::AnswerEnd { token, .. } if token & FETCH != 0 => {
+                    let s = self.all.iter_mut().find(|e| at(e, *token)).unwrap().server.as_mut().unwrap();
+                    assert!(!s.closed, "{up:?} after it was closed");
+                    match &up {
+                        Up::FetchClose(_) => s.closed = true,
+                        Up::BodyMore { n, .. } => s.tx.more(*n).unwrap_or_else(|b| panic!("{}", b.0)),
+                        Up::AnswerBytes { bytes, .. } => s.rx.came(bytes).unwrap_or_else(|b| panic!("{}", b.0)),
+                        Up::AnswerEnd { end, .. } => s.rx.ended(*end).unwrap_or_else(|b| panic!("{}", b.0)),
+                        _ => unreachable!(),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let (Up::AnswerStart { token, .. } | Up::AnswerBytes { token, .. } | Up::AnswerEnd { token, .. } | Up::BodyMore { token, .. } | Up::Answer { token, .. }) = up else { panic!("{up:?}") };
             let e = self.all.iter_mut().find(|e| e.token == token).unwrap();
             assert!(e.over.is_none(), "{token}: {up:?} after its end");
@@ -85,6 +124,53 @@ impl<E: Engine> World<'_, '_, E> {
         }
     }
 
+    /// Its server takes up to `n` bytes, or sends as many; or breaks off.
+    fn serve(&mut self, i: usize, n: usize, breaks: bool) {
+        let e = &mut self.all[i];
+        let Some(s) = e.server.as_mut().filter(|s| !s.closed && !s.over) else { return };
+        let token = s.h;
+        if breaks {
+            (s.over, e.stopped) = (true, true);
+            if !s.whole {
+                self.c.on_down(Down::Fetched { token, head: b"{\"error\":\"it broke\",\"kind\":\"failed\",\"sent\":true}".to_vec() });
+            }
+            return self.c.on_down(Down::BodyEnd { token, end: End::Cut });
+        }
+        if s.whole {
+            let n = s.tx.take(n.min(s.got - s.back));
+            let bytes: Vec<u8> = (s.back..s.back + n).map(|k| at(e.token, k)).collect();
+            s.back += n;
+            if n > 0 {
+                self.c.on_down(Down::Body { token, bytes });
+            } else if s.back == s.got {
+                s.over = true;
+                self.c.on_down(Down::BodyEnd { token, end: End::Whole });
+            }
+            return;
+        }
+        match s.rx.read(n) {
+            Got::Bytes(b, told) => {
+                assert!(b.iter().enumerate().all(|(k, b)| *b == at(e.token, s.got + k)), "{}: at {}", e.token, s.got);
+                s.got += b.len();
+                if told > 0 {
+                    self.c.on_down(Down::AnswerMore { token, n: told });
+                }
+            }
+            Got::End(End::Whole) => {
+                assert!(e.ended && s.got == e.len, "{}: {} of {} looked whole to its server", e.token, s.got, e.len);
+                s.whole = true;
+                self.c.on_down(Down::Fetched { token, head: b"{\"status\":200,\"headers\":[],\"url\":\"\"}\n".to_vec() });
+            }
+            // It won't be whole, so there's nothing to answer.
+            Got::End(End::Cut) => {
+                s.over = true;
+                self.c.on_down(Down::Fetched { token, head: br#"{"error":"cut off","kind":"failed","sent":true}"#.to_vec() });
+                self.c.on_down(Down::BodyEnd { token, end: End::Cut });
+            }
+            Got::Wait => {}
+        }
+    }
+
     /// The client sends up to `n` bytes, or its body's end.
     fn send(&mut self, i: usize, n: usize) {
         let e = &mut self.all[i];
@@ -113,13 +199,13 @@ fn run<E: Engine>(w: &mut World<E>, r: &mut Rng, ops: u64) {
     for _ in 0..ops {
         let live: Vec<usize> = (0..w.all.len()).filter(|&i| w.all[i].over.is_none()).collect();
         let one = if live.is_empty() { None } else { Some(live[r.below(live.len() as u64) as usize]) };
-        match (r.below(20), one) {
+        match (r.below(26), one) {
             (0..=2, _) if live.len() < 12 => {
-                let path = if crashes && r.chance(0.1) { "/x" } else { ["/echo", "/again"][r.below(2) as usize] };
+                let path = if crashes && r.chance(0.1) { "/x" } else { ["/echo", "/again", "/relay", "/pipe?plain=1", "/pipe?plain=1&first=1"][r.below(5) as usize] };
                 w.crashed |= path == "/x";
                 let most = [10, 5000, 1 << 20][r.below(3) as usize];
                 let len = r.below(most) as usize;
-                w.all.push(Echo { token: next, len, dies: path == "/x", sent: 0, ended: false, tx: Tx::default(), rx: Rx::default(), took: 0, started: false, left: false, stopped: false, over: None });
+                w.all.push(Echo { server: None, token: next, len, dies: path == "/x", sent: 0, ended: false, tx: Tx::default(), rx: Rx::default(), took: 0, started: false, left: false, stopped: false, over: None });
                 w.c.on_down(Down::Worker { origin: Origin::Token(next), proc, req: format!("api POST {path}").into(), stream: true });
                 next += 1;
             }
@@ -130,6 +216,10 @@ fn run<E: Engine>(w: &mut World<E>, r: &mut Rng, ops: u64) {
             (11..=17, Some(i)) => {
                 let n = size(r);
                 w.take(i, n);
+            }
+            (20..=25, Some(i)) => {
+                let (n, breaks) = (size(r), crashes && r.chance(0.02));
+                w.serve(i, n, breaks);
             }
             // (`/again` crashes if its client leaves.)
             (18, Some(i)) if crashes && !w.all[i].left && r.chance(0.3) => {
@@ -155,6 +245,7 @@ fn run<E: Engine>(w: &mut World<E>, r: &mut Rng, ops: u64) {
         assert!(turns < 10_000, "{:?}", w.all.iter().filter(|e| e.over.is_none()).map(|e| (e.token, e.len, e.sent, e.took)).collect::<Vec<_>>());
         for i in 0..w.all.len() {
             w.send(i, usize::MAX);
+            w.serve(i, usize::MAX, false);
             w.take(i, usize::MAX);
         }
     }
@@ -167,6 +258,7 @@ fn run<E: Engine>(w: &mut World<E>, r: &mut Rng, ops: u64) {
             _ => assert!(crashed || e.stopped, "{}: cut off at {} of {}", e.token, e.took, e.len),
         }
     }
+    assert!(w.all.iter().all(|e| e.server.as_ref().is_none_or(|s| s.closed)), "a fetch was left open");
     let c = &w.c;
     assert!(c.flows.is_empty() && c.tasks.is_empty() && c.parked.is_empty() && c.deferred.is_empty(), "{} flows left", c.flows.len());
     assert!(c.ev.iter().flatten().all(|e| e.reqs.is_empty() && e.tickets.is_empty() && e.queue.is_empty()));
@@ -211,4 +303,63 @@ fn async_streams_in_any_order_compiled() {
     crate::build::build(&wasm, &here.join("aot"), &here.join("target/aot-builds"), &dir.0.join(format!("{}.so", crate::builds::module_id(&wasm))), None, None).unwrap();
     let eng = crate::both::Both { builds: Some(dir.0.clone()), ..crate::both() };
     random(&eng, &format!("{APP}\n[modules.sdk]\nengine = \"compiled\"\n"), 15);
+}
+
+/// What a request waits for a server isn't its own time, but only once it
+/// has asked: one that waits for the answer to half a question gets a 504.
+#[test]
+fn a_fetch_waits_only_for_what_it_asked() {
+    let app = "[app]\nname = \"x\"\n[http.w]\nmodule = \"sdk\"\nroutes = [\"/a/*\"]\nmax_concurrent = 5\n";
+    for (path, asked) in [("/take", true), ("/forgets", false)] {
+        driven_app(&crate::interp::Interp { max_pages: 16384 }, None, app, &[("sdk", built("guest-sdk"))], |c| {
+            c.on_down(Down::Worker { origin: Origin::Token(1), proc: 0, req: format!("api GET {path}").into(), stream: false });
+            let h = turn(c).iter().find_map(|u| if let Up::FetchOpen { token, .. } = u { Some(*token) } else { None }).unwrap();
+            c.ev[0].as_mut().unwrap().reqs.values_mut().for_each(|q| q.start = Instant::now() - Duration::from_secs(61));
+            c.ev_tick();
+            let ups = turn(c);
+            if asked {
+                return assert!(ups.is_empty(), "{ups:?}");
+            }
+            assert!(ups.iter().any(|u| matches!(u, Up::Answer { token: 1, reply } if reply.status == 504)), "{ups:?}");
+            assert!(ups.iter().any(|u| matches!(u, Up::FetchClose(t) if *t == h)), "{ups:?}");
+            assert!(c.flows.is_empty());
+        });
+    }
+}
+
+/// A request that's stopped while it waits on a fetch, in each way it can
+/// wait: the fetch is closed, and nothing is left. A fetch's answer that
+/// comes after is nothing.
+#[test]
+fn a_stopped_request_closes_its_fetches() {
+    let app = "[app]\nname = \"x\"\n[http.w]\nmodule = \"sdk\"\nroutes = [\"/a/*\"]\nmax_concurrent = 5\n[http.p]\nmodule = \"plain\"\nroutes = [\"/b/*\"]\n";
+    driven_app(&crate::interp::Interp { max_pages: 16384 }, None, app, &[("sdk", built("guest-sdk")), ("plain", built("guest-relay"))], |c| {
+        let mut token = 0;
+        for proc in ["w", "p"] {
+            let proc = c.app.procs.iter().position(|p| p.name == proc).unwrap();
+            // For the answer's head, and its bytes.
+            for (path, head, bytes) in [("/take", false, 0), ("/take", true, 0), ("/take", true, 100)] {
+                token += 1;
+                c.on_down(Down::Worker { origin: Origin::Token(token), proc, req: format!("api GET {path}").into(), stream: false });
+                let ups = turn(c);
+                let h = ups.iter().find_map(|u| if let Up::FetchOpen { token, .. } = u { Some(*token) } else { None }).unwrap();
+                if head {
+                    c.on_down(Down::Fetched { token: h, head: b"{\"status\":200,\"headers\":[],\"url\":\"\"}\n".to_vec() });
+                }
+                if bytes > 0 {
+                    c.on_down(Down::Body { token: h, bytes: vec![1; bytes] });
+                }
+                turn(c);
+                c.on_down(Down::Stop(vec![(Origin::Token(token), String::new())]));
+                let ups = turn(c);
+                assert!(ups.iter().any(|u| matches!(u, Up::FetchClose(t) if *t == h)), "{path} {head} {bytes}: {ups:?}");
+                c.on_down(Down::Body { token: h, bytes: vec![1; 5] });
+                c.on_down(Down::BodyEnd { token: h, end: End::Whole });
+                c.ev_tick();
+                turn(c);
+                assert!(c.flows.is_empty() && c.tasks.is_empty() && c.parked.is_empty() && c.deferred.is_empty(), "{path} {head} {bytes}");
+                assert!(c.ev.iter().flatten().all(|e| e.reqs.is_empty()));
+            }
+        }
+    });
 }

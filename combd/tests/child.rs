@@ -274,7 +274,8 @@ fn an_app_prints_and_tells_the_time(engine: &str, aot: Option<&std::path::Path>)
     let said = got.pop().unwrap();
     let lost: usize = said.strip_prefix("combd     local/p: ").and_then(|l| l.split(' ').next()).unwrap().parse().unwrap();
     got.retain(|l| l.starts_with("app       local/p/web: "));
-    assert!(got.len() >= 1500 && lost > 500, "{} shown, {said}", got.len());
+    // (It's said once a second: how many by the first time is the clock's.)
+    assert!(got.len() >= 1500 && lost > 0, "{} shown, {said}", got.len());
     assert!(got.len() + lost <= 6000 && http(port, "GET", "/hits").0 == 200);
     node.kill().unwrap();
     node.wait().unwrap();

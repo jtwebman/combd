@@ -1,0 +1,20 @@
+# In front of another service: bodies of any size pass through as they come.
+[app]
+name = "front"
+# Locally, browsers (and curl) send front.localhost to 127.0.0.1.
+domains = ["front.localhost"]
+
+[vars]
+BACK = { type = "url", default = "http://files.localhost:8081" }   # the service
+
+[modules.front]
+engine = "interpreted"
+
+# `stream_mb` makes the bodies streams. `fetch` names the service, and its
+# network too, as that isn't the internet here.
+[http.web]
+module = "front"
+routes = ["/*"]
+stream_mb = 1024
+max_concurrent = 1000
+fetch = ["files.localhost:8081", "127.0.0.0/8"]

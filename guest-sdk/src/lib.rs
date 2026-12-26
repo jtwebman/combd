@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::task::Poll;
 
+mod relay;
 mod streams;
 
 thread_local! {
@@ -123,6 +124,10 @@ async fn worker(req: Request<'_>) -> Response {
         // The body says what to ask of the outside; `n` times at once.
         ("POST", "fetch") => {
             let v = req.json();
+            if let Some(ms) = v["give_up_ms"].as_u64() {
+                give_up(asked(&v).wait(), ms).await;
+                return ok(json!("gave up"));
+            }
             let all = task::join_all((0..num(1)).map(|_| asked(&v).wait())).await;
             told(&v, all.into_iter().last().unwrap())
         }
@@ -236,7 +241,10 @@ async fn worker(req: Request<'_>) -> Response {
         // The body's statements in one transaction; before the last, `n`
         // of these meet. A failure drops the session, which rolls it back.
         ("POST", "tx") => rows(transaction(num(1), &req.json()).await),
-        _ => streams::worker(&req, path[0]).await,
+        _ => match relay::worker(&req, path[0]).await {
+            Some(r) => r,
+            None => streams::worker(&req, path[0]).await,
+        },
     }
 }
 
@@ -249,6 +257,16 @@ fn heard(v: &Value) -> String {
         (.., Value::String(m)) => format!("{}:{m}{}", v["channel"].as_str().unwrap(), v["pattern"].as_str().unwrap_or("")),
         _ => "bytes".into(),
     }
+}
+
+/// Wait for `f`, but `ms` at the longest.
+async fn give_up<F: std::future::Future>(f: F, ms: u64) {
+    let (mut f, mut t) = (std::pin::pin!(f), std::pin::pin!(task::sleep(ms)));
+    std::future::poll_fn(|cx| match (f.as_mut().poll(cx), t.as_mut().poll(cx)) {
+        (std::task::Poll::Pending, std::task::Poll::Pending) => std::task::Poll::Pending,
+        _ => std::task::Poll::Ready(()),
+    })
+    .await
 }
 
 fn asked(v: &Value) -> fetch::Fetch {
@@ -357,6 +375,8 @@ fn object(req: Request) -> Response {
             assert!(req.query("crash").is_none(), "as asked");
             Response::json(200, &json!(ids))
         }
+        // (An object holds its storage while it waits, so it may not.)
+        ("GET", "/open") => Response::text(200, &combd_sdk::fetch::Fetch::get("http://127.0.0.1:1/").open().answer().unwrap_err().message),
         ("GET", "/id") => Response::json(200, &json!(combd_sdk::object_id())),
         ("POST", "/unsend") => Response::json(200, &json!(combd_sdk::unsend(req.query("id").unwrap().parse().unwrap()))),
         // `/take?as=<k>&fail=<n>`: count it, failing the first n times.

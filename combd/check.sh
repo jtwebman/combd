@@ -45,7 +45,7 @@ fi
 (cd ../guest-ev && cargo build --release --target wasm32-unknown-unknown -q)
 # The SDK: its own tests, and the modules combd's tests run it in.
 (cd ../sdk/rust && cargo test -q >/dev/null) || { echo "check: the SDK's tests failed"; exit 1; }
-for app in ../guest-sdk ../guest-many ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/ledger ../examples/live ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
+for app in ../guest-sdk ../guest-many ../guest-relay ../examples/quotes ../examples/jobs ../examples/aws ../examples/channels ../examples/chat ../examples/files ../examples/front ../examples/ledger ../examples/live ../examples/preview ../examples/render; do (cd "$app" && cargo build --release --target wasm32-unknown-unknown -q); done
 # And as `combd new` apps are built, where Rust prints and has clocks.
 (cd ../guest-sdk && cargo build --release --target wasm32-wasip1 -q)
 (cd ../examples/aws && cargo test -q >/dev/null) || { echo "check: examples/aws's tests failed"; exit 1; }
@@ -96,7 +96,7 @@ cargo test --release -q --features aot >"$out" 2>&1 || true
 grep -q "test result: ok" "$out" && ! grep -q FAILED "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || true; echo "check: the compiled tier's tests failed"; exit 1; }
 # Compiled modules (slow: they compile): a build loaded the way a node does,
 # a deploy that waits for a builder, and builds' signatures.
-cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry async_streams a_cpu_worker_compiled stops_in_any_order_compiled a_module_that_only_fetches an_app_prints fetch_fuzz builtin_fuzz pg_fuzz >"$out" 2>&1 || true
+cargo test --release -q --features aot-lite -- --include-ignored a_build_loads a_compiled_deploy builds:: streams_carry async_streams relay_compiled a_cpu_worker_compiled stops_in_any_order_compiled a_module_that_only_fetches an_app_prints fetch_fuzz builtin_fuzz pg_fuzz >"$out" 2>&1 || true
 grep -q "test result: ok. [1-9][0-9]* passed; 0 failed" "$out" || { grep -E "FAILED|panicked|^error" -A8 "$out" || tail -20 "$out"; echo "check: compiled modules or a fuzzer failed"; exit 1; }
 ./spectest.sh | tail -1 | tee /dev/stderr | grep -q " 0 fail" || { echo "check: spec testsuite failed"; exit 1; }
 ./target/release/combd fuzz 3000 | grep -q "no mismatches" || { echo "check: fuzz found a mismatch"; exit 1; }
